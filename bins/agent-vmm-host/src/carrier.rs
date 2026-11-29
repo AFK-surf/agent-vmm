@@ -1,12 +1,12 @@
 //! Whole-VM observations come from the same Carrier that owns the VM.
 use agent_vmm_proto::host::v1 as h;
-use vmm_rpc::Status;
 use vmm_carrier_macos::{
     client::CarrierClient,
     protocol::{CarrierStatus, Request, State},
 };
 use vmm_compat::operator::VmControl;
 use vmm_core::Core;
+use vmm_rpc::Status;
 
 pub struct MacVmControl {
     pub client: CarrierClient,

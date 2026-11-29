@@ -1,8 +1,8 @@
 //! The production effects: the Host operator socket, child processes, HTTPS, and signals.
 
 use crate::error::{Deadline, Error, Kind, Result, err};
-use crate::rpc::SocketOperator;
 use crate::operator::Operator;
+use crate::rpc::SocketOperator;
 use crate::{CommandOutput, Context, HttpResponse, System};
 use std::io::Read;
 use std::path::Path;
@@ -30,7 +30,11 @@ fn drain(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<
 }
 
 fn loopback(url: &url::Url) -> bool {
-    url.scheme() == "http" && matches!(url.host_str().map(str::to_ascii_lowercase).as_deref(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    url.scheme() == "http"
+        && matches!(
+            url.host_str().map(str::to_ascii_lowercase).as_deref(),
+            Some("localhost" | "127.0.0.1" | "[::1]")
+        )
 }
 
 impl System for Production {
@@ -39,13 +43,23 @@ impl System for Production {
     }
 
     fn run(&self, program: &str, arguments: &[&str], deadline: Deadline) -> Result<CommandOutput> {
-        let mut child = Command::new(program).args(arguments).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|error| err(format!("{program}: {error}")))?;
+        let mut child = Command::new(program)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| err(format!("{program}: {error}")))?;
         let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
-            let stop = if self.interrupted() { Some(Kind::Interrupted) } else { deadline.expired().then_some(Kind::Timeout) };
+            let stop = if self.interrupted() {
+                Some(Kind::Interrupted)
+            } else {
+                deadline.expired().then_some(Kind::Timeout)
+            };
             if let Some(kind) = stop {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -53,35 +67,77 @@ impl System for Production {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        Ok(CommandOutput { code: status.code(), stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
+        Ok(CommandOutput {
+            code: status.code(),
+            stdout: stdout.join().unwrap_or_default(),
+            stderr: stderr.join().unwrap_or_default(),
+        })
     }
 
     fn process_running(&self, pid: u32) -> bool {
-        let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else { return false };
+        let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            return false;
+        };
         // A process of another user answers with EPERM: it exists.
-        !matches!(rustix::process::test_kill_process(pid), Err(rustix::io::Errno::SRCH))
+        !matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        )
     }
 
-    fn post(&self, url: &str, authorization: &str, body: &[u8], limit: u64) -> Result<HttpResponse> {
+    fn post(
+        &self,
+        url: &str,
+        authorization: &str,
+        body: &[u8],
+        limit: u64,
+    ) -> Result<HttpResponse> {
         let mut target = url::Url::parse(url).map_err(|error| err(error.to_string()))?;
         // A one-time secret for this machine never goes to a proxy or to a DNS answer for `localhost`.
         let local = loopback(&target);
-        if local && target.host_str().is_some_and(|host| host.eq_ignore_ascii_case("localhost")) {
-            target.set_host(Some("127.0.0.1")).map_err(|error| err(error.to_string()))?;
+        if local
+            && target
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))
+        {
+            target
+                .set_host(Some("127.0.0.1"))
+                .map_err(|error| err(error.to_string()))?;
         }
-        let tls = ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(HTTP_TIMEOUT))
             .max_redirects(0)
             .http_status_as_error(false)
-            .proxy(if local { None } else { ureq::Proxy::try_from_env() })
+            .proxy(if local {
+                None
+            } else {
+                ureq::Proxy::try_from_env()
+            })
             .tls_config(tls)
             .build()
             .new_agent();
-        let mut response =
-            agent.post(target.as_str()).header("Authorization", authorization).header("Content-Type", "application/json").send(body).map_err(|error| err(error.to_string()))?;
-        let body = response.body_mut().with_config().limit(limit).read_to_vec().map_err(|error| err(error.to_string()))?;
-        Ok(HttpResponse { status: response.status().as_u16(), body })
+        let mut response = agent
+            .post(target.as_str())
+            .header("Authorization", authorization)
+            .header("Content-Type", "application/json")
+            .send(body)
+            .map_err(|error| err(error.to_string()))?;
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|error| err(error.to_string()))?;
+        Ok(HttpResponse {
+            status: response.status().as_u16(),
+            body,
+        })
     }
 
     fn euid(&self) -> u32 {
@@ -112,5 +168,7 @@ pub fn production() -> Context {
             }
         });
     }
-    Context { system: Arc::new(Production { interrupted }) }
+    Context {
+        system: Arc::new(Production { interrupted }),
+    }
 }

@@ -190,9 +190,7 @@ impl ImageImports {
                 )
                 .await
                 .map_err(|_| {
-                    ReentrantFailure::retryable(Status::deadline_exceeded(
-                        "image import timed out",
-                    ))
+                    ReentrantFailure::retryable(Status::deadline_exceeded("image import timed out"))
                 })??;
                 Ok(h::ImportImageResponse { image: Some(grant) })
             },
@@ -281,7 +279,9 @@ impl ImageImports {
                     Some(p)
                 }
             })
-            .ok_or_else(|| ReentrantFailure::retryable(Status::internal("image staging directory")))?
+            .ok_or_else(|| {
+                ReentrantFailure::retryable(Status::internal("image staging directory"))
+            })?
             .to_owned();
         let retain_dir = staging_dir.clone();
         let archive = tokio::task::spawn_blocking({

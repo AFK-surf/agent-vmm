@@ -1,11 +1,11 @@
 use agent_vmm_proto::host::v1 as host;
 use std::sync::Arc;
-use vmm_rpc::{Code, Request};
 use vmm_compat::RuntimeContext;
 use vmm_core::{
     AccessMode, Core, EgressMode, ImageSource, Limits, Mount, Origin, RootOverlay,
     SandboxDefinition, SandboxKey, Scope, ScopeState, Store, fake::FakeDom0Backend,
 };
+use vmm_rpc::{Code, Request};
 
 #[tokio::test]
 async fn sparse_volume_and_overlay_share_usage_and_preserve_receipts() {

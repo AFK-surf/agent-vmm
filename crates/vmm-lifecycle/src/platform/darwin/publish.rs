@@ -36,7 +36,9 @@ pub struct Production<'a>(pub &'a Context);
 impl Bundles for Production<'_> {
     fn validate(&self, app: &Path) -> Result<String> {
         if !canonical(app) {
-            return Err(err("publication requires a canonical bundle without symlink ancestors"));
+            return Err(err(
+                "publication requires a canonical bundle without symlink ancestors",
+            ));
         }
         let id = host_release_id(app)?;
         verify_signature(self.0, app)?;
@@ -50,34 +52,74 @@ impl Bundles for Production<'_> {
 
 /// Holds the owner lock through verification and publication, so no
 /// maintenance can run between the check and the rename.
-pub fn publish(context: &Context, paths: &Paths, source: &Path, bundles: &dyn Bundles) -> (Publication, Result<()>) {
-    let mut result = Publication { version: 1, action: "publish-host", target_app: paths.app.display().to_string(), ..Publication::default() };
+pub fn publish(
+    context: &Context,
+    paths: &Paths,
+    source: &Path,
+    bundles: &dyn Bundles,
+) -> (Publication, Result<()>) {
+    let mut result = Publication {
+        version: 1,
+        action: "publish-host",
+        target_app: paths.app.display().to_string(),
+        ..Publication::default()
+    };
     let outcome = (|| -> Result<&'static str> {
-        if paths.app != shared_host_app(&paths.home) || !source.is_absolute() || source.file_name().is_none_or(|name| name != HOST_APP_NAME) || source == paths.app {
-            return Err(err("publication requires a separate Agent VMM Host.app source and the standard shared target"));
+        if paths.app != shared_host_app(&paths.home)
+            || !source.is_absolute()
+            || source.file_name().is_none_or(|name| name != HOST_APP_NAME)
+            || source == paths.app
+        {
+            return Err(err(
+                "publication requires a separate Agent VMM Host.app source and the standard shared target",
+            ));
         }
         let _lock = journal::lock_mutation(context, paths).inspect_err(|error| {
             if error.kind == Kind::HostUninstalled {
-                result.error = Some(serde_json::json!({"code": "host_uninstalled", "reason": "owner_uninstalled"}));
+                result.error = Some(
+                    serde_json::json!({"code": "host_uninstalled", "reason": "owner_uninstalled"}),
+                );
             }
         })?;
         validate_maintenance_path(&paths.home, &paths.app)?;
-        result.release_id = host_release_id(source).map_err(|error| error.context("invalid publication source"))?;
+        result.release_id =
+            host_release_id(source).map_err(|error| error.context("invalid publication source"))?;
         match paths.app.symlink_metadata() {
-            Ok(_) if bundles.validate(&paths.app).is_ok_and(|id| id == result.release_id) => return Ok("already_present"),
-            Ok(_) => return Err(err("shared Host target already exists; use update or maintenance to replace it")),
+            Ok(_)
+                if bundles
+                    .validate(&paths.app)
+                    .is_ok_and(|id| id == result.release_id) =>
+            {
+                return Ok("already_present");
+            }
+            Ok(_) => {
+                return Err(err(
+                    "shared Host target already exists; use update or maintenance to replace it",
+                ));
+            }
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             Err(_) => {}
         }
-        let parent = paths.app.parent().ok_or_else(|| err("shared Host location is invalid"))?;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        let parent = paths
+            .app
+            .parent()
+            .ok_or_else(|| err("shared Host location is invalid"))?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
         let staging = parent.join(format!(".host-publication-{}", random_hex(8)));
         std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
         let stage = staging.join(HOST_APP_NAME);
         let published = (|| -> Result<()> {
             bundles.copy(source, &stage)?;
-            if !bundles.validate(&stage).is_ok_and(|id| id == result.release_id) {
-                return Err(err("copied publication bundle failed release or signature verification"));
+            if !bundles
+                .validate(&stage)
+                .is_ok_and(|id| id == result.release_id)
+            {
+                return Err(err(
+                    "copied publication bundle failed release or signature verification",
+                ));
             }
             rustix::fs::renameat_with(CWD, &stage, CWD, &paths.app, RenameFlags::NOREPLACE)
                 .map_err(|error| err(format!("shared Host publication failed without replacing the existing target: {error}")))?;

@@ -17,9 +17,9 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use vmm_rpc::{Code, Status};
 use vmm_core::{BootIdentity, HostShareMount, Sandbox, SandboxKey};
 use vmm_guest_proto::rpc::HealthReply;
+use vmm_rpc::{Code, Status};
 
 #[async_trait]
 pub trait RuntimeDriver: Send + Sync {

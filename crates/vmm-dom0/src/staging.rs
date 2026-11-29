@@ -79,8 +79,7 @@ impl LocalDom0Backend {
             let built = crate::image::build_trusted_builder(source, digest, &self.cfg.staging)?;
             return self.publish_stage(built, digest);
         }
-        if let Some(parsed) =
-            vmm_core::erofs_bundle::parse_and_validate_file(source, Some(digest))?
+        if let Some(parsed) = vmm_core::erofs_bundle::parse_and_validate_file(source, Some(digest))?
         {
             return self.stage_erofs_bundle(source, &parsed);
         }
@@ -88,11 +87,7 @@ impl LocalDom0Backend {
         self.publish_stage(built, digest)
     }
 
-    fn stage_erofs_bundle(
-        &self,
-        source: &Path,
-        parsed: &ParsedErofsBundle,
-    ) -> Result<ImageSource> {
+    fn stage_erofs_bundle(&self, source: &Path, parsed: &ParsedErofsBundle) -> Result<ImageSource> {
         let digest = parsed.manifest_digest;
         let erofs_bytes = parsed.header.erofs_bytes;
         if self.image_installed(digest)? {
@@ -146,9 +141,7 @@ impl LocalDom0Backend {
                             }
                             Ok(n) => filled += n,
                             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                            Err(_)
-                                if parsed.header.compression == ErofsBundleCompression::Zstd =>
-                            {
+                            Err(_) if parsed.header.compression == ErofsBundleCompression::Zstd => {
                                 return Err(Error::Invalid("invalid zstd EROFS payload"));
                             }
                             Err(e) => return Err(Error::Io(e)),
@@ -190,8 +183,10 @@ impl LocalDom0Backend {
                 .map_err(|_| Error::Interrupted)?
                 .blk_flush(self.pool.disk())
                 .map_err(ctl_error)?;
-            self.catalog()
-                .put(&stage_obj, &(digest, parsed.header.defaults.clone(), erofs_bytes))?;
+            self.catalog().put(
+                &stage_obj,
+                &(digest, parsed.header.defaults.clone(), erofs_bytes),
+            )?;
             Ok(())
         })();
         if let Err(err) = write_result {

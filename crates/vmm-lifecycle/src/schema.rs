@@ -33,9 +33,16 @@ pub fn read(path: &Path) -> Result<DataSchema> {
         Ok(_) => {}
     }
     let query = || -> rusqlite::Result<(i64, i64, i64)> {
-        let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        let database = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         database.busy_timeout(Duration::from_secs(2))?;
-        let tables = database.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |row| row.get(0))?;
+        let tables = database.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )?;
         let application = database.query_row("PRAGMA application_id", [], |row| row.get(0))?;
         let version = database.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         Ok((tables, application, version))
@@ -49,7 +56,9 @@ pub fn read(path: &Path) -> Result<DataSchema> {
     }
     match u32::try_from(version) {
         Ok(version) if version > 0 => Ok(DataSchema::Version(version)),
-        _ => Err(err("existing Host database has no schema version; keep the data or reset this installation")),
+        _ => Err(err(
+            "existing Host database has no schema version; keep the data or reset this installation",
+        )),
     }
 }
 
@@ -93,17 +102,41 @@ mod tests {
         assert_eq!(refusal(DataSchema::Version(2), 1, 3), None);
         assert!(refusal(DataSchema::Version(37), 1, 1).is_some());
         assert!(refusal(DataSchema::Version(1), 2, 3).is_some());
-        assert_eq!(refusal(DataSchema::Foreign, 1, 1).as_deref(), Some(FOREIGN_MESSAGE));
+        assert_eq!(
+            refusal(DataSchema::Foreign, 1, 1).as_deref(),
+            Some(FOREIGN_MESSAGE)
+        );
     }
 
     #[test]
     fn this_release_opens_the_data_of_each_schema_in_its_range() {
         for version in MINIMUM_SCHEMA..=CURRENT_SCHEMA {
-            assert_eq!(refusal(DataSchema::Version(version), MINIMUM_SCHEMA, CURRENT_SCHEMA), None, "schema {version}");
+            assert_eq!(
+                refusal(DataSchema::Version(version), MINIMUM_SCHEMA, CURRENT_SCHEMA),
+                None,
+                "schema {version}"
+            );
         }
-        assert_eq!(refusal(DataSchema::Fresh, MINIMUM_SCHEMA, CURRENT_SCHEMA), None);
-        assert!(refusal(DataSchema::Version(CURRENT_SCHEMA + 1), MINIMUM_SCHEMA, CURRENT_SCHEMA).is_some(), "the data of a newer Host is kept for that Host");
-        assert_eq!((version_report()["minimumSchema"].as_u64(), version_report()["currentSchema"].as_u64()), (Some(1), Some(2)));
+        assert_eq!(
+            refusal(DataSchema::Fresh, MINIMUM_SCHEMA, CURRENT_SCHEMA),
+            None
+        );
+        assert!(
+            refusal(
+                DataSchema::Version(CURRENT_SCHEMA + 1),
+                MINIMUM_SCHEMA,
+                CURRENT_SCHEMA
+            )
+            .is_some(),
+            "the data of a newer Host is kept for that Host"
+        );
+        assert_eq!(
+            (
+                version_report()["minimumSchema"].as_u64(),
+                version_report()["currentSchema"].as_u64()
+            ),
+            (Some(1), Some(2))
+        );
     }
 
     #[test]
@@ -113,9 +146,17 @@ mod tests {
         assert_eq!(read(&path).unwrap(), DataSchema::Fresh);
         let database = Connection::open(&path).unwrap();
         assert_eq!(read(&path).unwrap(), DataSchema::Fresh);
-        database.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE schema_migrations(version INTEGER);").unwrap();
+        database
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE schema_migrations(version INTEGER);",
+            )
+            .unwrap();
         assert_eq!(read(&path).unwrap(), DataSchema::Foreign);
-        database.execute_batch(&format!("PRAGMA application_id={DATABASE_APPLICATION_ID}; PRAGMA user_version=1;")).unwrap();
+        database
+            .execute_batch(&format!(
+                "PRAGMA application_id={DATABASE_APPLICATION_ID}; PRAGMA user_version=1;"
+            ))
+            .unwrap();
         assert_eq!(read(&path).unwrap(), DataSchema::Version(1));
     }
 }

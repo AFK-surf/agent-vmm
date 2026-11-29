@@ -63,19 +63,20 @@ pub(crate) fn is_non_terminal_status_bytes(bytes: &[u8]) -> bool {
 
 pub(crate) fn is_retryable_start_status(status: &Status) -> bool {
     match status.code() {
-        Code::Internal
-        | Code::Unavailable
-        | Code::DeadlineExceeded
-        | Code::ResourceExhausted => true,
-        Code::FailedPrecondition => rpc::Status::decode(status.details())
-            .ok()
-            .is_some_and(|wire| {
-                wire.details.iter().any(|detail| {
-                    detail.type_url == "type.googleapis.com/google.rpc.ErrorInfo"
-                        && crate::details::ErrorInfo::decode(detail.value.as_slice())
-                            .is_ok_and(|info| info.reason == "VM_ADMISSION_CLOSED")
+        Code::Internal | Code::Unavailable | Code::DeadlineExceeded | Code::ResourceExhausted => {
+            true
+        }
+        Code::FailedPrecondition => {
+            rpc::Status::decode(status.details())
+                .ok()
+                .is_some_and(|wire| {
+                    wire.details.iter().any(|detail| {
+                        detail.type_url == "type.googleapis.com/google.rpc.ErrorInfo"
+                            && crate::details::ErrorInfo::decode(detail.value.as_slice())
+                                .is_ok_and(|info| info.reason == "VM_ADMISSION_CLOSED")
+                    })
                 })
-            }),
+        }
         _ => false,
     }
 }

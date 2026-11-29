@@ -36,7 +36,10 @@ pub struct ServiceRequest {
 impl ServiceRequest {
     /// Separates the service options from the arguments of the command.
     pub fn extract(action: &str, arguments: &[String]) -> Result<(Self, Vec<String>)> {
-        let mut request = Self { action: action.to_string(), ..Self::default() };
+        let mut request = Self {
+            action: action.to_string(),
+            ..Self::default()
+        };
         let mut remaining = Vec::with_capacity(arguments.len());
         let mut index = 0;
         while index < arguments.len() {
@@ -52,9 +55,12 @@ impl ServiceRequest {
                     if request.mode.is_some() {
                         return Err(err("--service-type may be specified only once"));
                     }
-                    let value = value.ok_or_else(|| err("--service-type requires agent, daemon, or auto"))?;
-                    request.mode =
-                        Some(ServiceMode::parse(value).ok_or_else(|| err("--service-type must be agent, daemon, or auto"))?);
+                    let value = value
+                        .ok_or_else(|| err("--service-type requires agent, daemon, or auto"))?;
+                    request.mode = Some(
+                        ServiceMode::parse(value)
+                            .ok_or_else(|| err("--service-type must be agent, daemon, or auto"))?,
+                    );
                     index += 1;
                 }
                 "--service-user" => {
@@ -62,16 +68,27 @@ impl ServiceRequest {
                         return Err(err("--service-user may be specified only once"));
                     }
                     let value = value.filter(|value| !value.trim().is_empty());
-                    request.user = Some(value.ok_or_else(|| err("--service-user requires a user name"))?.clone());
+                    request.user = Some(
+                        value
+                            .ok_or_else(|| err("--service-user requires a user name"))?
+                            .clone(),
+                    );
                     index += 1;
                 }
                 "--service-app" => {
-                    let invalid = || err("--service-app requires an absolute Agent VMM Host.app path");
+                    let invalid =
+                        || err("--service-app requires an absolute Agent VMM Host.app path");
                     if request.app.is_some() {
                         return Err(err("--service-app may be specified only once"));
                     }
-                    let app = PathBuf::from(value.filter(|value| !value.trim().is_empty()).ok_or_else(invalid)?);
-                    if !app.is_absolute() || app.file_name().is_none_or(|name| name != HOST_APP_NAME) {
+                    let app = PathBuf::from(
+                        value
+                            .filter(|value| !value.trim().is_empty())
+                            .ok_or_else(invalid)?,
+                    );
+                    if !app.is_absolute()
+                        || app.file_name().is_none_or(|name| name != HOST_APP_NAME)
+                    {
                         return Err(invalid());
                     }
                     request.app = Some(app);
@@ -82,7 +99,9 @@ impl ServiceRequest {
             index += 1;
         }
         if request.shared_host && request.app.is_some() {
-            return Err(err("--shared-host and --service-app are mutually exclusive"));
+            return Err(err(
+                "--shared-host and --service-app are mutually exclusive",
+            ));
         }
         Ok((request, remaining))
     }
@@ -109,16 +128,32 @@ pub struct ServiceConfig {
 impl ServiceConfig {
     pub fn read(path: &Path) -> Result<Self> {
         let data = std::fs::read(path)?;
-        let config: Self = serde_json::from_slice(&data).map_err(|_| err("Agent VMM service configuration is invalid"))?;
-        if config.version != 1 || config.mode == ServiceMode::Auto || config.user.is_empty() || config.group.is_empty() || config.uid == 0 {
+        let config: Self = serde_json::from_slice(&data)
+            .map_err(|_| err("Agent VMM service configuration is invalid"))?;
+        if config.version != 1
+            || config.mode == ServiceMode::Auto
+            || config.user.is_empty()
+            || config.group.is_empty()
+            || config.uid == 0
+        {
             return Err(err("Agent VMM service configuration is invalid"));
         }
         Ok(config)
     }
 
     /// Records the owner and the pairing policy of the installed service.
-    pub fn persist(&self, path: &Path, disable_pairing: bool, release_id: &str, euid: u32) -> Result<()> {
-        let config = Self { disable_pairing, release_id: release_id.to_string(), ..self.clone() };
+    pub fn persist(
+        &self,
+        path: &Path,
+        disable_pairing: bool,
+        release_id: &str,
+        euid: u32,
+    ) -> Result<()> {
+        let config = Self {
+            disable_pairing,
+            release_id: release_id.to_string(),
+            ..self.clone()
+        };
         let mut data = serde_json::to_vec(&config)?;
         data.push(b'\n');
         statefs::replace_file(path, &data, 0o600)?;
@@ -141,12 +176,29 @@ mod tests {
     fn service_options_are_accepted_at_any_position() {
         let (request, remaining) = ServiceRequest::extract(
             "registration-claim",
-            &arguments(&["--disable-personal-mesh-pairing", "--request-id", "r1", "--descriptor-stdin", "--service-type", "daemon", "--service-user", "worker"]),
+            &arguments(&[
+                "--disable-personal-mesh-pairing",
+                "--request-id",
+                "r1",
+                "--descriptor-stdin",
+                "--service-type",
+                "daemon",
+                "--service-user",
+                "worker",
+            ]),
         )
         .unwrap();
         assert_eq!(request.mode, Some(ServiceMode::Daemon));
         assert_eq!(request.user.as_deref(), Some("worker"));
-        assert_eq!(remaining, arguments(&["--disable-personal-mesh-pairing", "--request-id", "r1", "--descriptor-stdin"]));
+        assert_eq!(
+            remaining,
+            arguments(&[
+                "--disable-personal-mesh-pairing",
+                "--request-id",
+                "r1",
+                "--descriptor-stdin"
+            ])
+        );
     }
 
     #[test]
@@ -161,7 +213,10 @@ mod tests {
             &["--service-app", "/tmp/Other.app"],
             &["--shared-host", "--service-app", "/tmp/Agent VMM Host.app"],
         ] {
-            assert!(ServiceRequest::extract("status", &arguments(values)).is_err(), "{values:?}");
+            assert!(
+                ServiceRequest::extract("status", &arguments(values)).is_err(),
+                "{values:?}"
+            );
         }
     }
 }

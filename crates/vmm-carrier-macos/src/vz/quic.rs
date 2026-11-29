@@ -214,7 +214,9 @@ impl CarrierQuicClient {
     pub(super) async fn request_shutdown(&self) -> io::Result<()> {
         let conn = timeout(Duration::from_secs(5), self.connection())
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "carrier QUIC shutdown connect"))??;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "carrier QUIC shutdown connect")
+            })??;
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -223,7 +225,9 @@ impl CarrierQuicClient {
         let _ = send.finish();
         let ack = timeout(Duration::from_secs(20), recv.read_u8())
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dom0 shutdown ack timed out"))??;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "dom0 shutdown ack timed out")
+            })??;
         if ack != 0 {
             return Err(io::Error::other("dom0 graceful shutdown failed"));
         }

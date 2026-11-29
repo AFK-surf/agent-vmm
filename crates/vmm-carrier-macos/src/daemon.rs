@@ -107,9 +107,7 @@ async fn run_args(args: Args) -> io::Result<()> {
         .memory_bytes
         .unwrap_or((host.physicalMemory() / 2).min(available) & !((1 << 20) - 1));
     const MAX_L4H_CPUS: usize = 16;
-    let cpus = args
-        .cpus
-        .unwrap_or((host.processorCount() / 2).clamp(1, 8));
+    let cpus = args.cpus.unwrap_or((host.processorCount() / 2).clamp(1, 8));
     if cpus == 0
         || cpus > host.processorCount().min(MAX_L4H_CPUS)
         || memory < 512 << 20

@@ -54,11 +54,23 @@ pub struct PreparationError {
 
 impl PreparationError {
     pub fn at(stage: &'static str, message: impl Into<String>) -> Self {
-        Self { stage, code: format!("update_{stage}_failed"), retryable: false, cancelled: false, message: message.into() }
+        Self {
+            stage,
+            code: format!("update_{stage}_failed"),
+            retryable: false,
+            cancelled: false,
+            message: message.into(),
+        }
     }
 
     pub fn download_unavailable(message: impl Into<String>) -> Self {
-        Self { stage: "download", code: "update_download_unavailable".into(), retryable: true, cancelled: false, message: message.into() }
+        Self {
+            stage: "download",
+            code: "update_download_unavailable".into(),
+            retryable: true,
+            cancelled: false,
+            message: message.into(),
+        }
     }
 }
 
@@ -67,27 +79,94 @@ pub trait Runtime {
     fn euid(&self) -> u32;
     /// Returns false when the budget ends before the interval does.
     fn sleep(&self, interval: Duration, budget: Deadline) -> bool;
-    fn helper(&self, path: &str, arguments: &[String], input: Option<&[u8]>, budget: Deadline) -> HelperOutput;
+    fn helper(
+        &self,
+        path: &str,
+        arguments: &[String],
+        input: Option<&[u8]>,
+        budget: Deadline,
+    ) -> HelperOutput;
 
-    fn operation(&self, socket: &str, id: &str, budget: Deadline) -> Call<Option<hostv1::Operation>>;
-    fn environment(&self, socket: &str, id: &str, budget: Deadline) -> Call<Option<hostv1::AgentEnvironment>>;
-    fn registration(&self, socket: &str, id: &str, budget: Deadline) -> Call<Option<hostv1::RemoteRegistration>>;
-    fn impact_summary(&self, socket: &str, budget: Deadline) -> Call<hostv1::GetVmImpactSummaryResponse>;
+    fn operation(
+        &self,
+        socket: &str,
+        id: &str,
+        budget: Deadline,
+    ) -> Call<Option<hostv1::Operation>>;
+    fn environment(
+        &self,
+        socket: &str,
+        id: &str,
+        budget: Deadline,
+    ) -> Call<Option<hostv1::AgentEnvironment>>;
+    fn registration(
+        &self,
+        socket: &str,
+        id: &str,
+        budget: Deadline,
+    ) -> Call<Option<hostv1::RemoteRegistration>>;
+    fn impact_summary(
+        &self,
+        socket: &str,
+        budget: Deadline,
+    ) -> Call<hostv1::GetVmImpactSummaryResponse>;
     fn vm(&self, socket: &str, budget: Deadline) -> Call<Option<hostv1::Vm>>;
-    fn start_vm(&self, socket: &str, request: hostv1::StartVmRequest, budget: Deadline) -> Call<Option<hostv1::Operation>>;
-    fn stop_vm(&self, socket: &str, request: hostv1::StopVmRequest, budget: Deadline) -> Call<Option<hostv1::Operation>>;
-    fn plan_cleanup(&self, socket: &str, environment_id: &str, kind: hostv1::CleanupKind, budget: Deadline) -> Call<Option<hostv1::CleanupPlan>>;
-    fn execute_cleanup(&self, socket: &str, request: hostv1::ExecuteCleanupRequest, budget: Deadline) -> Call<Option<hostv1::Operation>>;
-    fn set_host_socket(&self, socket: &str, request: hostv1::SetHostSocketRequest, budget: Deadline) -> Call<Option<hostv1::HostSocket>>;
-    fn remove_host_socket(&self, socket: &str, request: hostv1::RemoveHostSocketRequest, budget: Deadline) -> Call<()>;
-    fn host_sockets(&self, socket: &str, environment_id: Option<String>, budget: Deadline) -> Call<Vec<hostv1::HostSocket>>;
+    fn start_vm(
+        &self,
+        socket: &str,
+        request: hostv1::StartVmRequest,
+        budget: Deadline,
+    ) -> Call<Option<hostv1::Operation>>;
+    fn stop_vm(
+        &self,
+        socket: &str,
+        request: hostv1::StopVmRequest,
+        budget: Deadline,
+    ) -> Call<Option<hostv1::Operation>>;
+    fn plan_cleanup(
+        &self,
+        socket: &str,
+        environment_id: &str,
+        kind: hostv1::CleanupKind,
+        budget: Deadline,
+    ) -> Call<Option<hostv1::CleanupPlan>>;
+    fn execute_cleanup(
+        &self,
+        socket: &str,
+        request: hostv1::ExecuteCleanupRequest,
+        budget: Deadline,
+    ) -> Call<Option<hostv1::Operation>>;
+    fn set_host_socket(
+        &self,
+        socket: &str,
+        request: hostv1::SetHostSocketRequest,
+        budget: Deadline,
+    ) -> Call<Option<hostv1::HostSocket>>;
+    fn remove_host_socket(
+        &self,
+        socket: &str,
+        request: hostv1::RemoveHostSocketRequest,
+        budget: Deadline,
+    ) -> Call<()>;
+    fn host_sockets(
+        &self,
+        socket: &str,
+        environment_id: Option<String>,
+        budget: Deadline,
+    ) -> Call<Vec<hostv1::HostSocket>>;
     /// Reads at most `options.limit` records of one container after `options.after_cursor`.
-    fn container_logs(&self, socket: &str, options: &Options, budget: Deadline) -> Result<LogPage, String>;
+    fn container_logs(
+        &self,
+        socket: &str,
+        options: &Options,
+        budget: Deadline,
+    ) -> Result<LogPage, String>;
     fn local_logs(&self, status: &Facts, options: &Options) -> Result<LogPage, String>;
 
     /// Downloads and unpacks the selected release next to the installed Host.
     /// Returns the prepared path, or an empty path when the installed Host is the target.
-    fn prepare_update(&self, options: &Options, status: &Facts) -> Result<String, PreparationError>;
+    fn prepare_update(&self, options: &Options, status: &Facts)
+    -> Result<String, PreparationError>;
     fn remove_prepared(&self, path: &str) -> std::io::Result<()>;
 }
 

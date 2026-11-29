@@ -32,24 +32,42 @@ struct Manifest {
 }
 
 fn content_id(name: &str) -> bool {
-    name.len() == 64 && name.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn read_manifest(directory: &Path) -> Result<(Manifest, String)> {
-    let data = fs::read(directory.join(MANIFEST)).map_err(|error| err(format!("read release inventory: {error}")))?;
-    let manifest: Manifest = serde_json::from_slice(&data).ok().filter(|_| data.len() <= 1 << 20).ok_or_else(|| err("release inventory is invalid"))?;
+    let data = fs::read(directory.join(MANIFEST))
+        .map_err(|error| err(format!("read release inventory: {error}")))?;
+    let manifest: Manifest = serde_json::from_slice(&data)
+        .ok()
+        .filter(|_| data.len() <= 1 << 20)
+        .ok_or_else(|| err("release inventory is invalid"))?;
     if manifest.version != 1 || !valid_id(&manifest.release_id) || manifest.files.is_empty() {
         return Err(err("release inventory is invalid"));
     }
     let mut seen = BTreeMap::new();
     for file in &manifest.files {
         let relative = Path::new(&file.path);
-        let plain = relative.components().all(|component| matches!(component, Component::Normal(_))) && relative.components().collect::<PathBuf>().as_os_str() == file.path.as_str();
-        if !plain || file.path == MANIFEST || file.size < 0 || file.sha256.len() != 64 || seen.insert(file.path.as_str(), ()).is_some() {
+        let plain = relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+            && relative.components().collect::<PathBuf>().as_os_str() == file.path.as_str();
+        if !plain
+            || file.path == MANIFEST
+            || file.size < 0
+            || file.sha256.len() != 64
+            || seen.insert(file.path.as_str(), ()).is_some()
+        {
             return Err(err("release inventory entry is invalid"));
         }
     }
-    if let Some(missing) = REQUIRED.iter().find(|required| !seen.contains_key(**required)) {
+    if let Some(missing) = REQUIRED
+        .iter()
+        .find(|required| !seen.contains_key(**required))
+    {
         return Err(err(format!("release inventory does not list {missing}")));
     }
     Ok((manifest, hex(&Sha256::digest(&data))))
@@ -66,16 +84,27 @@ fn sync_directory(path: &Path) -> Result<()> {
 
 fn copy_file(source: &Path, target: &Path, executable: bool) -> Result<()> {
     let mut input = File::open(source)?;
-    let mut output = fs::OpenOptions::new().write(true).create_new(true).mode(if executable { 0o755 } else { 0o644 }).open(target)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(if executable { 0o755 } else { 0o644 })
+        .open(target)?;
     std::io::copy(&mut input, &mut output)?;
     Ok(output.sync_all()?)
 }
 
 /// Copies every listed file and refuses a source tree with another file set.
 /// Each copied directory is synced, so a published release survives a power loss.
-fn copy_tree(source: &Path, target: &Path, relative: &Path, files: &mut BTreeMap<String, ReleaseFile>) -> Result<()> {
+fn copy_tree(
+    source: &Path,
+    target: &Path,
+    relative: &Path,
+    files: &mut BTreeMap<String, ReleaseFile>,
+) -> Result<()> {
     let directory = target.join(relative);
-    fs::DirBuilder::new().recursive(relative.as_os_str().is_empty()).create(&directory)?;
+    fs::DirBuilder::new()
+        .recursive(relative.as_os_str().is_empty())
+        .create(&directory)?;
     for entry in fs::read_dir(source.join(relative))? {
         let entry = entry?;
         let path = relative.join(entry.file_name());
@@ -88,7 +117,11 @@ fn copy_tree(source: &Path, target: &Path, relative: &Path, files: &mut BTreeMap
         } else if name == MANIFEST {
             copy_file(&entry.path(), &target.join(&path), false)?;
         } else {
-            let file = files.remove(&name).ok_or_else(|| err(format!("release entry {name} is not listed in the release inventory")))?;
+            let file = files.remove(&name).ok_or_else(|| {
+                err(format!(
+                    "release entry {name} is not listed in the release inventory"
+                ))
+            })?;
             copy_file(&entry.path(), &target.join(&path), file.executable)?;
         }
     }
@@ -104,15 +137,27 @@ pub fn install(paths: &Paths, source: &Path) -> Result<String> {
         return Ok(id);
     }
     fs::create_dir_all(&paths.install_root)?;
-    let staging = paths.install_root.join(format!(".install-{id}-{}", random_hex(8)));
-    let mut files: BTreeMap<String, ReleaseFile> = manifest.files.iter().map(|file| (file.path.clone(), file.clone())).collect();
-    let copied = copy_tree(source, &staging, Path::new(""), &mut files).and_then(|()| match files.keys().next() {
+    let staging = paths
+        .install_root
+        .join(format!(".install-{id}-{}", random_hex(8)));
+    let mut files: BTreeMap<String, ReleaseFile> = manifest
+        .files
+        .iter()
+        .map(|file| (file.path.clone(), file.clone()))
+        .collect();
+    let copied = copy_tree(source, &staging, Path::new(""), &mut files).and_then(|()| match files
+        .keys()
+        .next()
+    {
         Some(missing) => Err(err(format!("release file {missing} is missing"))),
         None => Ok(()),
     });
-    let published = copied.map_err(|error| error.context(format!("install release {}", manifest.release_id))).and_then(|()| {
-        fs::rename(&staging, &target).map_err(|error| err(format!("publish release {}: {error}", manifest.release_id)))
-    });
+    let published = copied
+        .map_err(|error| error.context(format!("install release {}", manifest.release_id)))
+        .and_then(|()| {
+            fs::rename(&staging, &target)
+                .map_err(|error| err(format!("publish release {}: {error}", manifest.release_id)))
+        });
     if published.is_err() {
         let _ = fs::remove_dir_all(&staging);
     }
@@ -124,7 +169,10 @@ pub fn install(paths: &Paths, source: &Path) -> Result<String> {
 /// The content identity that `current` links to.
 pub fn current(paths: &Paths) -> Option<String> {
     let target = fs::read_link(&paths.app).ok()?;
-    target.to_str().filter(|name| content_id(name)).map(str::to_string)
+    target
+        .to_str()
+        .filter(|name| content_id(name))
+        .map(str::to_string)
 }
 
 /// Replaces the `current` link in one rename.
@@ -132,7 +180,9 @@ pub fn switch(paths: &Paths, id: &str) -> Result<()> {
     if current(paths).as_deref() == Some(id) {
         return Ok(());
     }
-    let link = paths.install_root.join(format!(".current-{}", random_hex(8)));
+    let link = paths
+        .install_root
+        .join(format!(".current-{}", random_hex(8)));
     symlink(id, &link)?;
     if let Err(error) = fs::rename(&link, &paths.app) {
         let _ = fs::remove_file(&link);
@@ -179,12 +229,30 @@ mod tests {
     fn a_release_is_installed_by_content_and_switched_by_one_link() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
-        let paths = Paths { install_root: root.path().join("opt"), app: root.path().join("opt/current"), ..Paths::default() };
+        let paths = Paths {
+            install_root: root.path().join("opt"),
+            app: root.path().join("opt/current"),
+            ..Paths::default()
+        };
         let first = release(root.path(), "first", "agent-vmm-1", None);
         let id = install(&paths, &first).unwrap();
-        assert_eq!(install(&paths, &first).unwrap(), id, "an installed release is not copied again");
-        assert_eq!(release_id(&paths.install_root.join(&id)).unwrap(), "agent-vmm-1");
-        assert_eq!(fs::metadata(paths.install_root.join(&id).join("agent-vmm")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            install(&paths, &first).unwrap(),
+            id,
+            "an installed release is not copied again"
+        );
+        assert_eq!(
+            release_id(&paths.install_root.join(&id)).unwrap(),
+            "agent-vmm-1"
+        );
+        assert_eq!(
+            fs::metadata(paths.install_root.join(&id).join("agent-vmm"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
         switch(&paths, &id).unwrap();
         assert_eq!(current(&paths).as_deref(), Some(id.as_str()));
 
@@ -198,12 +266,30 @@ mod tests {
     #[test]
     fn a_tree_that_differs_from_its_inventory_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let paths = Paths { install_root: root.path().join("opt"), app: root.path().join("opt/current"), ..Paths::default() };
+        let paths = Paths {
+            install_root: root.path().join("opt"),
+            app: root.path().join("opt/current"),
+            ..Paths::default()
+        };
         let extra = release(root.path(), "extra", "agent-vmm-1", Some("unlisted"));
-        assert!(install(&paths, &extra).unwrap_err().message.contains("is not listed"));
+        assert!(
+            install(&paths, &extra)
+                .unwrap_err()
+                .message
+                .contains("is not listed")
+        );
         let missing = release(root.path(), "missing", "agent-vmm-1", None);
         fs::remove_file(missing.join("guest/manifest.json")).unwrap();
-        assert!(install(&paths, &missing).unwrap_err().message.contains("is missing"));
-        assert_eq!(fs::read_dir(&paths.install_root).unwrap().count(), 0, "a failed installation leaves no directory");
+        assert!(
+            install(&paths, &missing)
+                .unwrap_err()
+                .message
+                .contains("is missing")
+        );
+        assert_eq!(
+            fs::read_dir(&paths.install_root).unwrap().count(),
+            0,
+            "a failed installation leaves no directory"
+        );
     }
 }

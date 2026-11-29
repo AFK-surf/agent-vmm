@@ -3,8 +3,8 @@ use agent_vmm_proto::appliance::v1 as a;
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{path::Path, sync::Mutex, time::SystemTime};
-use vmm_rpc::Status;
 use vmm_mcp::TokenAuthority;
+use vmm_rpc::Status;
 
 const INSTALLATION: &str = "agent-vmm-mcp";
 pub struct McpManagement {

@@ -40,7 +40,12 @@ pub trait Steps {
     fn verify(&mut self) -> Result<()>;
 }
 
-pub fn cutover(progress: &mut CutoverProgress, reset: bool, remove: bool, steps: &mut dyn Steps) -> Result<()> {
+pub fn cutover(
+    progress: &mut CutoverProgress,
+    reset: bool,
+    remove: bool,
+    steps: &mut dyn Steps,
+) -> Result<()> {
     if progress.effects_verified {
         return Ok(());
     }
@@ -87,32 +92,57 @@ pub struct StartFailure {
 }
 
 pub fn read_start_failure(context: &Context, paths: &Paths) -> Option<StartFailure> {
-    let data = journal::Journal::open(context, paths).ok()?.dir().read(START_FAILURE_FILE, 4 << 10).ok()?;
-    serde_json::from_slice::<StartFailure>(&data).ok().filter(|failure| !failure.code.is_empty())
+    let data = journal::Journal::open(context, paths)
+        .ok()?
+        .dir()
+        .read(START_FAILURE_FILE, 4 << 10)
+        .ok()?;
+    serde_json::from_slice::<StartFailure>(&data)
+        .ok()
+        .filter(|failure| !failure.code.is_empty())
 }
 
 fn schema_failure(failure: &StartFailure) -> Error {
-    let message = format!("Host refused its database: {} (data schema {}, current schema {})", failure.code, failure.data_schema, failure.current_schema);
+    let message = format!(
+        "Host refused its database: {} (data schema {}, current schema {})",
+        failure.code, failure.data_schema, failure.current_schema
+    );
     Error::new(Kind::Maintenance(HOST_START_FAILED.into()), message)
 }
 
 /// Loads the service and waits for a healthy VM. A Host that refuses its
 /// database ends the wait at once, because no retry changes the refusal.
-pub fn restore_host(context: &Context, paths: &Paths, request_id: &str, repair: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+pub fn restore_host(
+    context: &Context,
+    paths: &Paths,
+    request_id: &str,
+    repair: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
     match std::fs::remove_file(paths.application_data.join(START_FAILURE_FILE)) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
     repair()?;
-    let mut refused = || read_start_failure(context, paths).map_or(Ok(()), |failure| Err(schema_failure(&failure)));
+    let mut refused = || {
+        read_start_failure(context, paths).map_or(Ok(()), |failure| Err(schema_failure(&failure)))
+    };
     refused()?;
-    let started = operator::ensure_vm_started_until(context, paths, request_id, Deadline::after(INIT_TIMEOUT), &mut refused);
+    let started = operator::ensure_vm_started_until(
+        context,
+        paths,
+        request_id,
+        Deadline::after(INIT_TIMEOUT),
+        &mut refused,
+    );
     refused()?;
     started
 }
 
 pub fn restore_request_id(id: &str, attempt: u32) -> String {
-    format!("maintenance-restore-{}-{attempt}", hex(&Sha256::digest(id.as_bytes())[..16]))
+    format!(
+        "maintenance-restore-{}-{attempt}",
+        hex(&Sha256::digest(id.as_bytes())[..16])
+    )
 }
 
 #[cfg(test)]
@@ -128,7 +158,11 @@ mod tests {
     impl Recorded {
         fn effect(&mut self, name: &'static str) -> Result<()> {
             self.log.push(name.into());
-            if self.fail == Some(name) { Err(crate::error::err(format!("{name} failed"))) } else { Ok(()) }
+            if self.fail == Some(name) {
+                Err(crate::error::err(format!("{name} failed")))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -160,14 +194,47 @@ mod tests {
     #[test]
     fn a_retry_resumes_after_the_committed_effects() {
         let mut progress = CutoverProgress::default();
-        let mut first = Recorded { fail: Some("restore"), ..Recorded::default() };
+        let mut first = Recorded {
+            fail: Some("restore"),
+            ..Recorded::default()
+        };
         assert!(cutover(&mut progress, true, false, &mut first).is_err());
-        assert_eq!(first.log, ["save:stop", "stop", "save:reset", "reset", "save:reset", "save:replace", "replace", "save:replace", "save:restore", "restore"]);
-        assert_eq!(progress, CutoverProgress { data_cleared: true, software_installed: true, ..CutoverProgress::default() });
+        assert_eq!(
+            first.log,
+            [
+                "save:stop",
+                "stop",
+                "save:reset",
+                "reset",
+                "save:reset",
+                "save:replace",
+                "replace",
+                "save:replace",
+                "save:restore",
+                "restore"
+            ]
+        );
+        assert_eq!(
+            progress,
+            CutoverProgress {
+                data_cleared: true,
+                software_installed: true,
+                ..CutoverProgress::default()
+            }
+        );
 
         let mut second = Recorded::default();
         cutover(&mut progress, true, false, &mut second).unwrap();
-        assert_eq!(second.log, ["save:restore", "restore", "save:settled", "verify", "save:settled"]);
+        assert_eq!(
+            second.log,
+            [
+                "save:restore",
+                "restore",
+                "save:settled",
+                "verify",
+                "save:settled"
+            ]
+        );
         assert!(progress.effects_verified);
         let mut third = Recorded::default();
         cutover(&mut progress, true, false, &mut third).unwrap();
@@ -179,12 +246,27 @@ mod tests {
         let mut progress = CutoverProgress::default();
         let mut steps = Recorded::default();
         cutover(&mut progress, false, true, &mut steps).unwrap();
-        assert_eq!(steps.log, ["save:stop", "stop", "save:replace", "remove", "save:replace", "save:settled", "verify", "save:settled"]);
+        assert_eq!(
+            steps.log,
+            [
+                "save:stop",
+                "stop",
+                "save:replace",
+                "remove",
+                "save:replace",
+                "save:settled",
+                "verify",
+                "save:settled"
+            ]
+        );
     }
 
     #[test]
     fn restore_requests_are_stable_per_attempt() {
         let id = restore_request_id("request-1", 2);
-        assert!(id.starts_with("maintenance-restore-") && id.ends_with("-2") && id.len() == 54, "{id}");
+        assert!(
+            id.starts_with("maintenance-restore-") && id.ends_with("-2") && id.len() == 54,
+            "{id}"
+        );
     }
 }

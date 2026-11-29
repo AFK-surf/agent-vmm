@@ -79,7 +79,8 @@ pub struct LocalDom0Backend {
     pub(crate) effects: Mutex<()>,
     pub(crate) routes: Mutex<crate::policy::Routes>,
     pub(crate) shares: crate::host_share::Shares,
-    pub(crate) remote_shares: std::sync::RwLock<Option<Arc<dyn crate::host_share::RemoteShareDialer>>>,
+    pub(crate) remote_shares:
+        std::sync::RwLock<Option<Arc<dyn crate::host_share::RemoteShareDialer>>>,
     pub(crate) remote_image_upload: tokio::sync::Semaphore,
     pub(crate) remote_mounts: tokio::sync::Semaphore,
     pub(crate) mounts: crate::helper_vm::MountLocks,
@@ -163,10 +164,7 @@ impl LocalDom0Backend {
             _instance: instance,
         })
     }
-    pub fn set_remote_share_dialer(
-        &self,
-        dialer: Arc<dyn crate::host_share::RemoteShareDialer>,
-    ) {
+    pub fn set_remote_share_dialer(&self, dialer: Arc<dyn crate::host_share::RemoteShareDialer>) {
         if let Ok(mut guard) = self.remote_shares.write() {
             *guard = Some(dialer);
         }

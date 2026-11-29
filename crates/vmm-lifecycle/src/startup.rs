@@ -45,15 +45,39 @@ const HOST_MARKER: &str = "vmm_start=";
 const GUEST_MARKER: &str = "guest_startup=";
 
 pub fn read(paths: &Paths, operation: Option<&LifecycleOperation>) -> Option<StartupEvidence> {
-    let mut result = StartupEvidence { request_id: operation.map(|operation| operation.request_id.clone()).unwrap_or_default(), ..StartupEvidence::default() };
+    let mut result = StartupEvidence {
+        request_id: operation
+            .map(|operation| operation.request_id.clone())
+            .unwrap_or_default(),
+        ..StartupEvidence::default()
+    };
     let sources = [
-        (paths.service_logs.join("host.stderr.log"), HOST_MARKER, "host_start_log"),
-        (paths.logs.join("serial.log.previous"), GUEST_MARKER, "guest_serial_log"),
-        (paths.logs.join("serial.log"), GUEST_MARKER, "guest_serial_log"),
+        (
+            paths.service_logs.join("host.stderr.log"),
+            HOST_MARKER,
+            "host_start_log",
+        ),
+        (
+            paths.logs.join("serial.log.previous"),
+            GUEST_MARKER,
+            "guest_serial_log",
+        ),
+        (
+            paths.logs.join("serial.log"),
+            GUEST_MARKER,
+            "guest_serial_log",
+        ),
     ];
     for (path, marker, name) in sources {
-        let Ok((data, modified)) = statefs::read_tail(&path, LOG_READ_LIMIT) else { continue };
-        if apply(&mut result, &String::from_utf8_lossy(&data), marker, operation) {
+        let Ok((data, modified)) = statefs::read_tail(&path, LOG_READ_LIMIT) else {
+            continue;
+        };
+        if apply(
+            &mut result,
+            &String::from_utf8_lossy(&data),
+            marker,
+            operation,
+        ) {
             result.source = name.to_string();
             result.observed_at = timefmt::format_system(modified);
         }
@@ -61,21 +85,40 @@ pub fn read(paths: &Paths, operation: Option<&LifecycleOperation>) -> Option<Sta
     (!result.current_stage.is_empty() || result.failure_confirmed).then_some(result)
 }
 
-fn apply(result: &mut StartupEvidence, data: &str, marker: &str, operation: Option<&LifecycleOperation>) -> bool {
+fn apply(
+    result: &mut StartupEvidence,
+    data: &str,
+    marker: &str,
+    operation: Option<&LifecycleOperation>,
+) -> bool {
     let guest = marker == GUEST_MARKER;
     // Guest stages belong to the Host start that is already identified and still open.
-    if guest && (result.operation_id.is_empty() || result.failure_confirmed || result.current_stage == "wait_guest_health" && result.current_state == "succeeded") {
+    if guest
+        && (result.operation_id.is_empty()
+            || result.failure_confirmed
+            || result.current_stage == "wait_guest_health" && result.current_state == "succeeded")
+    {
         return false;
     }
     let mut guest_current = String::new();
     let mut applied = false;
     for line in data.lines().filter(|line| line.len() <= LINE_LIMIT) {
-        let Some(index) = line.find(marker) else { continue };
-        let Ok(record) = serde_json::from_str::<Record>(&line[index + marker.len()..]) else { continue };
-        if record.stage.is_empty() || operation.is_some_and(|operation| !record.request_id.is_empty() && record.request_id != operation.request_id) {
+        let Some(index) = line.find(marker) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<Record>(&line[index + marker.len()..]) else {
+            continue;
+        };
+        if record.stage.is_empty()
+            || operation.is_some_and(|operation| {
+                !record.request_id.is_empty() && record.request_id != operation.request_id
+            })
+        {
             continue;
         }
-        let other_start = !result.operation_id.is_empty() && !record.operation_id.is_empty() && record.operation_id != result.operation_id;
+        let other_start = !result.operation_id.is_empty()
+            && !record.operation_id.is_empty()
+            && record.operation_id != result.operation_id;
         if other_start && !guest && operation.is_none() {
             *result = StartupEvidence::default();
             guest_current.clear();
@@ -120,18 +163,39 @@ mod tests {
         assert!(apply(&mut result, host, HOST_MARKER, None));
         let guest = "guest_startup={\"stage\":\"mount\",\"state\":\"started\"}\nguest_startup={\"stage\":\"network\",\"state\":\"started\"}\nguest_startup={\"stage\":\"network\",\"state\":\"failed\",\"error\":\"no link\"}\n";
         assert!(apply(&mut result, guest, GUEST_MARKER, None));
-        assert_eq!((result.operation_id.as_str(), result.request_id.as_str()), ("op-1", "r1"));
-        assert_eq!((result.last_successful_stage.as_str(), result.failure_stage.as_str(), result.failure_message.as_str()), ("mount", "network", "no link"));
+        assert_eq!(
+            (result.operation_id.as_str(), result.request_id.as_str()),
+            ("op-1", "r1")
+        );
+        assert_eq!(
+            (
+                result.last_successful_stage.as_str(),
+                result.failure_stage.as_str(),
+                result.failure_message.as_str()
+            ),
+            ("mount", "network", "no link")
+        );
         assert!(result.failure_confirmed);
-        assert!(!apply(&mut result, guest, GUEST_MARKER, None), "a confirmed failure is final");
+        assert!(
+            !apply(&mut result, guest, GUEST_MARKER, None),
+            "a confirmed failure is final"
+        );
     }
 
     #[test]
     fn records_of_another_request_are_ignored() {
-        let operation = LifecycleOperation { request_id: "r2".into(), ..LifecycleOperation::default() };
+        let operation = LifecycleOperation {
+            request_id: "r2".into(),
+            ..LifecycleOperation::default()
+        };
         let mut result = StartupEvidence::default();
         let host = "vmm_start={\"operation_id\":\"op-1\",\"request_id\":\"r1\",\"stage\":\"boot\",\"state\":\"failed\",\"error\":\"old\"}\n";
         assert!(!apply(&mut result, host, HOST_MARKER, Some(&operation)));
-        assert!(!apply(&mut result, "guest_startup={\"stage\":\"mount\",\"state\":\"started\"}\n", GUEST_MARKER, Some(&operation)));
+        assert!(!apply(
+            &mut result,
+            "guest_startup={\"stage\":\"mount\",\"state\":\"started\"}\n",
+            GUEST_MARKER,
+            Some(&operation)
+        ));
     }
 }

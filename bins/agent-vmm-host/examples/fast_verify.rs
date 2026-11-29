@@ -15,8 +15,7 @@ mod macos {
         host::HostState,
     };
     use agent_vmm_proto::host::v1::{
-        self as h,
-        agent_runtime_service_client::AgentRuntimeServiceClient,
+        self as h, agent_runtime_service_client::AgentRuntimeServiceClient,
         agent_runtime_service_server::AgentRuntimeServiceServer,
     };
     use clap::Parser;
@@ -516,7 +515,10 @@ mod macos {
         // 1. Import tiny OCI image into both scopes and start 2 containers with 16 GiB volumes each.
         let archive_bytes = fs::read(&args.oci_archive)?;
         let archive_sha = decode_hex_32(&args.oci_archive_sha256)?;
-        for (req_id, c) in [("import-shell", &mut client), ("import-svc", &mut svc_client)] {
+        for (req_id, c) in [
+            ("import-shell", &mut client),
+            ("import-svc", &mut svc_client),
+        ] {
             let header = h::ImportImageHeader {
                 request_id: req_id.into(),
                 image_reference: "example.com/tiny-busybox:latest".into(),
@@ -744,13 +746,19 @@ mod macos {
         )
         .await?;
         if code != 0 || stdout != "from-host" {
-            return Err(format!("exec readback mismatch ({code}): stdout={stdout:?} stderr={stderr:?}").into());
+            return Err(format!(
+                "exec readback mismatch ({code}): stdout={stdout:?} stderr={stderr:?}"
+            )
+            .into());
         }
         let default_vol_absent = matches!(
             core.store.volume(shell_scope_id, DEFAULT_VOLUME),
             Err(vmm_core::Error::Missing(_))
         );
-        assert!(default_vol_absent, "__default_workspace must not be created");
+        assert!(
+            default_vol_absent,
+            "__default_workspace must not be created"
+        );
 
         // 3. Public DNS + HTTPS :443 egress check inside container 1.
         let (dns_code, dns_out, dns_err) = exec_cmd(
@@ -818,7 +826,9 @@ mod macos {
         loop {
             match build_stream.message().await {
                 Ok(Some(m)) => match m.event {
-                    Some(h::build_image_response::Event::Result(r)) => built_digest = Some(r.digest),
+                    Some(h::build_image_response::Event::Result(r)) => {
+                        built_digest = Some(r.digest)
+                    }
                     Some(h::build_image_response::Event::Progress(p)) => {
                         build_logs.push(p);
                     }

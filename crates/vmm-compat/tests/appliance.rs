@@ -44,10 +44,9 @@ async fn open(root: &Path) -> (Client, TestServer) {
     let socket = tokio::net::UnixListener::bind(&endpoint).unwrap();
     let (stop, closed) = tokio::sync::oneshot::channel();
     let job = tokio::spawn(
-        vmm_rpc::Router::new(service)
-            .serve_unix(socket, 128, async {
-                let _ = closed.await;
-            }),
+        vmm_rpc::Router::new(service).serve_unix(socket, 128, async {
+            let _ = closed.await;
+        }),
     );
     let channel = vmm_rpc::Client::unix(&endpoint);
     (Client::new(channel), TestServer { stop, task: job })

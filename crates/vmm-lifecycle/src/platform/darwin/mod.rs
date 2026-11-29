@@ -25,19 +25,34 @@ use std::path::Path;
 /// A lifecycle mutation changes the state of the service user. Root runs only the fixed service executor.
 pub fn check_mutation_user(euid: u32) -> Result<()> {
     if euid == 0 {
-        return Err(err("lifecycle business mutations must run as the configured non-root service user; use agent-vmm-service-executor only for fixed system jobs"));
+        return Err(err(
+            "lifecycle business mutations must run as the configured non-root service user; use agent-vmm-service-executor only for fixed system jobs",
+        ));
     }
     Ok(())
 }
 
 pub fn validate_prepared_update(paths: &Paths, source: &Path) -> Result<()> {
     if source.parent() != paths.app.parent() || source == paths.app {
-        return Err(err("prepared update must be a hidden sibling of the installed Host app"));
+        return Err(err(
+            "prepared update must be a hidden sibling of the installed Host app",
+        ));
     }
     Ok(())
 }
 
-pub fn update_application(context: &Context, paths: &Paths, source: &Path, release_id: &str, request_id: &str) -> Result<()> {
-    let mut actions = actions::Update { context, paths, release_id, request_id };
+pub fn update_application(
+    context: &Context,
+    paths: &Paths,
+    source: &Path,
+    release_id: &str,
+    request_id: &str,
+) -> Result<()> {
+    let mut actions = actions::Update {
+        context,
+        paths,
+        release_id,
+        request_id,
+    };
     crate::update::run(context, paths, source, release_id, request_id, &mut actions)
 }

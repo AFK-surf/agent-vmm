@@ -211,7 +211,10 @@ async fn signed_endpoint_serves_only_live_trusted_service_routes_over_iroh() {
             let node = dial.clone();
             let addr = addr.clone();
             Box::pin(async move {
-                let tunnel = node.open(Channel::Service, addr).await.map_err(|e| Status::unavailable(e.to_string()))?;
+                let tunnel = node
+                    .open(Channel::Service, addr)
+                    .await
+                    .map_err(|e| Status::unavailable(e.to_string()))?;
                 Ok(Box::new(tunnel.into_io()) as vmm_rpc::Transport)
             })
         });

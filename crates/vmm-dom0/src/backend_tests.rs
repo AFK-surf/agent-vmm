@@ -856,10 +856,16 @@ async fn stage_erofs_promotes_idempotently_and_recovers_orphaned_stage_on_restar
         .await?;
         assert!(!stage.source.staged_extent.is_empty());
         assert_eq!(b.disk_accounting()?.2, 0); // zero bytes on staging filesystem
-        assert!(b.pool.has_object(&format!("stage/{}", stage.source.staged_extent))?);
+        assert!(
+            b.pool
+                .has_object(&format!("stage/{}", stage.source.staged_extent))?
+        );
         let artifact = b.install_image_artifact(&stage.source).await?;
         assert_eq!(artifact.physical_bytes, physical_bytes);
-        assert!(!b.pool.has_object(&format!("stage/{}", stage.source.staged_extent))?);
+        assert!(
+            !b.pool
+                .has_object(&format!("stage/{}", stage.source.staged_extent))?
+        );
         assert!(b.image_installed(digest)?);
         drop(stage);
         Ok::<_, Error>(())
@@ -1089,11 +1095,7 @@ async fn erofs_bundle_local_and_remote_streaming_short_circuit_and_rejects_adver
             matches!(err, Error::Invalid(_)),
             "local {name} should return Error::Invalid, got {err:?}"
         );
-        assert_eq!(
-            b.disk_accounting()?.0,
-            0,
-            "local {name} leaked pool bytes"
-        );
+        assert_eq!(b.disk_accounting()?.0, 0, "local {name} leaked pool bytes");
         assert!(b.catalog().staged_tokens()?.is_empty());
 
         // Remote path
@@ -1114,11 +1116,7 @@ async fn erofs_bundle_local_and_remote_streaming_short_circuit_and_rejects_adver
             matches!(err, Error::Invalid(_)),
             "remote {name} should return Error::Invalid, got {err:?}"
         );
-        assert_eq!(
-            b.disk_accounting()?.0,
-            0,
-            "remote {name} leaked pool bytes"
-        );
+        assert_eq!(b.disk_accounting()?.0, 0, "remote {name} leaked pool bytes");
     }
 
     // 4. Direct serve_erofs also rejects raw EROFS upload with forged superblock magic.

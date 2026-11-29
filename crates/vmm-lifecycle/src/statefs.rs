@@ -18,7 +18,10 @@ pub struct FileOwner {
 
 pub struct StateDir(OwnedFd);
 
-const DIRECTORY: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 
 fn single_name(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
@@ -29,7 +32,11 @@ fn single_name(name: &str) -> Result<()> {
 
 fn chown(fd: BorrowedFd<'_>, owner: Option<FileOwner>) -> Result<()> {
     if let Some(owner) = owner {
-        rustix::fs::fchown(fd, Some(Uid::from_raw(owner.uid)), Some(Gid::from_raw(owner.gid)))?;
+        rustix::fs::fchown(
+            fd,
+            Some(Uid::from_raw(owner.uid)),
+            Some(Gid::from_raw(owner.gid)),
+        )?;
     }
     Ok(())
 }
@@ -42,7 +49,9 @@ pub fn random_hex(bytes: usize) -> String {
     let mut value = vec![0u8; bytes];
     // The identifier only has to be unique; the clock replaces a failed generator.
     if getrandom::fill(&mut value).is_err() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         return format!("{nanos:x}");
     }
     hex(&value)
@@ -57,7 +66,12 @@ impl StateDir {
 
     pub fn child(&self, name: &str) -> Result<Self> {
         single_name(name)?;
-        Ok(Self(rustix::fs::openat(&self.0, name, DIRECTORY, Mode::empty())?))
+        Ok(Self(rustix::fs::openat(
+            &self.0,
+            name,
+            DIRECTORY,
+            Mode::empty(),
+        )?))
     }
 
     /// Opens `name`, creating it with mode 0700 when it is missing.
@@ -99,10 +113,17 @@ impl StateDir {
     }
 
     /// Replaces `name` with complete contents and syncs the directory.
-    pub fn write(&self, name: &str, data: &[u8], mode: u32, owner: Option<FileOwner>) -> Result<()> {
+    pub fn write(
+        &self,
+        name: &str,
+        data: &[u8],
+        mode: u32,
+        owner: Option<FileOwner>,
+    ) -> Result<()> {
         single_name(name)?;
         let temporary = format!(".{name}.{}.tmp", random_hex(8));
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = rustix::fs::openat(&self.0, &temporary, flags, Mode::from_raw_mode(mode as _))?;
         let published = (|| -> Result<()> {
             rustix::fs::fchmod(&fd, Mode::from_raw_mode(mode as _))?;
@@ -125,11 +146,12 @@ impl StateDir {
         single_name(name)?;
         let flags = OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mode = Mode::RUSR | Mode::WUSR;
-        let fd = match rustix::fs::openat(&self.0, name, flags | OFlags::CREATE | OFlags::EXCL, mode) {
-            Err(rustix::io::Errno::EXIST) => rustix::fs::openat(&self.0, name, flags, mode),
-            other => other,
-        }
-        .map_err(|error| Error::from(error).context(format!("openat {name}")))?;
+        let fd =
+            match rustix::fs::openat(&self.0, name, flags | OFlags::CREATE | OFlags::EXCL, mode) {
+                Err(rustix::io::Errno::EXIST) => rustix::fs::openat(&self.0, name, flags, mode),
+                other => other,
+            }
+            .map_err(|error| Error::from(error).context(format!("openat {name}")))?;
         if FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) != FileType::RegularFile {
             return Err(err("lifecycle state is not a regular file"));
         }
@@ -180,7 +202,11 @@ impl StateDir {
 /// Reads at most `limit` bytes from the end of a regular file, with its modification time.
 pub fn read_tail(path: &Path, limit: u64) -> Result<(Vec<u8>, std::time::SystemTime)> {
     use std::io::{Seek, SeekFrom};
-    let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
     let mut file = File::from(fd);
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -194,7 +220,12 @@ pub fn read_tail(path: &Path, limit: u64) -> Result<(Vec<u8>, std::time::SystemT
 
 /// Replaces a file below a caller-trusted directory, as the service definition writer needs.
 pub fn replace_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| err("file has no parent directory"))?;
-    let name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| err("file name is invalid"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| err("file has no parent directory"))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| err("file name is invalid"))?;
     StateDir::open(parent, None)?.write(name, data, mode, None)
 }

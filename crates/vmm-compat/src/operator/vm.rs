@@ -9,8 +9,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
-use vmm_rpc::{Code, Status};
 use vmm_core::Core;
+use vmm_rpc::{Code, Status};
 
 #[async_trait]
 pub trait VmControl: Send + Sync {

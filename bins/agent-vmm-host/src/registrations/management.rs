@@ -1,13 +1,13 @@
 use super::{Active, ExternalRegistrations, State, policy};
 use agent_vmm_proto::host::v1 as h;
 use std::sync::Arc;
-use vmm_rpc::{Code, Status};
 use vmm_compat::{
     error::{host_status, invalid_field},
     operator::RegistrationManagement,
 };
 use vmm_core::{Core, Error, Limits, ManagedPhase, ManagedRegistration, RegistrationChange};
 use vmm_remote_salix::{Connector, ConnectorConfig, Gateway};
+use vmm_rpc::{Code, Status};
 use zeroize::Zeroizing;
 
 pub(super) struct ConnectorRuntime {

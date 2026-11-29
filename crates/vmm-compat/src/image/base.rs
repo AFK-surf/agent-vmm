@@ -9,8 +9,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-use vmm_rpc::Status;
 use vmm_core::{Digest, Store};
+use vmm_rpc::Status;
 
 fn io_error(_: std::io::Error) -> Status {
     Status::unavailable("build base archive storage unavailable")

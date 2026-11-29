@@ -6,9 +6,9 @@ use std::{
     sync::{Arc, LazyLock},
     time::SystemTime,
 };
-use vmm_rpc::Status;
 use uuid::Uuid;
 use vmm_core::{Origin, ScopeState, Store};
+use vmm_rpc::Status;
 
 const PAGE: usize = 32;
 static BOOT_ID: LazyLock<String> = LazyLock::new(|| Uuid::new_v4().to_string());

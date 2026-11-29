@@ -1,12 +1,12 @@
 //! Select build guests through the backend owning their boot and their work disks.
 use crate::Dom0Workspaces;
 use async_trait::async_trait;
-use vmm_rpc::Status;
 use vmm_compat::{
     error::core_status,
     image::build::{BuildBackend, BuildGuest, GuestLease},
 };
 use vmm_core::{EgressMode, Scope};
+use vmm_rpc::Status;
 
 struct LocalLease(vmm_dom0::build_vm::BuildVm);
 #[async_trait]

@@ -42,10 +42,10 @@ async fn operator_enrolls_updates_and_revokes_across_host_restart() {
         });
         let verify = async {
             let rpc_socket = socket.clone();
-        let channel = tokio::time::timeout(Duration::from_secs(5), async {
+            let channel = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     if tokio::net::UnixStream::connect(&rpc_socket).await.is_ok() {
-                    break vmm_rpc::Client::unix(&rpc_socket);
+                        break vmm_rpc::Client::unix(&rpc_socket);
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }

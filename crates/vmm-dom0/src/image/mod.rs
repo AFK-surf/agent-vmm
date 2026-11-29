@@ -132,9 +132,7 @@ impl Content<'_> {
                     .reopen()?,
             )),
             Self::IndexedTar(archive, entries) => {
-                let &(offset, len) = entries
-                    .get(&key)
-                    .ok_or(Error::Missing("archive member"))?;
+                let &(offset, len) = entries.get(&key).ok_or(Error::Missing("archive member"))?;
                 let mut file = File::open(archive)?;
                 file.seek(SeekFrom::Start(offset))?;
                 Ok(BlobReader::Slice {

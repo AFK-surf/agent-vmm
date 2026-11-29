@@ -32,7 +32,11 @@ fn digest(path: &Path) -> Result<String> {
 
 /// The carrier identity of the release in `app`.
 pub fn identity(app: &Path) -> Result<Identity> {
-    Ok(Identity { version: 1, carrier_sha256: digest(&app.join(CARRIER_EXECUTABLE))?, guest_sha256: digest(&app.join(GUEST_MANIFEST))? })
+    Ok(Identity {
+        version: 1,
+        carrier_sha256: digest(&app.join(CARRIER_EXECUTABLE))?,
+        guest_sha256: digest(&app.join(GUEST_MANIFEST))?,
+    })
 }
 
 fn recorded(context: &Context, paths: &Paths) -> Option<Identity> {
@@ -52,5 +56,6 @@ pub fn started_from(context: &Context, paths: &Paths, app: &Path) -> bool {
 /// True when a replacement of the Host by the release in `app` can leave the carrier and its VM running.
 pub fn survives(context: &Context, paths: &Paths, app: &Path, deadline: Deadline) -> bool {
     let target = format!("{}/{}", launchd::domain(paths), Job::Carrier.label());
-    started_from(context, paths, app) && launchd::observe(context, &target, deadline).is_ok_and(|facts| facts.running)
+    started_from(context, paths, app)
+        && launchd::observe(context, &target, deadline).is_ok_and(|facts| facts.running)
 }

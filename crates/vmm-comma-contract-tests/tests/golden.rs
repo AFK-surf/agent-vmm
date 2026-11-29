@@ -3,7 +3,7 @@
 //! they pin the protocol surface. `tests/live.rs` applies the same models to
 //! a real build.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use vmm_comma_contract_tests::{consumer, descriptor, golden, golden_dir, protolock, signing};
 
 fn cases<'a>(file: &'a Value, section: &str) -> &'a Vec<Value> {

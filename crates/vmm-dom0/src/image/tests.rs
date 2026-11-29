@@ -240,24 +240,37 @@ fn security_xattr_in_layer_is_rejected() -> Result<()> {
 #[test]
 fn plain_erofs_matches_fsck_for_deep_tree_links_and_special_modes() -> Result<()> {
     let mut layer = Builder::new(Vec::new());
-    let mut add_mode = |name: &str, data: &[u8], kind: EntryType, mode: u32, target: Option<&str>| {
-        let mut h = Header::new_gnu();
-        h.set_entry_type(kind);
-        h.set_mode(mode);
-        h.set_uid(0);
-        h.set_gid(0);
-        h.set_mtime(42);
-        h.set_size(data.len() as u64);
-        if let Some(t) = target {
-            layer.append_link(&mut h, name, t).unwrap();
-        } else {
-            layer.append_data(&mut h, name, data).unwrap();
-        }
-    };
+    let mut add_mode =
+        |name: &str, data: &[u8], kind: EntryType, mode: u32, target: Option<&str>| {
+            let mut h = Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_mode(mode);
+            h.set_uid(0);
+            h.set_gid(0);
+            h.set_mtime(42);
+            h.set_size(data.len() as u64);
+            if let Some(t) = target {
+                layer.append_link(&mut h, name, t).unwrap();
+            } else {
+                layer.append_data(&mut h, name, data).unwrap();
+            }
+        };
     add_mode("tmp", b"", EntryType::Directory, 0o1777, None);
     add_mode("a/b/c/d", b"", EntryType::Directory, 0o755, None);
-    add_mode("a/b/c/d/suid", b"suid-binary", EntryType::Regular, 0o4755, None);
-    add_mode("a/b/c/d/hard", b"", EntryType::Link, 0o4755, Some("a/b/c/d/suid"));
+    add_mode(
+        "a/b/c/d/suid",
+        b"suid-binary",
+        EntryType::Regular,
+        0o4755,
+        None,
+    );
+    add_mode(
+        "a/b/c/d/hard",
+        b"",
+        EntryType::Link,
+        0o4755,
+        Some("a/b/c/d/suid"),
+    );
     add_mode("a/b/c/d/sym", b"", EntryType::Symlink, 0o777, Some("suid"));
     add_mode("a/b/c/d/empty", b"", EntryType::Regular, 0o644, None);
     for i in 0..20 {
@@ -322,7 +335,10 @@ fn plain_erofs_matches_fsck_for_deep_tree_links_and_special_modes() -> Result<()
             String::from_utf8_lossy(&report.stderr)
         );
         let at = |f: &str| extracted.path().join(f);
-        assert_eq!(std::fs::metadata(at("tmp"))?.permissions().mode() & 0o7777, 0o1777);
+        assert_eq!(
+            std::fs::metadata(at("tmp"))?.permissions().mode() & 0o7777,
+            0o1777
+        );
         assert_eq!(
             std::fs::metadata(at("a/b/c/d/suid"))?.permissions().mode() & 0o7777,
             0o4755

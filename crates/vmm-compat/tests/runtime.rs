@@ -23,13 +23,13 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use vmm_rpc::Code;
 use vmm_compat::{
     Containers, runtime::RuntimeService, session::RuntimeAuth, workspace::WorkspaceService,
 };
 use vmm_core::{
     Core, EgressMode, ImageSource, Limits, Origin, Scope, ScopeState, Store, fake::FakeDom0Backend,
 };
+use vmm_rpc::Code;
 use zeroize::Zeroizing;
 
 #[tokio::test]
@@ -106,13 +106,13 @@ async fn session_drives_workload_and_workspace_over_rpc() {
     let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
     let server = tokio::spawn(
         vmm_rpc::Router::new(vmm_compat::operator::LocalOperatorServer(Arc::new(
-                operator,
-            )))
-            .add_service(vmm_rpc::Intercepted::new(
-                AgentRuntimeServiceServer::from_arc(runtime.clone()),
-                auth,
-            ))
-            .serve_unix(listener, 128, std::future::pending()),
+            operator,
+        )))
+        .add_service(vmm_rpc::Intercepted::new(
+            AgentRuntimeServiceServer::from_arc(runtime.clone()),
+            auth,
+        ))
+        .serve_unix(listener, 128, std::future::pending()),
     );
     let channel = vmm_rpc::Client::unix(&endpoint);
     let mut operator = h::operator_service_client::OperatorServiceClient::new(channel.clone());

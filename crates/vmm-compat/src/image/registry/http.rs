@@ -5,8 +5,8 @@ use oci_spec::distribution::Reference;
 use reqwest::{Client, Response, StatusCode, header, redirect::Policy};
 use std::{net::IpAddr, time::Duration};
 use tokio::net::lookup_host;
-use vmm_rpc::Status;
 use url::Url;
+use vmm_rpc::Status;
 use zeroize::Zeroizing;
 
 const IDLE: Duration = Duration::from_secs(30);

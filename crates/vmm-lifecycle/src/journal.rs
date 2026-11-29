@@ -72,12 +72,20 @@ pub struct LifecycleOperation {
 
 impl LifecycleOperation {
     pub fn unknown(request_id: &str, kind: &str) -> Self {
-        Self { request_id: request_id.into(), kind: kind.into(), outcome: "unknown".into(), ..Self::default() }
+        Self {
+            request_id: request_id.into(),
+            kind: kind.into(),
+            outcome: "unknown".into(),
+            ..Self::default()
+        }
     }
 
     /// An exclusive transition owns the Host until it settles.
     pub fn exclusive(&self) -> bool {
-        matches!(self.kind.as_str(), "update" | "repair" | "remove" | "drain" | "reinstall" | "uninstall")
+        matches!(
+            self.kind.as_str(),
+            "update" | "repair" | "remove" | "drain" | "reinstall" | "uninstall"
+        )
     }
 
     pub fn same_target(&self, other: &Self) -> bool {
@@ -133,7 +141,10 @@ impl MaintenanceState {
     }
 
     pub fn removed(&self, registration_id: &str) -> bool {
-        self.removed_registrations.get(registration_id).copied().unwrap_or(false)
+        self.removed_registrations
+            .get(registration_id)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn superseded_by(&self, id: &str) -> &str {
@@ -141,12 +152,17 @@ impl MaintenanceState {
     }
 
     pub fn registration_request(&self, registration_id: &str) -> &str {
-        self.registration_requests.get(registration_id).map_or("", String::as_str)
+        self.registration_requests
+            .get(registration_id)
+            .map_or("", String::as_str)
     }
 
     /// True when the journal accepted `id`, so its receipt must exist.
     pub fn accepted(&self, id: &str) -> bool {
-        self.active_request == id || self.latest_request == id || self.completed(id) || !self.superseded_by(id).is_empty()
+        self.active_request == id
+            || self.latest_request == id
+            || self.completed(id)
+            || !self.superseded_by(id).is_empty()
     }
 }
 
@@ -178,9 +194,16 @@ fn open_data(paths: &Paths, owner: Option<FileOwner>, create: bool) -> Result<St
     if paths.home.as_os_str().is_empty() {
         return StateDir::open(&paths.application_data, owner);
     }
-    let relative = paths.application_data.strip_prefix(&paths.home).map_err(|_| err("state directory is outside the service home"))?;
-    let names: Vec<&str> = relative.iter().map(|name| name.to_str().ok_or_else(|| err("state path is invalid"))).collect::<Result<_>>()?;
-    let mut directory = StateDir::open(&paths.home, None).map_err(|error| error.context("open service home"))?;
+    let relative = paths
+        .application_data
+        .strip_prefix(&paths.home)
+        .map_err(|_| err("state directory is outside the service home"))?;
+    let names: Vec<&str> = relative
+        .iter()
+        .map(|name| name.to_str().ok_or_else(|| err("state path is invalid")))
+        .collect::<Result<_>>()?;
+    let mut directory =
+        StateDir::open(&paths.home, None).map_err(|error| error.context("open service home"))?;
     for (index, name) in names.iter().enumerate() {
         directory = match (create, index + 1 == names.len()) {
             (false, _) => directory.child(name)?,
@@ -193,12 +216,18 @@ fn open_data(paths: &Paths, owner: Option<FileOwner>, create: bool) -> Result<St
 
 impl Journal {
     pub fn open(context: &Context, paths: &Paths) -> Result<Self> {
-        Ok(Self { dir: open_data(paths, None, false)?, owner: paths.file_owner(context.system.euid()) })
+        Ok(Self {
+            dir: open_data(paths, None, false)?,
+            owner: paths.file_owner(context.system.euid()),
+        })
     }
 
     pub fn open_or_create(context: &Context, paths: &Paths) -> Result<Self> {
         let owner = paths.file_owner(context.system.euid());
-        Ok(Self { dir: open_data(paths, owner, true)?, owner })
+        Ok(Self {
+            dir: open_data(paths, owner, true)?,
+            owner,
+        })
     }
 
     pub fn dir(&self) -> &StateDir {
@@ -217,7 +246,9 @@ impl Journal {
     pub fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
         let data = serde_json::to_vec(value)?;
         if data.len() as u64 > RECORD_LIMIT {
-            return Err(err("Host maintenance journal exceeds its bounded record size"));
+            return Err(err(
+                "Host maintenance journal exceeds its bounded record size",
+            ));
         }
         self.dir.write(name, &data, 0o600, self.owner)
     }
@@ -226,7 +257,10 @@ impl Journal {
         match self.read::<MaintenanceState>(STATE_FILE) {
             Ok(state) if state.version == 1 => Ok(state),
             Ok(_) => Err(err("unsupported Host maintenance state")),
-            Err(error) if error.not_found() => Ok(MaintenanceState { version: 1, ..MaintenanceState::default() }),
+            Err(error) if error.not_found() => Ok(MaintenanceState {
+                version: 1,
+                ..MaintenanceState::default()
+            }),
             Err(error) => Err(error),
         }
     }
@@ -265,10 +299,17 @@ impl Journal {
         let mut state = self.state()?;
         self.write(&receipt_name(&operation.request_id), operation)?;
         state.latest_request = operation.request_id.clone();
-        state.operation_requests.insert(operation.operation_id.clone(), operation.request_id.clone());
-        state.operation_requests.insert(operation.request_id.clone(), operation.request_id.clone());
+        state
+            .operation_requests
+            .insert(operation.operation_id.clone(), operation.request_id.clone());
+        state
+            .operation_requests
+            .insert(operation.request_id.clone(), operation.request_id.clone());
         if !operation.target_registration_id.is_empty() {
-            state.registration_requests.insert(operation.target_registration_id.clone(), operation.request_id.clone());
+            state.registration_requests.insert(
+                operation.target_registration_id.clone(),
+                operation.request_id.clone(),
+            );
         }
         if operation.exclusive() && unfinished(&operation.outcome, operation.retryable) {
             state.active_request = operation.request_id.clone();
@@ -276,7 +317,9 @@ impl Journal {
             state.active_request.clear();
         }
         if operation.outcome == "succeeded" {
-            state.completed_requests.insert(operation.request_id.clone(), true);
+            state
+                .completed_requests
+                .insert(operation.request_id.clone(), true);
         }
         self.write_state(&state)
     }
@@ -287,7 +330,10 @@ impl Journal {
             return Err(err("install operation id is invalid"));
         }
         if create {
-            return self.dir.child_or_create("install-operations", self.owner)?.child_or_create(id, self.owner);
+            return self
+                .dir
+                .child_or_create("install-operations", self.owner)?
+                .child_or_create(id, self.owner);
         }
         self.dir.child("install-operations")?.child(id)
     }
@@ -295,7 +341,9 @@ impl Journal {
     /// Removes the Host data and keeps the owner journal.
     pub fn remove_host_data(&self) -> Result<()> {
         for name in self.dir.names()? {
-            let journal = name == LOCK_FILE || name == STATE_FILE || name.starts_with("request-") && name.ends_with(".json");
+            let journal = name == LOCK_FILE
+                || name == STATE_FILE
+                || name.starts_with("request-") && name.ends_with(".json");
             if !journal {
                 self.dir.remove_tree(&name)?;
             }
@@ -316,31 +364,46 @@ pub fn read_request(context: &Context, paths: &Paths, id: &str) -> Option<Lifecy
 pub fn read_latest(context: &Context, paths: &Paths) -> Option<LifecycleOperation> {
     let journal = Journal::open(context, paths).ok()?;
     let state = journal.state().ok()?;
-    (!state.latest_request.is_empty()).then(|| journal.receipt(&state.latest_request).ok()).flatten()
+    (!state.latest_request.is_empty())
+        .then(|| journal.receipt(&state.latest_request).ok())
+        .flatten()
 }
 
 /// The data epoch of the owner state. A journal that does not exist has epoch 0.
 pub fn read_data_epoch(context: &Context, paths: &Paths) -> u64 {
-    Journal::open(context, paths).and_then(|journal| journal.state()).map_or(0, |state| state.data_epoch)
+    Journal::open(context, paths)
+        .and_then(|journal| journal.state())
+        .map_or(0, |state| state.data_epoch)
 }
 
 pub fn read_plan_state(context: &Context, paths: &Paths, id: &str) -> Result<Vec<u8>> {
-    Journal::open(context, paths)?.plan_dir(id, false)?.read("plan.json", PLAN_LIMIT)
+    Journal::open(context, paths)?
+        .plan_dir(id, false)?
+        .read("plan.json", PLAN_LIMIT)
 }
 
 /// Holds `owner.lock`. The lock proves that no other lifecycle executor runs.
 pub struct OwnerLock(#[allow(dead_code)] File);
 
 pub fn lock(context: &Context, paths: &Paths) -> Result<OwnerLock> {
-    let journal = Journal::open_or_create(context, paths).map_err(|error| error.context("assign lifecycle state directory ownership"))?;
-    let mut file = journal.dir.lock_file(LOCK_FILE, journal.owner).map_err(|error| error.context("open lifecycle operation lock"))?;
+    let journal = Journal::open_or_create(context, paths)
+        .map_err(|error| error.context("assign lifecycle state directory ownership"))?;
+    let mut file = journal
+        .dir
+        .lock_file(LOCK_FILE, journal.owner)
+        .map_err(|error| error.context("open lifecycle operation lock"))?;
     let started = Instant::now();
     loop {
         match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => break,
-            Err(rustix::io::Errno::WOULDBLOCK) if started.elapsed() < Duration::from_secs(2) => std::thread::sleep(Duration::from_millis(10)),
+            Err(rustix::io::Errno::WOULDBLOCK) if started.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
             Err(rustix::io::Errno::WOULDBLOCK) => {
-                return Err(Error::new(Kind::OwnerBusy, "owner_busy: another Host lifecycle operation holds the owner lock"));
+                return Err(Error::new(
+                    Kind::OwnerBusy,
+                    "owner_busy: another Host lifecycle operation holds the owner lock",
+                ));
             }
             Err(error) => return Err(error.into()),
         }
@@ -353,7 +416,8 @@ pub fn lock(context: &Context, paths: &Paths) -> Result<OwnerLock> {
 
 // Only the macOS maintenance uses this item.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub const UNINSTALLED_MESSAGE: &str = "the local owner removed this Host installation; start a new authorized setup";
+pub const UNINSTALLED_MESSAGE: &str =
+    "the local owner removed this Host installation; start a new authorized setup";
 
 // Only the macOS maintenance uses this item.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -364,7 +428,13 @@ pub fn lock_mutation(context: &Context, paths: &Paths) -> Result<OwnerLock> {
     let mut state = journal.state()?;
     if !state.active_request.is_empty() {
         if journal.receipt(&state.active_request)?.exclusive() {
-            return Err(Error::new(Kind::ExclusiveBusy(state.active_request.clone()), format!("exclusive_transition_in_progress: continue request {}", state.active_request)));
+            return Err(Error::new(
+                Kind::ExclusiveBusy(state.active_request.clone()),
+                format!(
+                    "exclusive_transition_in_progress: continue request {}",
+                    state.active_request
+                ),
+            ));
         }
         state.active_request.clear();
         journal.write_state(&state)?;

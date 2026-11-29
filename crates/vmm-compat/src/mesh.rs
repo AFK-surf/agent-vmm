@@ -5,11 +5,11 @@ use crate::{
     runtime::MeshRuntime,
 };
 use agent_vmm_proto::{host::v1 as h, service::v1 as s};
-use vmm_rpc::{Code, Status};
 use vmm_core::{
     Error,
     mesh::{LocalServiceImport, MeshExport, MeshImport, MeshResource},
 };
+use vmm_rpc::{Code, Status};
 
 pub struct ServiceMesh {
     pub device_id: String,

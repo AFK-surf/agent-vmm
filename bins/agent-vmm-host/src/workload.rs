@@ -4,11 +4,11 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use vmm_rpc::Status;
 use vmm_compat::RuntimeDriver;
 use vmm_compat::guest::GuestDriver;
 use vmm_core::{BootIdentity, HostShareMount};
 use vmm_guest_proto::rpc::HealthReply;
+use vmm_rpc::Status;
 
 pub(crate) struct Dom0Workloads {
     guest: Arc<dyn GuestDriver>,

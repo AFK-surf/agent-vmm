@@ -64,18 +64,39 @@ impl Steps for Update<'_> {
     }
 
     fn verify(&mut self) -> Result<()> {
-        self.actions.remove(self.source).map_err(|error| error.context("remove retired Host bundle"))
+        self.actions
+            .remove(self.source)
+            .map_err(|error| error.context("remove retired Host bundle"))
     }
 }
 
-pub fn run(context: &Context, paths: &Paths, source: &Path, release_id: &str, request_id: &str, actions: &mut dyn UpdateActions) -> Result<()> {
+pub fn run(
+    context: &Context,
+    paths: &Paths,
+    source: &Path,
+    release_id: &str,
+    request_id: &str,
+    actions: &mut dyn UpdateActions,
+) -> Result<()> {
     platform::validate_prepared_update(paths, source)?;
-    let operation = journal::read_request(context, paths, request_id).ok_or_else(|| err("lifecycle update is not owned by this request"))?;
+    let operation = journal::read_request(context, paths, request_id)
+        .ok_or_else(|| err("lifecycle update is not owned by this request"))?;
     let mut progress = operation.cutover.unwrap_or_default();
-    if actions.installed_release().is_ok_and(|installed| installed == release_id) {
+    if actions
+        .installed_release()
+        .is_ok_and(|installed| installed == release_id)
+    {
         progress.software_installed = true;
     }
-    let mut update = Update { context, paths, source, release_id, request_id, attempt: operation.attempt, actions };
+    let mut update = Update {
+        context,
+        paths,
+        source,
+        release_id,
+        request_id,
+        attempt: operation.attempt,
+        actions,
+    };
     if operation.stage == "settled" {
         update.verify()?;
         progress.effects_verified = true;

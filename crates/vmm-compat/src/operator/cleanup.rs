@@ -1,7 +1,7 @@
 use super::{LocalOperator, h};
 use crate::error::{core_status, host_status, invalid_field, with_resource};
-use vmm_rpc::{Code, Status};
 use vmm_core::{CleanupKind, CleanupOperation, Error};
+use vmm_rpc::{Code, Status};
 
 fn status(err: Error, id: &str) -> Status {
     let (code, reason) = match err {

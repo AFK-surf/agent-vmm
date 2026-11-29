@@ -23,9 +23,7 @@ use tokio::{
     time::timeout,
 };
 use vmm_dom0::{
-    backend::LocalDom0Backend,
-    host_share::RemoteShareDialer,
-    local::Result,
+    backend::LocalDom0Backend, host_share::RemoteShareDialer, local::Result,
     remote::serve_host_connection,
 };
 
@@ -58,12 +56,7 @@ impl QuicShareDialer {
 
 #[async_trait::async_trait]
 impl RemoteShareDialer for QuicShareDialer {
-    async fn bridge(
-        &self,
-        share_id: &str,
-        read_only: bool,
-        mut tcp: TcpStream,
-    ) -> io::Result<()> {
+    async fn bridge(&self, share_id: &str, read_only: bool, mut tcp: TcpStream) -> io::Result<()> {
         let conn = self.connection()?;
         let (mut send, mut recv) = conn
             .open_bi()

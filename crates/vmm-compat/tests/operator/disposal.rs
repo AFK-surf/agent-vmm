@@ -1,9 +1,9 @@
 use super::*;
 use h::LocalDisposalTargetKind as Kind;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use vmm_rpc::Status;
 use vmm_compat::operator::{LocalDisposals, RegistrationControl};
 use vmm_core::{Core, fake::FakeDom0Backend};
+use vmm_rpc::Status;
 
 #[derive(Default)]
 pub(super) struct Connectors {
@@ -163,8 +163,11 @@ async fn trusted_client_observes_private_pagination_and_resumes_local_disposal_o
     let endpoint = dir.path().join(uuid::Uuid::new_v4().simple().to_string());
     let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
     let task = tokio::spawn(
-        vmm_rpc::Router::new(LocalOperatorServer(api.clone()))
-            .serve_unix(listener, 128, std::future::pending()),
+        vmm_rpc::Router::new(LocalOperatorServer(api.clone())).serve_unix(
+            listener,
+            128,
+            std::future::pending(),
+        ),
     );
     let mut client = OperatorServiceClient::new(vmm_rpc::Client::unix(&endpoint));
     let disk = client
@@ -389,8 +392,11 @@ async fn vm_mutations_bind_boot_acknowledgement_and_replay_terminal_receipts() {
     let endpoint = dir.path().join(uuid::Uuid::new_v4().simple().to_string());
     let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
     let server = tokio::spawn(
-        vmm_rpc::Router::new(LocalOperatorServer(Arc::new(api)))
-            .serve_unix(listener, 128, std::future::pending()),
+        vmm_rpc::Router::new(LocalOperatorServer(Arc::new(api))).serve_unix(
+            listener,
+            128,
+            std::future::pending(),
+        ),
     );
     let mut client = OperatorServiceClient::new(vmm_rpc::Client::unix(&endpoint));
     let vm = client
@@ -514,12 +520,13 @@ async fn operator_client_plans_resets_and_confirms_named_volume_discard() {
     let endpoint = dir.path().join(uuid::Uuid::new_v4().simple().to_string());
     let socket = tokio::net::UnixListener::bind(&endpoint).unwrap();
     let task = tokio::spawn(
-        vmm_rpc::Router::new(LocalOperatorServer(Arc::new(api)))
-            .serve_unix(socket, 128, std::future::pending()),
+        vmm_rpc::Router::new(LocalOperatorServer(Arc::new(api))).serve_unix(
+            socket,
+            128,
+            std::future::pending(),
+        ),
     );
-    let mut client = OperatorServiceClient::new(
-        vmm_rpc::Client::unix(&endpoint),
-    );
+    let mut client = OperatorServiceClient::new(vmm_rpc::Client::unix(&endpoint));
     let reset = client
         .plan_reset_environment(h::PlanResetEnvironmentRequest {
             environment_id: id.into(),

@@ -23,13 +23,20 @@ pub fn lookup(name: Option<&str>) -> Result<Account> {
     }
     .ok_or_else(|| err("service user is unavailable"))?;
     let gid = user.primary_group_id();
-    let group = uzers::get_group_by_gid(gid).map(|group| group.name().to_string_lossy().into_owned()).unwrap_or_default();
+    let group = uzers::get_group_by_gid(gid)
+        .map(|group| group.name().to_string_lossy().into_owned())
+        .unwrap_or_default();
     Ok(Account {
         name: user.name().to_string_lossy().into_owned(),
         uid: user.uid(),
         gid,
         group,
         home: user.home_dir().to_path_buf(),
-        groups: user.groups().unwrap_or_default().iter().map(|group| group.gid()).collect(),
+        groups: user
+            .groups()
+            .unwrap_or_default()
+            .iter()
+            .map(|group| group.gid())
+            .collect(),
     })
 }

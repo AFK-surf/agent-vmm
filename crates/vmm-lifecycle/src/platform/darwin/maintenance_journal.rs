@@ -6,20 +6,36 @@ use crate::error::{Result, err};
 use crate::journal::{self, Journal, MaintenanceState, receipt_name};
 use crate::{Context, Paths, valid_id};
 
-const UNAVAILABLE: &str = "accepted maintenance receipt is unavailable; keep the owner journal for recovery";
+const UNAVAILABLE: &str =
+    "accepted maintenance receipt is unavailable; keep the owner journal for recovery";
 
 /// A data reset fences every old install request before it removes their plans,
 /// so a retry with an old identity cannot become a new enrollment.
-pub fn collect_install_ids(context: &Context, paths: &Paths, journal: &Journal, state: &mut MaintenanceState) -> Result<()> {
-    if let Some(old) = journal::read_latest(context, paths).filter(|old| old.kind == "install-managed") {
+pub fn collect_install_ids(
+    context: &Context,
+    paths: &Paths,
+    journal: &Journal,
+    state: &mut MaintenanceState,
+) -> Result<()> {
+    if let Some(old) =
+        journal::read_latest(context, paths).filter(|old| old.kind == "install-managed")
+    {
         state.blocked_installs.insert(old.request_id, true);
     }
-    let indexed: Vec<String> = state.operation_requests.values().chain(state.registration_requests.values()).cloned().collect();
+    let indexed: Vec<String> = state
+        .operation_requests
+        .values()
+        .chain(state.registration_requests.values())
+        .cloned()
+        .collect();
     for request_id in indexed {
         if valid_id(&request_id)
-            && journal
-                .receipt(&request_id)
-                .is_ok_and(|receipt| matches!(receipt.kind.as_str(), "install-managed" | "registration-claim" | "registration-recover"))
+            && journal.receipt(&request_id).is_ok_and(|receipt| {
+                matches!(
+                    receipt.kind.as_str(),
+                    "install-managed" | "registration-claim" | "registration-recover"
+                )
+            })
         {
             state.blocked_installs.insert(request_id, true);
         }
@@ -31,7 +47,11 @@ pub fn collect_install_ids(context: &Context, paths: &Paths, journal: &Journal, 
             Err(error) => return Err(error),
         };
         for name in names {
-            let id = if directory == "install-completions" { name.strip_suffix(".json").unwrap_or(&name) } else { &name };
+            let id = if directory == "install-completions" {
+                name.strip_suffix(".json").unwrap_or(&name)
+            } else {
+                &name
+            };
             if valid_id(id) {
                 state.blocked_installs.insert(id.to_string(), true);
             }
@@ -43,8 +63,17 @@ pub fn collect_install_ids(context: &Context, paths: &Paths, journal: &Journal, 
 
 /// Records a terminal refusal that made no effect. The owner state stays as it
 /// was, so the current Host and an active request are not disturbed.
-pub fn refuse(journal: &Journal, paths: &Paths, request: &MaintenanceRequest, message: &str) -> Outcome {
-    let receipt = MaintenanceReceipt { failure_code: TARGET_OLDER_THAN_DATA.into(), failure_message: message.into(), ..MaintenanceReceipt::new(paths, request, "failed") };
+pub fn refuse(
+    journal: &Journal,
+    paths: &Paths,
+    request: &MaintenanceRequest,
+    message: &str,
+) -> Outcome {
+    let receipt = MaintenanceReceipt {
+        failure_code: TARGET_OLDER_THAN_DATA.into(),
+        failure_message: message.into(),
+        ..MaintenanceReceipt::new(paths, request, "failed")
+    };
     match journal.write(&receipt_name(&request.request_id), &receipt) {
         Ok(()) => (Some(receipt), Err(err(message))),
         Err(error) => (Some(receipt), Err(error)),
@@ -53,28 +82,56 @@ pub fn refuse(journal: &Journal, paths: &Paths, request: &MaintenanceRequest, me
 
 /// The caller holds the owner lock, so the executor of the replaced request is gone
 /// and a pending receipt is as replaceable as a failed one.
-pub fn validate_supersession(journal: &Journal, paths: &Paths, request: &MaintenanceRequest, state: &MaintenanceState) -> Result<()> {
+pub fn validate_supersession(
+    journal: &Journal,
+    paths: &Paths,
+    request: &MaintenanceRequest,
+    state: &MaintenanceState,
+) -> Result<()> {
     let previous_id = &request.supersedes_request_id;
-    if state.active_request != *previous_id || state.latest_request != *previous_id || state.completed(previous_id) || !state.superseded_by(previous_id).is_empty() {
-        return Err(err("only the exact active maintenance request can be replaced"));
+    if state.active_request != *previous_id
+        || state.latest_request != *previous_id
+        || state.completed(previous_id)
+        || !state.superseded_by(previous_id).is_empty()
+    {
+        return Err(err(
+            "only the exact active maintenance request can be replaced",
+        ));
     }
     let previous: MaintenanceReceipt = journal.read(&receipt_name(previous_id))?;
     if previous.request.version == 0 && previous.request.action.is_empty() {
         // The receipt of an exclusive service request. Only the removal of the Host and its data ends it.
         let operation = journal.receipt(previous_id)?;
-        if !operation.exclusive() || !journal::unfinished(&operation.outcome, operation.retryable) || !request.uninstall() || !request.reset() {
-            return Err(err("only an uninstall that resets the data can replace an unfinished service request"));
+        if !operation.exclusive()
+            || !journal::unfinished(&operation.outcome, operation.retryable)
+            || !request.uninstall()
+            || !request.reset()
+        {
+            return Err(err(
+                "only an uninstall that resets the data can replace an unfinished service request",
+            ));
         }
         return Ok(());
     }
-    let same_host = previous.request.target_app == request.target_app && previous.service_mode == mode_name(paths.service.mode) && previous.service_user == paths.service.user;
-    if previous.request.version != 1 || previous.request.request_id != *previous_id || !journal::unfinished(&previous.outcome, previous.retryable) || !same_host {
-        return Err(err("replacement requires an unfinished receipt for the same Host and service"));
+    let same_host = previous.request.target_app == request.target_app
+        && previous.service_mode == mode_name(paths.service.mode)
+        && previous.service_user == paths.service.user;
+    if previous.request.version != 1
+        || previous.request.request_id != *previous_id
+        || !journal::unfinished(&previous.outcome, previous.retryable)
+        || !same_host
+    {
+        return Err(err(
+            "replacement requires an unfinished receipt for the same Host and service",
+        ));
     }
     // After the stop stage, a reset can have removed a part of the data.
-    let deleting = previous.request.reset() && !matches!(previous.stage.as_str(), "" | "accepted" | "stop");
+    let deleting =
+        previous.request.reset() && !matches!(previous.stage.as_str(), "" | "accepted" | "stop");
     if deleting && !request.reset() {
-        return Err(err("the replaced request started to delete the Host data; the replacement must also reset the data"));
+        return Err(err(
+            "the replaced request started to delete the Host data; the replacement must also reset the data",
+        ));
     }
     Ok(())
 }
@@ -88,7 +145,11 @@ pub fn status(context: &Context, paths: &Paths, id: &str) -> Result<Option<Maint
         Err(error) => return Err(error),
     };
     let state = journal.state()?;
-    let id = if id.is_empty() { state.latest_request.as_str() } else { id };
+    let id = if id.is_empty() {
+        state.latest_request.as_str()
+    } else {
+        id
+    };
     if id.is_empty() {
         return Ok(None);
     }
@@ -117,10 +178,16 @@ pub fn status(context: &Context, paths: &Paths, id: &str) -> Result<Option<Maint
         receipt.failure_message = operation.failure_message;
         receipt.started_at = operation.started_at;
         receipt.updated_at = operation.updated_at;
-        return Ok(Some(if next.is_empty() { receipt } else { receipt.superseded(next) }));
+        return Ok(Some(if next.is_empty() {
+            receipt
+        } else {
+            receipt.superseded(next)
+        }));
     }
     if receipt.request.version != 1 || receipt.request.request_id != id {
-        return Err(err("Host maintenance receipt has an unsupported identity or version"));
+        return Err(err(
+            "Host maintenance receipt has an unsupported identity or version",
+        ));
     }
     if !next.is_empty() {
         return Ok(Some(receipt.superseded(next)));
@@ -133,15 +200,22 @@ pub fn status(context: &Context, paths: &Paths, id: &str) -> Result<Option<Maint
     }
     // A receipt that was written before a failed admission commit is recovery material, not an accepted request.
     let terminal = receipt.outcome == "failed" && !receipt.retryable && state.latest_request == id;
-    let accepted = receipt.failure_code == TARGET_OLDER_THAN_DATA || state.active_request == id || terminal;
+    let accepted =
+        receipt.failure_code == TARGET_OLDER_THAN_DATA || state.active_request == id || terminal;
     Ok(accepted.then_some(receipt))
 }
 
 /// A failed reset can already have removed `service.json`. A continued or
 /// replacing request keeps the service identity of the operation it continues.
-pub fn service_receipt(context: &Context, paths: &Paths, request: &MaintenanceRequest) -> Result<Option<MaintenanceReceipt>> {
+pub fn service_receipt(
+    context: &Context,
+    paths: &Paths,
+    request: &MaintenanceRequest,
+) -> Result<Option<MaintenanceReceipt>> {
     match status(context, paths, &request.request_id)? {
-        None if !request.supersedes_request_id.is_empty() => status(context, paths, &request.supersedes_request_id),
+        None if !request.supersedes_request_id.is_empty() => {
+            status(context, paths, &request.supersedes_request_id)
+        }
         saved => Ok(saved),
     }
 }

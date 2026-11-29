@@ -1,7 +1,7 @@
 use super::{disposal::Connectors, *};
 use h::operator_service_client::OperatorServiceClient;
-use vmm_rpc::Status;
 use vmm_compat::operator::{LocalOperator, LocalOperatorServer, VmControl};
+use vmm_rpc::Status;
 
 struct OfflineCarrier;
 #[async_trait::async_trait]
@@ -38,12 +38,13 @@ async fn carrier_observation_failure_preserves_vm_fences_and_local_inventory() {
     let endpoint = dir.path().join(uuid::Uuid::new_v4().simple().to_string());
     let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
     let server = tokio::spawn(
-        vmm_rpc::Router::new(LocalOperatorServer(Arc::new(api)))
-            .serve_unix(listener, 128, std::future::pending()),
+        vmm_rpc::Router::new(LocalOperatorServer(Arc::new(api))).serve_unix(
+            listener,
+            128,
+            std::future::pending(),
+        ),
     );
-    let mut client = OperatorServiceClient::new(
-        vmm_rpc::Client::unix(&endpoint),
-    );
+    let mut client = OperatorServiceClient::new(vmm_rpc::Client::unix(&endpoint));
     for error in [
         client.get_vm(h::GetVmRequest {}).await.unwrap_err(),
         client

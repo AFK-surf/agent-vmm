@@ -27,7 +27,12 @@ pub struct Issue {
 
 impl Issue {
     pub fn new(code: &str, message: &str, layer: &str, retryable: Option<bool>) -> Self {
-        Self { code: code.into(), message: message.into(), layer: layer.into(), retryable }
+        Self {
+            code: code.into(),
+            message: message.into(),
+            layer: layer.into(),
+            retryable,
+        }
     }
 }
 
@@ -38,7 +43,10 @@ pub struct NextAction {
 }
 
 pub fn next(action: &str, permission: &str) -> Vec<NextAction> {
-    vec![NextAction { action: action.into(), permission: permission.into() }]
+    vec![NextAction {
+        action: action.into(),
+        permission: permission.into(),
+    }]
 }
 
 fn is_false(value: &bool) -> bool {
@@ -142,7 +150,11 @@ impl Envelope {
         if json_output {
             return Ok(data);
         }
-        Ok(if self.stage == "unknown" { format!("{}: {}", self.command, self.state) } else { format!("{}: {} ({})", self.command, self.state, self.stage) })
+        Ok(if self.stage == "unknown" {
+            format!("{}: {}", self.command, self.state)
+        } else {
+            format!("{}: {} ({})", self.command, self.state, self.stage)
+        })
     }
 }
 
@@ -174,12 +186,31 @@ fn secret_patterns() -> &'static [Regex] {
 }
 
 pub fn redact_text(value: &str) -> String {
-    secret_patterns().iter().fold(value.to_string(), |text, pattern| pattern.replace_all(&text, "${1}[REDACTED]").into_owned())
+    secret_patterns()
+        .iter()
+        .fold(value.to_string(), |text, pattern| {
+            pattern.replace_all(&text, "${1}[REDACTED]").into_owned()
+        })
 }
 
 fn sensitive_key(key: &str) -> bool {
     let normalized = key.to_lowercase().replace('-', "_");
-    ["token", "secret", "credential", "password", "api_key", "access_key", "private_key", "authorization", "cookie", "task_body", "prompt", "private_content"].iter().any(|part| normalized.contains(part))
+    [
+        "token",
+        "secret",
+        "credential",
+        "password",
+        "api_key",
+        "access_key",
+        "private_key",
+        "authorization",
+        "cookie",
+        "task_body",
+        "prompt",
+        "private_content",
+    ]
+    .iter()
+    .any(|part| normalized.contains(part))
 }
 
 fn redact_value(value: &mut Value) {
@@ -213,26 +244,46 @@ pub fn bounded(value: &str, limit: usize) -> String {
 
 /// Shortens log records until the envelope fits its bound. A local log keeps its end; a container log keeps its start.
 fn fit_logs(envelope: &mut Envelope) {
-    let fits = |envelope: &Envelope| serde_json::to_string(envelope).is_ok_and(|data| data.len() < LOG_BYTES);
+    let fits = |envelope: &Envelope| {
+        serde_json::to_string(envelope).is_ok_and(|data| data.len() < LOG_BYTES)
+    };
     if fits(envelope) {
         return;
     }
     envelope.gap = true;
-    let original: Vec<Vec<char>> = envelope.logs.iter().map(|record| record.data.chars().collect()).collect();
+    let original: Vec<Vec<char>> = envelope
+        .logs
+        .iter()
+        .map(|record| record.data.chars().collect())
+        .collect();
     for record in &mut envelope.logs {
         record.truncated |= !record.data.is_empty();
         record.data.clear();
     }
     let local = matches!(envelope.source.as_slice(), [source] if source == "guest_log" || source == "host_log");
-    let part = |text: &[char], length: usize| -> String { if local { text[text.len() - length..].iter().collect() } else { text[..length].iter().collect() } };
+    let part = |text: &[char], length: usize| -> String {
+        if local {
+            text[text.len() - length..].iter().collect()
+        } else {
+            text[..length].iter().collect()
+        }
+    };
     for step in 0..original.len() {
-        let index = if local { original.len() - 1 - step } else { step };
+        let index = if local {
+            original.len() - 1 - step
+        } else {
+            step
+        };
         let text = &original[index];
         let (mut low, mut high) = (0, text.len());
         while low < high {
             let middle = low + (high - low).div_ceil(2);
             envelope.logs[index].data = part(text, middle);
-            if fits(envelope) { low = middle } else { high = middle - 1 }
+            if fits(envelope) {
+                low = middle
+            } else {
+                high = middle - 1
+            }
         }
         envelope.logs[index].data = part(text, low);
         envelope.logs[index].truncated = low < text.len();
@@ -249,40 +300,104 @@ mod tests {
 
     #[test]
     fn secrets_never_reach_the_output() {
-        assert_eq!(redact_text("Authorization: Bearer abc\nnext"), "Authorization: [REDACTED]\nnext");
-        assert_eq!(redact_text(r#"{"token":"abc","name":"x"}"#), r#"{"token":[REDACTED],"name":"x"}"#);
-        assert_eq!(redact_text("api_key=abc123, other=1"), "api_key=[REDACTED], other=1");
+        assert_eq!(
+            redact_text("Authorization: Bearer abc\nnext"),
+            "Authorization: [REDACTED]\nnext"
+        );
+        assert_eq!(
+            redact_text(r#"{"token":"abc","name":"x"}"#),
+            r#"{"token":[REDACTED],"name":"x"}"#
+        );
+        assert_eq!(
+            redact_text("api_key=abc123, other=1"),
+            "api_key=[REDACTED], other=1"
+        );
         let mut facts = json!({"ticket_token": "abc", "nested": {"note": "password: hunter2", "items": ["cookie: a=b"]}, "count": 3}).as_object().unwrap().clone();
         redact_map(&mut facts);
-        assert_eq!(Value::Object(facts), json!({"ticket_token": "[REDACTED]", "nested": {"note": "password: [REDACTED]", "items": ["cookie: [REDACTED]"]}, "count": 3}));
+        assert_eq!(
+            Value::Object(facts),
+            json!({"ticket_token": "[REDACTED]", "nested": {"note": "password: [REDACTED]", "items": ["cookie: [REDACTED]"]}, "count": 3})
+        );
     }
 
     #[test]
     fn an_envelope_keeps_the_keys_that_callers_read() {
-        let mut envelope = Envelope::new("inspect", UNIX_EPOCH + Duration::from_secs(1_795_000_000), Map::new());
+        let mut envelope = Envelope::new(
+            "inspect",
+            UNIX_EPOCH + Duration::from_secs(1_795_000_000),
+            Map::new(),
+        );
         envelope.facts.insert("hostHealthy".into(), json!(true));
         let value: Value = serde_json::from_str(&envelope.clone().render(true).unwrap()).unwrap();
-        assert_eq!(value, json!({
-            "version": 1, "command": "inspect", "target": {}, "source": [], "observed_at": "2026-11-18T11:06:40Z", "freshness": "unknown", "state": "unknown", "stage": "unknown",
-            "issue": null, "operation_ref": null, "next_action": [], "partial": false, "facts": {"hostHealthy": true},
-        }));
+        assert_eq!(
+            value,
+            json!({
+                "version": 1, "command": "inspect", "target": {}, "source": [], "observed_at": "2026-11-18T11:06:40Z", "freshness": "unknown", "state": "unknown", "stage": "unknown",
+                "issue": null, "operation_ref": null, "next_action": [], "partial": false, "facts": {"hostHealthy": true},
+            })
+        );
         envelope.state = "healthy".into();
         assert_eq!(envelope.clone().render(false).unwrap(), "inspect: healthy");
         envelope.stage = "healthy".into();
-        assert_eq!(envelope.render(false).unwrap(), "inspect: healthy (healthy)");
-        let failed: Value = serde_json::from_str(&failure("update", "update_failed", " token=abc ", "download")).unwrap();
-        assert_eq!((failed["state"].as_str(), failed["stage"].as_str(), failed["issue"]["message"].as_str(), failed["partial"].as_bool()), (Some("failed"), Some("download"), Some("token=[REDACTED]"), Some(true)));
+        assert_eq!(
+            envelope.render(false).unwrap(),
+            "inspect: healthy (healthy)"
+        );
+        let failed: Value = serde_json::from_str(&failure(
+            "update",
+            "update_failed",
+            " token=abc ",
+            "download",
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                failed["state"].as_str(),
+                failed["stage"].as_str(),
+                failed["issue"]["message"].as_str(),
+                failed["partial"].as_bool()
+            ),
+            (
+                Some("failed"),
+                Some("download"),
+                Some("token=[REDACTED]"),
+                Some(true)
+            )
+        );
     }
 
     #[test]
     fn a_log_envelope_is_cut_to_its_bound() {
         let mut envelope = Envelope::new("logs", SystemTime::now(), Map::new());
         envelope.source = vec!["host_log".into()];
-        envelope.logs = vec![LogRecord { cursor: "a".into(), stream: "stderr".into(), data: "x".repeat(LOG_BYTES), ..LogRecord::default() }, LogRecord { cursor: "b".into(), stream: "stderr".into(), data: "tail".into(), ..LogRecord::default() }];
+        envelope.logs = vec![
+            LogRecord {
+                cursor: "a".into(),
+                stream: "stderr".into(),
+                data: "x".repeat(LOG_BYTES),
+                ..LogRecord::default()
+            },
+            LogRecord {
+                cursor: "b".into(),
+                stream: "stderr".into(),
+                data: "tail".into(),
+                ..LogRecord::default()
+            },
+        ];
         let rendered = envelope.render(true).unwrap();
         assert!(rendered.len() < LOG_BYTES);
         let value: Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!((value["gap"].as_bool(), value["logs"][1]["data"].as_str(), value["logs"][0]["truncated"].as_bool()), (Some(true), Some("tail"), Some(true)));
-        assert!(value["logs"][1].get("truncated").is_none(), "the newest record of a local log is kept whole");
+        assert_eq!(
+            (
+                value["gap"].as_bool(),
+                value["logs"][1]["data"].as_str(),
+                value["logs"][0]["truncated"].as_bool()
+            ),
+            (Some(true), Some("tail"), Some(true))
+        );
+        assert!(
+            value["logs"][1].get("truncated").is_none(),
+            "the newest record of a local log is kept whole"
+        );
     }
 }

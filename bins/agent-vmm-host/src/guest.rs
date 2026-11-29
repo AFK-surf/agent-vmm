@@ -1,5 +1,5 @@
-use vmm_rpc::Status;
 use vmm_core::BootIdentity;
+use vmm_rpc::Status;
 pub(crate) async fn health(
     guest: &dyn vmm_compat::guest::GuestDriver,
     boot: &BootIdentity,

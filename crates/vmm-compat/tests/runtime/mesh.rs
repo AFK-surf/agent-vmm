@@ -1,6 +1,6 @@
 use super::{AgentRuntimeServiceClient, h};
 use agent_vmm_proto::service::v1::ServiceProtocol;
-use vmm_rpc::{Code};
+use vmm_rpc::Code;
 
 pub async fn exercise(client: &mut AgentRuntimeServiceClient, instance: &str) {
     let request = h::CreateServiceExportRequest {

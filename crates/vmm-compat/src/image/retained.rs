@@ -5,8 +5,8 @@ use crate::{
 };
 use agent_vmm_proto::host::v1 as h;
 use prost::Message;
-use vmm_rpc::Status;
 use vmm_core::Error;
+use vmm_rpc::Status;
 
 fn registration(ctx: &RuntimeContext) -> Result<&str, Status> {
     ctx.remote

@@ -9,7 +9,6 @@ mod args;
 mod cli;
 mod cutover;
 pub mod error;
-pub mod rpc;
 mod journal;
 mod legacy;
 mod local;
@@ -20,14 +19,15 @@ mod preflight;
 mod registration;
 mod registration_plan;
 mod report;
+pub mod rpc;
 mod schema;
 mod service;
 mod startup;
 mod statefs;
+mod status;
 mod system;
 #[cfg(test)]
 mod testing;
-mod status;
 pub mod timefmt;
 mod update;
 
@@ -95,7 +95,8 @@ pub trait System: Send + Sync {
     fn run(&self, program: &str, arguments: &[&str], deadline: Deadline) -> Result<CommandOutput>;
     fn process_running(&self, pid: u32) -> bool;
     /// Posts JSON with one `Authorization` value and follows no redirect.
-    fn post(&self, url: &str, authorization: &str, body: &[u8], limit: u64) -> Result<HttpResponse>;
+    fn post(&self, url: &str, authorization: &str, body: &[u8], limit: u64)
+    -> Result<HttpResponse>;
     fn euid(&self) -> u32;
     /// True after SIGTERM or SIGINT. A step sequence stops at its next boundary.
     fn interrupted(&self) -> bool;
@@ -151,17 +152,24 @@ impl Paths {
 
     /// The identity that state files receive when root writes for a daemon service.
     pub(crate) fn file_owner(&self, euid: u32) -> Option<statefs::FileOwner> {
-        (self.service.mode == ServiceMode::Daemon && euid == 0)
-            .then_some(statefs::FileOwner { uid: self.service.uid, gid: self.service.gid })
+        (self.service.mode == ServiceMode::Daemon && euid == 0).then_some(statefs::FileOwner {
+            uid: self.service.uid,
+            gid: self.service.gid,
+        })
     }
 }
 
 pub(crate) fn valid_id(value: &str) -> bool {
-    (1..=128).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 pub(crate) fn now_millis() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
 pub(crate) fn new_operation_id(prefix: &str) -> String {

@@ -1,7 +1,7 @@
 use super::*;
+use crate::details::{ErrorInfo, ResourceInfo};
 use prost::Message;
 use vmm_rpc::Code;
-use crate::details::{ErrorInfo, ResourceInfo};
 
 pub(super) fn failure(status: Status) -> ToolFailure {
     let (code, message) = match status.code() {

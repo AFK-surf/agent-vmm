@@ -31,22 +31,44 @@ fn run(input: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if !file.package().starts_with("agentvmm.") || file.name().starts_with("internal/") {
             continue;
         }
-        let name = format!("{}.md", file.name().strip_suffix(".proto").unwrap_or(file.name()).replace('/', "-"));
+        let name = format!(
+            "{}.md",
+            file.name()
+                .strip_suffix(".proto")
+                .unwrap_or(file.name())
+                .replace('/', "-")
+        );
         let comments: HashMap<Vec<i32>, String> = file
             .source_code_info
             .iter()
             .flat_map(|info| &info.location)
             .map(|location| {
-                let text = format!("{}{}", location.leading_comments(), location.trailing_comments());
-                let lines: Vec<&str> =
-                    text.trim().split('\n').map(|line| line.strip_prefix(' ').unwrap_or(line)).collect();
+                let text = format!(
+                    "{}{}",
+                    location.leading_comments(),
+                    location.trailing_comments()
+                );
+                let lines: Vec<&str> = text
+                    .trim()
+                    .split('\n')
+                    .map(|line| line.strip_prefix(' ').unwrap_or(line))
+                    .collect();
                 (location.path.clone(), lines.join("\n"))
             })
             .collect();
-        let mut page = Page { text: String::new(), comments };
-        write!(page.text, "# `{}`\n\nSource: `{}`.\n\n", file.package(), file.name())?;
+        let mut page = Page {
+            text: String::new(),
+            comments,
+        };
+        write!(
+            page.text,
+            "# `{}`\n\nSource: `{}`.\n\n",
+            file.package(),
+            file.name()
+        )?;
         if file.package().contains(".vmmd.") || file.package().contains(".connector.") {
-            page.text.push_str("Private IPC. This package is not a public integration interface.\n\n");
+            page.text
+                .push_str("Private IPC. This package is not a public integration interface.\n\n");
         }
         for (i, service) in file.service.iter().enumerate() {
             write!(page.text, "## Service `{}`\n\n", service.name())?;
@@ -94,31 +116,42 @@ impl Page {
     }
 
     fn enumeration(&mut self, enumeration: &EnumDescriptorProto, path: Vec<i32>, prefix: &str) {
-        self.text.push_str(&format!("## Enum `{prefix}{}`\n\n", enumeration.name()));
+        self.text
+            .push_str(&format!("## Enum `{prefix}{}`\n\n", enumeration.name()));
         self.comment(&path);
         for (j, value) in enumeration.value.iter().enumerate() {
-            self.text.push_str(&format!("### `{} = {}`\n\n", value.name(), value.number()));
+            self.text
+                .push_str(&format!("### `{} = {}`\n\n", value.name(), value.number()));
             self.comment(&[path.as_slice(), &[2, j as i32]].concat());
         }
     }
 
     fn message(&mut self, message: &DescriptorProto, path: Vec<i32>, prefix: &str) {
-        self.text.push_str(&format!("## Message `{prefix}{}`\n\n", message.name()));
+        self.text
+            .push_str(&format!("## Message `{prefix}{}`\n\n", message.name()));
         self.comment(&path);
         let mut field_table = false;
         for (i, field) in message.field.iter().enumerate() {
-            let Some(description) =
-                self.comments.get(&[path.as_slice(), &[2, i as i32]].concat()).filter(|text| !text.is_empty())
+            let Some(description) = self
+                .comments
+                .get(&[path.as_slice(), &[2, i as i32]].concat())
+                .filter(|text| !text.is_empty())
             else {
                 continue;
             };
             let description = description.replace('\n', " ").replace('|', "\\|");
             if !field_table {
-                self.text.push_str("| Field | Number | Type | Description |\n| --- | --- | --- | --- |\n");
+                self.text.push_str(
+                    "| Field | Number | Type | Description |\n| --- | --- | --- | --- |\n",
+                );
                 field_table = true;
             }
             let mut kind = match field.type_name() {
-                "" => field.r#type().as_str_name().trim_start_matches("TYPE_").to_lowercase(),
+                "" => field
+                    .r#type()
+                    .as_str_name()
+                    .trim_start_matches("TYPE_")
+                    .to_lowercase(),
                 name => name.to_owned(),
             };
             if field.label() == Label::Repeated {
@@ -126,14 +159,25 @@ impl Page {
             } else if field.proto3_optional() {
                 kind = format!("optional {kind}");
             } else if let Some(oneof) = field.oneof_index {
-                kind = format!("oneof {}: {kind}", message.oneof_decl[oneof as usize].name());
+                kind = format!(
+                    "oneof {}: {kind}",
+                    message.oneof_decl[oneof as usize].name()
+                );
             }
-            self.text.push_str(&format!("| `{}` | {} | `{kind}` | {description} |\n", field.name(), field.number()));
+            self.text.push_str(&format!(
+                "| `{}` | {} | `{kind}` | {description} |\n",
+                field.name(),
+                field.number()
+            ));
         }
         self.text.push('\n');
         let prefix = format!("{prefix}{}.", message.name());
         for (i, enumeration) in message.enum_type.iter().enumerate() {
-            self.enumeration(enumeration, [path.as_slice(), &[4, i as i32]].concat(), &prefix);
+            self.enumeration(
+                enumeration,
+                [path.as_slice(), &[4, i as i32]].concat(),
+                &prefix,
+            );
         }
         for (i, nested) in message.nested_type.iter().enumerate() {
             self.message(nested, [path.as_slice(), &[3, i as i32]].concat(), &prefix);

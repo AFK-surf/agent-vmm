@@ -1,8 +1,8 @@
 //! Operator registration management stays reachable while the workload VM is offline.
 use super::{LocalOperator, h};
 use std::sync::Arc;
-use vmm_rpc::Status;
 use vmm_core::{Core, RegistrationChange};
+use vmm_rpc::Status;
 
 #[async_trait::async_trait]
 pub trait RegistrationManagement: Send + Sync {

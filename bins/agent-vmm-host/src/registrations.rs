@@ -8,10 +8,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{sync::Notify, task::JoinHandle};
-use vmm_rpc::Status;
 use vmm_compat::operator::RegistrationControl;
 use vmm_core::Store;
 use vmm_remote_salix::Connector;
+use vmm_rpc::Status;
 use vmm_signing::CredentialStore;
 
 struct Active {

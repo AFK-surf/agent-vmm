@@ -104,12 +104,12 @@ pub(super) async fn download_resumable(
         let _ = tokio::fs::remove_file(&dest).await;
     }
 
-    let host = url
-        .host_str()
-        .ok_or_else(|| ReentrantFailure::terminal(invalid_field("archive_url", "missing archive host")))?;
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| ReentrantFailure::terminal(invalid_field("archive_url", "invalid HTTPS port")))?;
+    let host = url.host_str().ok_or_else(|| {
+        ReentrantFailure::terminal(invalid_field("archive_url", "missing archive host"))
+    })?;
+    let port = url.port_or_known_default().ok_or_else(|| {
+        ReentrantFailure::terminal(invalid_field("archive_url", "invalid HTTPS port"))
+    })?;
     let mut selected = None;
     for address in tokio::time::timeout(Duration::from_secs(30), lookup_host((host, port)))
         .await

@@ -15,7 +15,11 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 
 pub fn run(arguments: &[String]) -> i32 {
     let action = match arguments {
-        [token, action, ..] if token == "token" && matches!(action.as_str(), "create" | "rotate") => action.as_str(),
+        [token, action, ..]
+            if token == "token" && matches!(action.as_str(), "create" | "rotate") =>
+        {
+            action.as_str()
+        }
         _ => {
             eprintln!("{USAGE}");
             return 2;
@@ -29,7 +33,9 @@ pub fn run(arguments: &[String]) -> i32 {
             return 2;
         }
     };
-    let socket = flags.get("operator-socket").map_or_else(helper::default_operator_socket, str::to_string);
+    let socket = flags
+        .get("operator-socket")
+        .map_or_else(helper::default_operator_socket, str::to_string);
     match token(action, &socket) {
         Ok(()) => 0,
         Err(fault) => {
@@ -40,18 +46,36 @@ pub fn run(arguments: &[String]) -> i32 {
 }
 
 fn token(action: &str, socket: &str) -> Outcome<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     runtime.block_on(async {
         let end = Instant::now() + TIMEOUT;
         let channel = vmm_rpc::Client::unix(socket);
         let mut operator = OperatorServiceClient::new(channel.clone());
         if action == "create" {
-            println!("{}", bounded(end, operator.create_mcp_token(hostv1::CreateMcpTokenRequest {})).await?.token);
+            println!(
+                "{}",
+                bounded(
+                    end,
+                    operator.create_mcp_token(hostv1::CreateMcpTokenRequest {})
+                )
+                .await?
+                .token
+            );
             return Ok(());
         }
         // A rotation is an operation of the MCP appliance: every issued token stops working when it ends.
-        let operation_id = bounded(end, operator.rotate_mcp_token_key(hostv1::RotateMcpTokenKeyRequest {})).await?.operation_id;
-        let operation = ApplianceOperation { operation_id, ..ApplianceOperation::default() };
+        let operation_id = bounded(
+            end,
+            operator.rotate_mcp_token_key(hostv1::RotateMcpTokenKeyRequest {}),
+        )
+        .await?
+        .operation_id;
+        let operation = ApplianceOperation {
+            operation_id,
+            ..ApplianceOperation::default()
+        };
         let mut appliances = ApplianceAdminServiceClient::new(channel);
         watch_operation(&mut appliances, end, "agent-vmm-mcp", &operation).await
     })

@@ -2,12 +2,12 @@
 use agent_vmm_proto::host::v1 as h;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{net::IpAddr, time::SystemTime};
-use vmm_rpc::Status;
 use vmm_core::{
     EgressMode, ManagedConnection, ManagedPhase, ManagedPool, ManagedRegistration,
     RemoteAllocation, RemoteInventory, ScopeState,
 };
 use vmm_remote_salix as salix;
+use vmm_rpc::Status;
 
 pub(super) fn parse(
     req: h::RemoteRegistrationConnection,

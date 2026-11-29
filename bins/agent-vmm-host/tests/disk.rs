@@ -146,12 +146,7 @@ async fn operator_socket_reports_memory_pool_and_stage_changes_and_sampling_fail
     served.unwrap();
 }
 
-async fn assert_sample(
-    client: &mut OperatorServiceClient,
-    boot: &str,
-    used: u64,
-    staged: u64,
-) {
+async fn assert_sample(client: &mut OperatorServiceClient, boot: &str, used: u64, staged: u64) {
     let summary = client
         .get_local_disk_summary(GetLocalDiskSummaryRequest {})
         .await

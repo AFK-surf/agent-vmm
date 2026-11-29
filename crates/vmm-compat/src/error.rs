@@ -1,9 +1,9 @@
+use crate::details::ErrorInfo;
 use agent_vmm_proto::{google::rpc, host::v1::ErrorReason};
 use prost::Message;
 use prost_types::Any;
 use std::collections::HashMap;
 use vmm_rpc::{Code, Status};
-use crate::details::ErrorInfo;
 
 pub const DOMAIN: &str = "agent-vmm";
 

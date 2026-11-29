@@ -17,11 +17,7 @@ use vmm_carrier_macos::{
 use vmm_compat::image::ImageStaging;
 
 // Dom0 receives pre-built EROFS over StageErofs and allocates it directly in the bare pool.
-async fn stage_erofs_reply(
-    stream: &mut UnixStream,
-    expected_digest: [u8; 32],
-    token: &str,
-) -> u64 {
+async fn stage_erofs_reply(stream: &mut UnixStream, expected_digest: [u8; 32], token: &str) -> u64 {
     let size = stream.read_u32().await.unwrap() as usize;
     assert!(size < 8192);
     let mut frame = vec![0; size];
@@ -104,7 +100,10 @@ fn minimal_oci_archive() -> (Vec<u8>, [u8; 32]) {
     .unwrap();
     let mut outer = Vec::new();
     for (name, data) in [
-        ("oci-layout".to_string(), br#"{"imageLayoutVersion":"1.0.0"}"#.as_slice()),
+        (
+            "oci-layout".to_string(),
+            br#"{"imageLayoutVersion":"1.0.0"}"#.as_slice(),
+        ),
         ("index.json".to_string(), index.as_slice()),
         (format!("blobs/sha256/{manifest_hash}"), manifest.as_slice()),
         (format!("blobs/sha256/{config_hash}"), config.as_slice()),

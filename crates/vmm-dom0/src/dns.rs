@@ -71,10 +71,7 @@ enum Resolution {
 
 pub fn is_allowed_fake_ip(ip: Ipv4Addr) -> bool {
     matches!(ip.octets(), [198, 18 | 19, ..])
-        && !matches!(
-            ip.octets(),
-            [198, 18, 0, 0..=2] | [198, 19, 255, 255]
-        )
+        && !matches!(ip.octets(), [198, 18, 0, 0..=2] | [198, 19, 255, 255])
 }
 
 impl LocalDom0Backend {

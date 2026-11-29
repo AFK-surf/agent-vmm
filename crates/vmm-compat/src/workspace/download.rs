@@ -76,9 +76,7 @@ impl WorkspaceService {
             ));
         }
         let mut target = target(&req.volume_id, req.path)?;
-        let lease = self
-            .resolve(ctx, &mut target, AccessMode::ReadOnly)
-            .await?;
+        let lease = self.resolve(ctx, &mut target, AccessMode::ReadOnly).await?;
         Ok(download(
             req.offset,
             max,
@@ -117,9 +115,7 @@ impl WorkspaceService {
         req: h::ArchiveWorkspaceRequest,
     ) -> Result<WorkspaceStream<h::ArchiveWorkspaceResponse>, Status> {
         let mut target = target("", req.path)?;
-        let lease = self
-            .resolve(ctx, &mut target, AccessMode::ReadOnly)
-            .await?;
+        let lease = self.resolve(ctx, &mut target, AccessMode::ReadOnly).await?;
         Ok(download(
             0,
             MAX_BYTES,

@@ -26,15 +26,51 @@ pub const DOMAIN: &[u8] = b"agent-vmm/signature/v1\0";
 /// Signed type name, protobuf message, and the field cleared before signing
 /// (agent-vmm `crates/vmm-signing/src/canonical.rs`).
 pub const SIGNED_TYPES: &[(&str, &str, &str)] = &[
-    ("ApplianceLaunchClaim", "agentvmm.appliance.v1.ApplianceLaunchClaim", "signature"),
-    ("PersonalMeshDescriptor", "agentvmm.trust.v1.PersonalMeshDescriptor", "genesis_signature"),
-    ("MembershipCredential", "agentvmm.trust.v1.MembershipCredential", "signature"),
-    ("EndpointObservation", "agentvmm.trust.v1.EndpointObservation", "device_signature"),
-    ("PairingProof", "agentvmm.trust.v1.PairingProof", "signature"),
-    ("RouteCapability", "agentvmm.trust.v1.RouteCapability", "signature"),
-    ("RegistryOperation", "agentvmm.trust.v1.RegistryOperation", "signature"),
-    ("RegistryReceipt", "agentvmm.trust.v1.RegistryReceipt", "signature"),
-    ("PersonalRouteRequest", "agentvmm.service.v1.RequestPersonalRouteRequest", "source_signature"),
+    (
+        "ApplianceLaunchClaim",
+        "agentvmm.appliance.v1.ApplianceLaunchClaim",
+        "signature",
+    ),
+    (
+        "PersonalMeshDescriptor",
+        "agentvmm.trust.v1.PersonalMeshDescriptor",
+        "genesis_signature",
+    ),
+    (
+        "MembershipCredential",
+        "agentvmm.trust.v1.MembershipCredential",
+        "signature",
+    ),
+    (
+        "EndpointObservation",
+        "agentvmm.trust.v1.EndpointObservation",
+        "device_signature",
+    ),
+    (
+        "PairingProof",
+        "agentvmm.trust.v1.PairingProof",
+        "signature",
+    ),
+    (
+        "RouteCapability",
+        "agentvmm.trust.v1.RouteCapability",
+        "signature",
+    ),
+    (
+        "RegistryOperation",
+        "agentvmm.trust.v1.RegistryOperation",
+        "signature",
+    ),
+    (
+        "RegistryReceipt",
+        "agentvmm.trust.v1.RegistryReceipt",
+        "signature",
+    ),
+    (
+        "PersonalRouteRequest",
+        "agentvmm.service.v1.RequestPersonalRouteRequest",
+        "source_signature",
+    ),
 ];
 
 /// The seven types Salix itself encodes and verifies
@@ -62,8 +98,12 @@ pub struct Vector {
 
 pub fn load_vectors() -> Vec<Vector> {
     let hex_field = |entry: &Value, key: &str| {
-        hex::decode(entry[key].as_str().unwrap_or_else(|| panic!("{key} must be a string")))
-            .unwrap_or_else(|error| panic!("{key}: {error}"))
+        hex::decode(
+            entry[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} must be a string")),
+        )
+        .unwrap_or_else(|error| panic!("{key}: {error}"))
     };
     crate::golden("agent_vmm_signing_vectors.json")
         .as_array()
@@ -94,7 +134,15 @@ pub fn canonical_input(type_name: &str, cleared_message: &[u8]) -> Vec<u8> {
 /// The protobuf payload of a canonical input, after the domain and type name.
 pub fn canonical_payload(vector: &Vector) -> Result<&[u8], String> {
     let prefix = canonical_input(&vector.type_name, &[]);
-    vector.canonical.strip_prefix(prefix.as_slice()).ok_or_else(|| format!("{}: canonical input lacks the domain and type prefix", vector.type_name))
+    vector
+        .canonical
+        .strip_prefix(prefix.as_slice())
+        .ok_or_else(|| {
+            format!(
+                "{}: canonical input lacks the domain and type prefix",
+                vector.type_name
+            )
+        })
 }
 
 /// Verifies a raw low-S P-256 signature over `canonical`, as both verifiers do:
@@ -107,23 +155,31 @@ pub fn verify(public_key: &[u8], canonical: &[u8], signature: &[u8]) -> Result<(
     if signature.len() != 64 {
         return Err(format!("raw signature length = {}", signature.len()));
     }
-    let key = VerifyingKey::from_sec1_bytes(public_key).map_err(|error| format!("public key: {error}"))?;
-    let signature = Signature::from_slice(signature).map_err(|error| format!("signature: {error}"))?;
+    let key = VerifyingKey::from_sec1_bytes(public_key)
+        .map_err(|error| format!("public key: {error}"))?;
+    let signature =
+        Signature::from_slice(signature).map_err(|error| format!("signature: {error}"))?;
     if signature.normalize_s().is_some() {
         return Err("signature is not low-S".into());
     }
     let digest = Sha256::digest(canonical);
-    key.verify_prehash(&digest, &signature).map_err(|error| format!("prehash verification: {error}"))?;
-    key.verify(canonical, &signature).map_err(|error| format!("message verification: {error}"))
+    key.verify_prehash(&digest, &signature)
+        .map_err(|error| format!("prehash verification: {error}"))?;
+    key.verify(canonical, &signature)
+        .map_err(|error| format!("message verification: {error}"))
 }
 
 /// Checks one vector's internal consistency: prefix, digest and signature.
 pub fn check_vector(vector: &Vector) -> Result<(), String> {
     canonical_payload(vector)?;
     if Sha256::digest(&vector.canonical)[..] != vector.digest[..] {
-        return Err(format!("{}: digest differs from SHA-256 of the canonical input", vector.type_name));
+        return Err(format!(
+            "{}: digest differs from SHA-256 of the canonical input",
+            vector.type_name
+        ));
     }
-    verify(&vector.public_key, &vector.canonical, &vector.signature).map_err(|error| format!("{}: {error}", vector.type_name))
+    verify(&vector.public_key, &vector.canonical, &vector.signature)
+        .map_err(|error| format!("{}: {error}", vector.type_name))
 }
 
 /// One top-level field of a protobuf message: `(number, wire type, value bytes)`.
@@ -177,8 +233,14 @@ pub fn top_level_fields(mut payload: &[u8]) -> Result<Vec<WireField<'_>>, String
 /// crate that owns the protobuf types.
 pub fn assert_canonical_encoder(encode: impl Fn(&str, &Value) -> Result<Vec<u8>, String>) {
     for vector in load_vectors() {
-        let actual = encode(&vector.type_name, &vector.message).unwrap_or_else(|error| panic!("{}: {error}", vector.type_name));
-        assert_eq!(hex::encode(&actual), hex::encode(&vector.canonical), "{}: canonical input differs from the shared vector", vector.type_name);
+        let actual = encode(&vector.type_name, &vector.message)
+            .unwrap_or_else(|error| panic!("{}: {error}", vector.type_name));
+        assert_eq!(
+            hex::encode(&actual),
+            hex::encode(&vector.canonical),
+            "{}: canonical input differs from the shared vector",
+            vector.type_name
+        );
     }
 }
 
@@ -187,22 +249,39 @@ pub fn assert_canonical_encoder(encode: impl Fn(&str, &Value) -> Result<Vec<u8>,
 pub fn assert_verifier(verify: impl Fn(&[u8], &[u8], &[u8]) -> bool) {
     for vector in load_vectors() {
         let name = &vector.type_name;
-        assert!(verify(&vector.public_key, &vector.canonical, &vector.signature), "{name}: valid signature rejected");
+        assert!(
+            verify(&vector.public_key, &vector.canonical, &vector.signature),
+            "{name}: valid signature rejected"
+        );
         let mut tampered = vector.canonical.clone();
         *tampered.last_mut().expect("canonical input is not empty") ^= 1;
-        assert!(!verify(&vector.public_key, &tampered, &vector.signature), "{name}: tampered message accepted");
-        assert!(!verify(&vector.public_key, &vector.canonical, &high_s_twin(&vector.signature)), "{name}: high-S signature accepted");
+        assert!(
+            !verify(&vector.public_key, &tampered, &vector.signature),
+            "{name}: tampered message accepted"
+        );
+        assert!(
+            !verify(
+                &vector.public_key,
+                &vector.canonical,
+                &high_s_twin(&vector.signature)
+            ),
+            "{name}: high-S signature accepted"
+        );
         let mut other_key = vector.public_key.clone();
         other_key[0] ^= 1;
-        assert!(!verify(&other_key, &vector.canonical, &vector.signature), "{name}: wrong public key accepted");
+        assert!(
+            !verify(&other_key, &vector.canonical, &vector.signature),
+            "{name}: wrong public key accepted"
+        );
     }
 }
 
 /// `(r, n - s)`: the malleable twin that a low-S verifier must reject.
 pub fn high_s_twin(signature: &[u8]) -> Vec<u8> {
     const ORDER: [u8; 32] = [
-        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e,
-        0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63,
+        0x25, 0x51,
     ];
     let mut twin = signature.to_vec();
     let mut borrow = 0i16;

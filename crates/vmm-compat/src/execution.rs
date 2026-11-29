@@ -7,8 +7,8 @@ use crate::{
 use agent_vmm_proto::host::v1 as h;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::time::{SystemTime, UNIX_EPOCH};
-use vmm_rpc::{Code, Status};
 use vmm_core::{BootIdentity, SandboxState};
+use vmm_rpc::{Code, Status};
 
 pub(crate) fn initialize(db: &Connection) -> Result<(), Status> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS terminal_exits (instance TEXT PRIMARY KEY,code INTEGER NOT NULL,ended INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS execution_rights (

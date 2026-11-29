@@ -100,8 +100,11 @@ async fn remote_client_copies_retained_build_and_recovers_both_receipts() {
     let endpoint = dir.path().join(uuid::Uuid::new_v4().simple().to_string());
     let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
     let server = tokio::spawn(
-        vmm_rpc::Router::new(vmm_rpc::Intercepted::new(AgentRuntimeServiceServer::new(runtime), auth))
-            .serve_unix(listener, 128, std::future::pending()),
+        vmm_rpc::Router::new(vmm_rpc::Intercepted::new(
+            AgentRuntimeServiceServer::new(runtime),
+            auth,
+        ))
+        .serve_unix(listener, 128, std::future::pending()),
     );
     let channel = vmm_rpc::Client::unix(&endpoint);
     let mut client = AgentRuntimeServiceClient::new(channel);

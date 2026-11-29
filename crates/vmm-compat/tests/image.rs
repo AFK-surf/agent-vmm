@@ -5,8 +5,8 @@ use agent_vmm_proto::host::v1::{
 mod oci;
 use oci::fixture;
 use std::path::Path;
-use vmm_rpc::{Code, Status};
 use vmm_compat::image::VerifiedArchive;
+use vmm_rpc::{Code, Status};
 
 struct NoopDriver;
 #[async_trait::async_trait]
@@ -336,7 +336,10 @@ async fn reentrant_import_retries_storage_failure_with_cached_part_and_reports_h
         .unwrap()
         .unwrap();
     assert_eq!(receipt.state, ReceiptState::Retryable);
-    assert!(part_file.exists(), "retryable failure must keep cached .part");
+    assert!(
+        part_file.exists(),
+        "retryable failure must keep cached .part"
+    );
 
     // Attempt 2: same request_id resumes without re-downloading.
     let ok = imports
@@ -767,13 +770,7 @@ async fn verified_url_imports_rejects_forged_sha256_and_private_inline_imports()
 
     // Exact 3-tuple match -> granted!
     let granted = core
-        .try_grant_verified_url_import(
-            "scope-b",
-            "public/shell:v1",
-            pub_digest,
-            pub_sha,
-            9999,
-        )
+        .try_grant_verified_url_import("scope-b", "public/shell:v1", pub_digest, pub_sha, 9999)
         .await
         .unwrap()
         .expect("exact verified URL import should short-circuit across scopes");
@@ -904,9 +901,17 @@ async fn import_erofs_bundle_inline_and_url_skips_oci_base_retention_and_rejects
                 .chunks(512)
                 .map(|c| Payload::ArchiveChunk(c.to_owned())),
         )
-        .map(|payload| Ok(ImportImageRequest { payload: Some(payload) }));
+        .map(|payload| {
+            Ok(ImportImageRequest {
+                payload: Some(payload),
+            })
+        });
     let resp = imports
-        .receive(make_ctx(), containers.clone(), tokio_stream::iter(inline_stream))
+        .receive(
+            make_ctx(),
+            containers.clone(),
+            tokio_stream::iter(inline_stream),
+        )
         .await
         .unwrap();
     let img = resp.image.unwrap();
@@ -915,7 +920,10 @@ async fn import_erofs_bundle_inline_and_url_skips_oci_base_retention_and_rejects
     assert_eq!(img.logical_bytes, 42_000);
     assert_eq!(stage.calls.load(Ordering::SeqCst), 1);
     assert!(
-        !staging_dir.join("oci").join(hex::encode(manifest_bytes)).exists(),
+        !staging_dir
+            .join("oci")
+            .join(hex::encode(manifest_bytes))
+            .exists(),
         "EROFS bundle must not leave retained OCI base tar"
     );
 
@@ -956,7 +964,10 @@ async fn import_erofs_bundle_inline_and_url_skips_oci_base_retention_and_rejects
     assert_eq!(img.reference, "comma/prebaked:url");
     assert_eq!(img.logical_bytes, 84_000);
     assert_eq!(stage.calls.load(Ordering::SeqCst), 2);
-    assert!(!part_file.exists(), "successful URL import should clean .part");
+    assert!(
+        !part_file.exists(),
+        "successful URL import should clean .part"
+    );
     assert!(
         !staging_dir
             .join("oci")

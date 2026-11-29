@@ -273,8 +273,8 @@ mod tests {
         let fake_zstd = b"\x28\xb5\x2f\xfdcompressed-bytes";
         let frame_zstd = encode_frame(&header_zstd, fake_zstd)?;
         std::fs::write(&path_zstd, &frame_zstd)?;
-        let parsed = parse_and_validate_file(&path_zstd, Some(manifest))?
-            .expect("should parse zstd bundle");
+        let parsed =
+            parse_and_validate_file(&path_zstd, Some(manifest))?.expect("should parse zstd bundle");
         assert_eq!(parsed.header, header_zstd);
         assert_eq!(parsed.payload_len, fake_zstd.len() as u64);
         assert_eq!(
@@ -290,7 +290,10 @@ mod tests {
         for (name, bytes) in [
             ("empty", &b""[..]),
             ("short", b"COMMA_EROFS"),
-            ("oci-tar", b"ordinary tar archive content that does not match magic"),
+            (
+                "oci-tar",
+                b"ordinary tar archive content that does not match magic",
+            ),
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes)?;

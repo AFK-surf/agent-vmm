@@ -199,11 +199,8 @@ impl VerifiedArchive {
         digest: [u8; 32],
         min_free_bytes: u64,
     ) -> Result<Self, ReentrantFailure> {
-        let expected_sha256: [u8; 32] = header
-            .archive_sha256
-            .as_slice()
-            .try_into()
-            .map_err(|_| {
+        let expected_sha256: [u8; 32] =
+            header.archive_sha256.as_slice().try_into().map_err(|_| {
                 ReentrantFailure::terminal(invalid_field(
                     "header",
                     "complete bounded linux/arm64 OCI import metadata is required",
@@ -218,11 +215,12 @@ impl VerifiedArchive {
         )
         .await?;
         let part_for_validate = part.clone();
-        let validated = tokio::task::spawn_blocking(move || {
-            validate_archive(&part_for_validate, digest)
-        })
-        .await
-        .map_err(|_| ReentrantFailure::retryable(Status::unavailable("archive verifier interrupted")))?;
+        let validated =
+            tokio::task::spawn_blocking(move || validate_archive(&part_for_validate, digest))
+                .await
+                .map_err(|_| {
+                    ReentrantFailure::retryable(Status::unavailable("archive verifier interrupted"))
+                })?;
         match validated {
             Ok((kind, logical_bytes)) => Ok(Self {
                 backing: ArchiveBacking::Part(part),

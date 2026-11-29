@@ -34,7 +34,10 @@ impl FirewallDriver for MockFirewallDriver {
         Ok(())
     }
     fn allow_fake_ip(&self, ip: Ipv4Addr, ttl: Duration) -> Result<()> {
-        self.1.lock().map_err(|_| Error::Interrupted)?.insert(ip, ttl);
+        self.1
+            .lock()
+            .map_err(|_| Error::Interrupted)?
+            .insert(ip, ttl);
         Ok(())
     }
 }
@@ -262,7 +265,10 @@ mod tests {
         let fw = NftablesDriver::new("guest0".into()).unwrap();
         let now = Instant::now();
         let fake_ips = BTreeMap::from([
-            (Ipv4Addr::new(198, 18, 14, 184), now + Duration::from_secs(300)),
+            (
+                Ipv4Addr::new(198, 18, 14, 184),
+                now + Duration::from_secs(300),
+            ),
             (Ipv4Addr::new(198, 18, 14, 185), now),
         ]);
         let script = fw.rules(&policies, &fake_ips, now);
@@ -277,7 +283,9 @@ mod tests {
         assert!(allow_pos < bogon_pos);
         assert!(!script.contains("ip saddr 10.77.0.3 ip daddr @resolved_fake_ips"));
         assert!(
-            script.contains("iifname \"guest0\" oifname != \"guest0\" ip saddr 10.77.0.0/16 masquerade")
+            script.contains(
+                "iifname \"guest0\" oifname != \"guest0\" ip saddr 10.77.0.0/16 masquerade"
+            )
         );
     }
 
@@ -303,7 +311,9 @@ mod tests {
 
         // Past half-life (t=31s, remaining 29s < 30s): refresh deadline and trigger nft apply.
         let t_refresh = t0 + Duration::from_secs(31);
-        assert!(NftablesDriver::record_fake_ip(&mut state, ip, ttl, t_refresh));
+        assert!(NftablesDriver::record_fake_ip(
+            &mut state, ip, ttl, t_refresh
+        ));
         assert_eq!(state.fake_ips.get(&ip), Some(&(t_refresh + ttl)));
     }
 }

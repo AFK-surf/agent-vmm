@@ -378,7 +378,14 @@ mod tests {
 
     #[test]
     fn udp_and_arp_framing_roundtrip() {
-        let frame = build_udp_frame(GUEST_MAC, 42, HOST_UDP_PORT, GUEST_IP, GUEST_QUIC_PORT, b"hello");
+        let frame = build_udp_frame(
+            GUEST_MAC,
+            42,
+            HOST_UDP_PORT,
+            GUEST_IP,
+            GUEST_QUIC_PORT,
+            b"hello",
+        );
         assert_eq!(frame.len(), ETH_LEN + IPV4_LEN + UDP_LEN + 5);
         assert_eq!(&frame[0..6], &GUEST_MAC);
         assert_eq!(&frame[6..12], &HOST_MAC);

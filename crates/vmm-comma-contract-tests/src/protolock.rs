@@ -5,7 +5,7 @@
 //! Additions are compatible; removals, renumbering, type or label changes and
 //! streaming changes are not.
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::path::Path;
 
 /// Parses every `.proto` file under `root` into the lock's `packages` shape.

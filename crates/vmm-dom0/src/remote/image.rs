@@ -36,12 +36,9 @@ pub struct RemoteImageStage {
 }
 impl RemoteImageStage {
     pub async fn upload(connector: &dyn Connect, path: &Path, manifest: Digest) -> Result<Self> {
-        tokio::time::timeout(
-            STAGE_TIMEOUT,
-            Self::transfer(connector, path, manifest),
-        )
-        .await
-        .map_err(|_| Error::Interrupted)?
+        tokio::time::timeout(STAGE_TIMEOUT, Self::transfer(connector, path, manifest))
+            .await
+            .map_err(|_| Error::Interrupted)?
     }
 
     pub async fn upload_erofs(
@@ -419,11 +416,9 @@ pub(super) async fn serve_erofs<S: AsyncRead + AsyncWrite + Unpin>(
             .unwrap_or(physical_bytes);
         return write(
             &mut stream,
-            &StdResult::<StageErofsAdmission, Fault>::Ok(
-                StageErofsAdmission::AlreadyInstalled {
-                    physical_bytes: installed_bytes,
-                },
-            ),
+            &StdResult::<StageErofsAdmission, Fault>::Ok(StageErofsAdmission::AlreadyInstalled {
+                physical_bytes: installed_bytes,
+            }),
         )
         .await;
     }
@@ -446,11 +441,9 @@ pub(super) async fn serve_erofs<S: AsyncRead + AsyncWrite + Unpin>(
             .unwrap_or(physical_bytes);
         return write(
             &mut stream,
-            &StdResult::<StageErofsAdmission, Fault>::Ok(
-                StageErofsAdmission::AlreadyInstalled {
-                    physical_bytes: installed_bytes,
-                },
-            ),
+            &StdResult::<StageErofsAdmission, Fault>::Ok(StageErofsAdmission::AlreadyInstalled {
+                physical_bytes: installed_bytes,
+            }),
         )
         .await;
     }
@@ -541,9 +534,10 @@ pub(super) async fn serve_erofs<S: AsyncRead + AsyncWrite + Unpin>(
         })
         .await
         .map_err(|_| Error::Interrupted)??;
-        local
-            .catalog()
-            .put(&format!("stage/{token}"), &(manifest, defaults, physical_bytes))?;
+        local.catalog().put(
+            &format!("stage/{token}"),
+            &(manifest, defaults, physical_bytes),
+        )?;
         Ok::<_, Error>(())
     })
     .await
@@ -552,7 +546,11 @@ pub(super) async fn serve_erofs<S: AsyncRead + AsyncWrite + Unpin>(
     drop(permit);
     if let Err(e) = result {
         drop(lease);
-        return write(&mut stream, &StdResult::<(String, u64), Fault>::Err(e.into())).await;
+        return write(
+            &mut stream,
+            &StdResult::<(String, u64), Fault>::Err(e.into()),
+        )
+        .await;
     }
     write(
         &mut stream,

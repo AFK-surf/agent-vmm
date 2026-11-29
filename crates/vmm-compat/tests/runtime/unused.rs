@@ -1,12 +1,12 @@
 // This suite exercises guest lifecycle and workspace RPCs. Any call into the
 // registry or service mesh during those RPCs is a test failure.
 use agent_vmm_proto::host::v1 as h;
-use vmm_rpc::{Status, Streaming};
 use vmm_compat::{
     RuntimeContext,
     guest::Output,
     runtime::{ImageRuntime, MeshRuntime},
 };
+use vmm_rpc::{Status, Streaming};
 pub struct Unused;
 
 macro_rules! unused_driver {

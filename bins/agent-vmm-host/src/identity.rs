@@ -7,8 +7,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
-use vmm_rpc::Status;
 use vmm_compat::operator::DeviceTrust;
+use vmm_rpc::Status;
 use vmm_signing::{Error, FileIdentityStore, IdentitySigner, RecoveryChallenge};
 
 pub(crate) struct Root {

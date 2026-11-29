@@ -1,8 +1,8 @@
 use crate::{Containers, RuntimeContext, context::core_status};
 use agent_vmm_proto::host::v1 as h;
 use std::time::SystemTime;
-use vmm_rpc::Status;
 use vmm_core::{EgressMode, Origin, SandboxState};
+use vmm_rpc::Status;
 
 impl Containers {
     pub async fn environment(

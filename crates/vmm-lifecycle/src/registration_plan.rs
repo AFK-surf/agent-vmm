@@ -73,11 +73,16 @@ mod standard_base64 {
     use super::*;
     use serde::{Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(
+        bytes: &[u8],
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_str(&STANDARD.encode(bytes))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Vec<u8>, D::Error> {
         let text = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
         STANDARD.decode(text).map_err(serde::de::Error::custom)
     }
@@ -103,14 +108,20 @@ pub struct ClaimPlan {
 }
 
 fn loopback(host: &str) -> bool {
-    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]"
+    )
 }
 
 /// An absolute URL without credentials, query or fragment: HTTPS, or HTTP to this machine.
 fn service_url(raw: &str) -> Option<url::Url> {
     let parsed = url::Url::parse(raw).ok()?;
     let host = parsed.host_str().filter(|host| !host.is_empty())?;
-    let plain = parsed.username().is_empty() && parsed.password().is_none() && parsed.query().is_none() && parsed.fragment().is_none();
+    let plain = parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none();
     let scheme = parsed.scheme() == "https" || parsed.scheme() == "http" && loopback(host);
     (plain && scheme).then_some(parsed)
 }
@@ -120,14 +131,20 @@ impl ClaimDescriptor {
         if input.len() > CLAIM_DESCRIPTOR_LIMIT {
             return Err(err("registration descriptor is invalid"));
         }
-        let descriptor: Self = serde_json::from_slice(input).map_err(|error| err(format!("decode registration descriptor: {error}")))?;
+        let descriptor: Self = serde_json::from_slice(input)
+            .map_err(|error| err(format!("decode registration descriptor: {error}")))?;
         descriptor.validate()?;
         Ok(descriptor)
     }
 
     pub fn validate(&self) -> Result<()> {
         let url = service_url(&self.claim_url).filter(|url| url.path() == CLAIM_PATH);
-        if self.version != 1 || !valid_id(&self.registration_id) || self.ticket.is_empty() || self.ticket.len() > 128 || url.is_none() {
+        if self.version != 1
+            || !valid_id(&self.registration_id)
+            || self.ticket.is_empty()
+            || self.ticket.len() > 128
+            || url.is_none()
+        {
             return Err(err("registration descriptor is invalid"));
         }
         // The server owns ticket expiry. A saved candidate can observe a committed claim after expiry.
@@ -142,10 +159,23 @@ impl ClaimDescriptor {
 /// `/v1/orgs/<o>/projects/<p>/compute-nodes/...` form, for this registration.
 fn recovery_path(path: &str, registration_id: &str) -> bool {
     let segments: Vec<&str> = path.split('/').collect();
-    let name = |segment: &&str| !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    let name = |segment: &&str| {
+        !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    };
     let tail = match segments.as_slice() {
         ["", "v1", "comma", "workspaces", workspace, tail @ ..] if name(workspace) => tail,
-        ["", "v1", "orgs", organization, "projects", project, tail @ ..] if name(organization) && name(project) => tail,
+        [
+            "",
+            "v1",
+            "orgs",
+            organization,
+            "projects",
+            project,
+            tail @ ..,
+        ] if name(organization) && name(project) => tail,
         _ => return false,
     };
     matches!(tail, ["compute-nodes", "agent-vmm", "registrations", id, "recovery"] if name(id) && *id == registration_id)
@@ -158,9 +188,16 @@ impl RecoveryDescriptor {
             return Err(invalid());
         }
         let descriptor: Self = serde_json::from_slice(input).map_err(|_| invalid())?;
-        let url = service_url(&descriptor.recovery_url).filter(|url| recovery_path(url.path(), &descriptor.registration_id));
+        let url = service_url(&descriptor.recovery_url)
+            .filter(|url| recovery_path(url.path(), &descriptor.registration_id));
         let authorization = &descriptor.authorization;
-        if descriptor.version != 1 || !valid_id(&descriptor.registration_id) || url.is_none() || authorization.is_empty() || authorization.len() > 4096 || authorization.contains(['\r', '\n']) {
+        if descriptor.version != 1
+            || !valid_id(&descriptor.registration_id)
+            || url.is_none()
+            || authorization.is_empty()
+            || authorization.len() > 4096
+            || authorization.contains(['\r', '\n'])
+        {
             return Err(invalid());
         }
         Ok(descriptor)
@@ -173,8 +210,15 @@ impl Configuration {
             return Err(err("registration claim identity mismatch"));
         }
         let pool = &self.remote_connection.pool_policy;
-        let egress = pool.max_egress_mode == "deny_all" || pool.max_egress_mode == "public_internet";
-        if self.remote_connection.policy_revision == 0 || self.remote_connection.gateway_endpoint.is_empty() || pool.per_environment_limits.pids == 0 || pool.per_environment_limits.disk_bytes == 0 || !egress || pool.stop_grace_seconds == 0 {
+        let egress =
+            pool.max_egress_mode == "deny_all" || pool.max_egress_mode == "public_internet";
+        if self.remote_connection.policy_revision == 0
+            || self.remote_connection.gateway_endpoint.is_empty()
+            || pool.per_environment_limits.pids == 0
+            || pool.per_environment_limits.disk_bytes == 0
+            || !egress
+            || pool.stop_grace_seconds == 0
+        {
             return Err(err("registration connection policy is incomplete"));
         }
         Ok(())
@@ -188,20 +232,35 @@ pub fn new_candidate_credential() -> Result<Vec<u8>> {
 }
 
 fn valid_candidate(candidate: &[u8]) -> bool {
-    candidate.len() == 43 && URL_SAFE_NO_PAD.decode(candidate).is_ok_and(|raw| raw.len() == 32 && URL_SAFE_NO_PAD.encode(raw).as_bytes() == candidate)
+    candidate.len() == 43
+        && URL_SAFE_NO_PAD
+            .decode(candidate)
+            .is_ok_and(|raw| raw.len() == 32 && URL_SAFE_NO_PAD.encode(raw).as_bytes() == candidate)
 }
 
 pub fn unavailable() -> Error {
-    Error::new(Kind::PlanUnavailable, "registration claim plan is unavailable; reauthorize the same registration with its original Host identity")
+    Error::new(
+        Kind::PlanUnavailable,
+        "registration claim plan is unavailable; reauthorize the same registration with its original Host identity",
+    )
 }
 
 impl ClaimPlan {
     /// Reads the plan of `request_id`. A missing file is `Kind::NotFound`.
     pub fn load(context: &Context, paths: &Paths, request_id: &str) -> Result<Self> {
-        let data = Journal::open(context, paths)?.plan_dir(request_id, false)?.read("plan.json", PLAN_LIMIT)?;
+        let data = Journal::open(context, paths)?
+            .plan_dir(request_id, false)?
+            .read("plan.json", PLAN_LIMIT)?;
         let plan: Self = serde_json::from_slice(&data).map_err(|_| unavailable())?;
         let target = !plan.recovery_url.is_empty() || plan.descriptor.validate().is_ok();
-        if plan.version != 2 || plan.request_id != request_id || !target || !valid_candidate(&plan.candidate_credential) || plan.device_id.is_empty() || plan.root_public_key.len() != 33 || plan.root_key_revision == 0 {
+        if plan.version != 2
+            || plan.request_id != request_id
+            || !target
+            || !valid_candidate(&plan.candidate_credential)
+            || plan.device_id.is_empty()
+            || plan.root_public_key.len() != 33
+            || plan.root_key_revision == 0
+        {
             return Err(unavailable());
         }
         if let Some(material) = &plan.material {
@@ -212,8 +271,15 @@ impl ClaimPlan {
 
     pub fn persist(&self, context: &Context, paths: &Paths) -> Result<()> {
         let journal = Journal::open_or_create(context, paths)?;
-        let directory = journal.plan_dir(&self.request_id, true).map_err(|error| error.context("create protected registration plan"))?;
-        directory.write("plan.json", &serde_json::to_vec(self)?, 0o600, journal.owner())
+        let directory = journal
+            .plan_dir(&self.request_id, true)
+            .map_err(|error| error.context("create protected registration plan"))?;
+        directory.write(
+            "plan.json",
+            &serde_json::to_vec(self)?,
+            0o600,
+            journal.owner(),
+        )
     }
 }
 
@@ -223,31 +289,55 @@ mod tests {
     use serde_json::Value;
 
     fn golden() -> Value {
-        serde_json::from_str(include_str!("../../vmm-comma-contract-tests/golden_vectors/salix_http/registration.json")).unwrap()
+        serde_json::from_str(include_str!(
+            "../../vmm-comma-contract-tests/golden_vectors/salix_http/registration.json"
+        ))
+        .unwrap()
     }
 
     fn cases(vectors: &Value, section: &str) -> Vec<(String, bool, Vec<u8>)> {
-        vectors[section]["cases"].as_array().unwrap().iter().map(|case| {
-            let raw = case.get("raw").and_then(Value::as_str).map(|raw| raw.as_bytes().to_vec());
-            (case["name"].as_str().unwrap().to_string(), case["accept"].as_bool().unwrap(), raw.unwrap_or_else(|| serde_json::to_vec(&case["value"]).unwrap()))
-        }).collect()
+        vectors[section]["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|case| {
+                let raw = case
+                    .get("raw")
+                    .and_then(Value::as_str)
+                    .map(|raw| raw.as_bytes().to_vec());
+                (
+                    case["name"].as_str().unwrap().to_string(),
+                    case["accept"].as_bool().unwrap(),
+                    raw.unwrap_or_else(|| serde_json::to_vec(&case["value"]).unwrap()),
+                )
+            })
+            .collect()
     }
 
     #[test]
     fn descriptors_match_the_comma_vectors() {
         let vectors = golden();
         for (name, accept, input) in cases(&vectors, "claim_descriptor") {
-            assert_eq!(ClaimDescriptor::decode(&input).is_ok(), accept, "claim descriptor: {name}");
+            assert_eq!(
+                ClaimDescriptor::decode(&input).is_ok(),
+                accept,
+                "claim descriptor: {name}"
+            );
         }
         for (name, accept, input) in cases(&vectors, "recovery_descriptor") {
-            assert_eq!(RecoveryDescriptor::decode(&input).is_ok(), accept, "recovery descriptor: {name}");
+            assert_eq!(
+                RecoveryDescriptor::decode(&input).is_ok(),
+                accept,
+                "recovery descriptor: {name}"
+            );
         }
     }
 
     #[test]
     fn connection_configurations_match_the_comma_vectors() {
         for (name, accept, input) in cases(&golden(), "claim_response") {
-            let accepted = serde_json::from_slice::<Configuration>(&input).is_ok_and(|material| material.validate(&material.registration_id).is_ok());
+            let accepted = serde_json::from_slice::<Configuration>(&input)
+                .is_ok_and(|material| material.validate(&material.registration_id).is_ok());
             assert_eq!(accepted, accept, "claim response: {name}");
         }
     }
@@ -256,16 +346,31 @@ mod tests {
     fn a_candidate_is_canonical_base64url() {
         let candidate = new_candidate_credential().unwrap();
         assert!(valid_candidate(&candidate));
-        assert_eq!(STANDARD.encode(&candidate).len(), 60, "Salix requires exactly 60 characters");
+        assert_eq!(
+            STANDARD.encode(&candidate).len(),
+            60,
+            "Salix requires exactly 60 characters"
+        );
         assert!(!valid_candidate(&candidate[..42]));
         assert!(!valid_candidate(&[b'='; 43]));
     }
 
     #[test]
     fn the_plan_file_keeps_the_go_field_encoding() {
-        let plan = ClaimPlan { version: 2, request_id: "r1".into(), device_id: "d".into(), root_public_key: vec![2; 33], root_key_revision: 1, candidate_credential: new_candidate_credential().unwrap(), ..ClaimPlan::default() };
+        let plan = ClaimPlan {
+            version: 2,
+            request_id: "r1".into(),
+            device_id: "d".into(),
+            root_public_key: vec![2; 33],
+            root_key_revision: 1,
+            candidate_credential: new_candidate_credential().unwrap(),
+            ..ClaimPlan::default()
+        };
         let encoded = serde_json::to_value(&plan).unwrap();
-        assert_eq!(encoded["root_public_key"], Value::String(STANDARD.encode([2u8; 33])));
+        assert_eq!(
+            encoded["root_public_key"],
+            Value::String(STANDARD.encode([2u8; 33]))
+        );
         assert_eq!(serde_json::from_value::<ClaimPlan>(encoded).unwrap(), plan);
     }
 }

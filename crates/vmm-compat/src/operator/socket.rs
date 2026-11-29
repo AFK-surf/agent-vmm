@@ -1,7 +1,7 @@
 use super::{LocalOperator, h};
 use crate::error::{core_status, invalid_field};
-use vmm_rpc::Status;
 use vmm_core::{Core, HostSocketApproval};
+use vmm_rpc::Status;
 
 fn wire(row: HostSocketApproval) -> h::HostSocket {
     h::HostSocket {

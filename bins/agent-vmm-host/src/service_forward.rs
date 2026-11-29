@@ -13,9 +13,9 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_stream::wrappers::ReceiverStream;
-use vmm_rpc::{Request, Response, Status, Streaming};
 use vmm_compat::guest::GuestDriver;
 use vmm_core::{ServiceExport, Store};
+use vmm_rpc::{Request, Response, Status, Streaming};
 use vmm_signing::SignedMessage;
 
 /// A local trust provider resolves an approved lease, including its source membership,

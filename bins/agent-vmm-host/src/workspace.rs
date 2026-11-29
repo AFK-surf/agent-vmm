@@ -3,7 +3,6 @@ use std::{
     io::{Read, Write},
     sync::Arc,
 };
-use vmm_rpc::Status;
 use vmm_compat::{
     error::{client_status, core_status, guest_status},
     workspace::{WorkspaceDriver, WorkspaceLease},
@@ -11,6 +10,7 @@ use vmm_compat::{
 use vmm_core::{AccessMode, Error};
 use vmm_dom0::{backend::LocalDom0Backend, runtime::guest_rpc_error};
 use vmm_guest_proto::{client::Client, rpc as g};
+use vmm_rpc::Status;
 
 pub struct Dom0Workspaces(pub Arc<LocalDom0Backend>);
 

@@ -6,8 +6,8 @@ use crate::{
 };
 use agent_vmm_proto::host::v1::{self as h, agent_runtime_service_server::AgentRuntimeService};
 use std::sync::Arc;
-use vmm_rpc::{Request, Response, Status, Streaming};
 use vmm_core::Core;
+use vmm_rpc::{Request, Response, Status, Streaming};
 
 pub use crate::runtime_drivers::{ImageRuntime, MeshRuntime};
 

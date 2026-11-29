@@ -72,10 +72,17 @@ fn is_zero(value: &u32) -> bool {
 }
 
 fn go_json(name: &str, message: Option<&impl Message>) -> Option<Value> {
-    local::dynamic(name, &message?.encode_to_vec()).ok().map(|message| local::go_json(&message))
+    local::dynamic(name, &message?.encode_to_vec())
+        .ok()
+        .map(|message| local::go_json(&message))
 }
 
-pub fn read(context: &Context, paths: &Paths, registration_id: Option<&str>, deadline: Deadline) -> ServiceStatus {
+pub fn read(
+    context: &Context,
+    paths: &Paths,
+    registration_id: Option<&str>,
+    deadline: Deadline,
+) -> ServiceStatus {
     let operation = journal::read_latest(context, paths);
     let mut result = ServiceStatus {
         contract_version: CONTRACT_VERSION,
@@ -97,7 +104,9 @@ pub fn read(context: &Context, paths: &Paths, registration_id: Option<&str>, dea
         result.registration_reason = "operator_unavailable".into();
     }
     match schema::read(&paths.application_data.join("host.sqlite")) {
-        Ok(schema::DataSchema::Foreign) => result.data_schema_issue = schema::FOREIGN_MESSAGE.into(),
+        Ok(schema::DataSchema::Foreign) => {
+            result.data_schema_issue = schema::FOREIGN_MESSAGE.into()
+        }
         Ok(schema) => result.data_schema = schema.number(),
         Err(error) => result.data_schema_issue = error.message,
     }
@@ -129,7 +138,8 @@ pub fn read(context: &Context, paths: &Paths, registration_id: Option<&str>, dea
             result.host_resources = go_json("LayerResources", snapshot.host_resources.as_ref());
             result.guest_resources = go_json("LayerResources", snapshot.guest_resources.as_ref());
             if let Some(collected) = &snapshot.collected_at {
-                result.snapshot_observed_at = timefmt::format(collected.seconds, collected.nanos.max(0) as u32);
+                result.snapshot_observed_at =
+                    timefmt::format(collected.seconds, collected.nanos.max(0) as u32);
             }
         }
     }

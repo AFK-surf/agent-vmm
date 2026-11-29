@@ -4,13 +4,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use vmm_rpc::{Code, Request, Status};
 use vmm_compat::{Containers, RuntimeContext, RuntimeDriver};
 use vmm_core::{
     BootIdentity, Core, EgressMode, HostShareMount, ImageSource, Limits, Origin, Scope, ScopeState,
     Store, fake::FakeDom0Backend,
 };
 use vmm_guest_proto::rpc::{HealthReply, MainState, ResourceUsage};
+use vmm_rpc::{Code, Request, Status};
 
 struct Driver {
     share_approved: AtomicBool,
@@ -614,7 +614,14 @@ async fn deterministic_start_failures_stay_failed_and_do_not_retry() {
         fix.host.start(&fix.ctx, req_perm).await.unwrap_err().code(),
         Code::PermissionDenied
     );
-    assert!(fix.core.store.sandbox(&sb.definition.key).unwrap().boot.is_none());
+    assert!(
+        fix.core
+            .store
+            .sandbox(&sb.definition.key)
+            .unwrap()
+            .boot
+            .is_none()
+    );
 }
 
 #[tokio::test]

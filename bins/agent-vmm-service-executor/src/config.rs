@@ -17,7 +17,9 @@ fn quote(value: &str) -> String {
     for character in value.chars() {
         match character {
             '"' | '\\' => quoted.extend(['\\', character]),
-            control if (control as u32) < 0x20 => quoted.push_str(&format!("\\u{:04x}", control as u32)),
+            control if (control as u32) < 0x20 => {
+                quoted.push_str(&format!("\\u{:04x}", control as u32))
+            }
             other => quoted.push(other),
         }
     }
@@ -26,7 +28,14 @@ fn quote(value: &str) -> String {
 
 impl Owner {
     pub fn encode(&self) -> String {
-        format!("{{\"user\":{},\"group\":{},\"uid\":{},\"gid\":{},\"home\":{}}}\n", quote(&self.user), quote(&self.group), self.uid, self.gid, quote(&self.home.to_string_lossy()))
+        format!(
+            "{{\"user\":{},\"group\":{},\"uid\":{},\"gid\":{},\"home\":{}}}\n",
+            quote(&self.user),
+            quote(&self.group),
+            self.uid,
+            self.gid,
+            quote(&self.home.to_string_lossy())
+        )
     }
 
     pub fn decode(text: &str) -> Option<Self> {
@@ -51,7 +60,13 @@ impl Owner {
             }
         }
         parser.0.next().is_none().then_some(())?;
-        Some(Self { user: user?, group: group?, uid: uid?, gid: gid?, home: PathBuf::from(home?) })
+        Some(Self {
+            user: user?,
+            group: group?,
+            uid: uid?,
+            gid: gid?,
+            home: PathBuf::from(home?),
+        })
     }
 }
 
@@ -59,7 +74,9 @@ struct Parser<'a>(std::iter::Peekable<std::str::Chars<'a>>);
 
 impl Parser<'_> {
     fn next(&mut self) -> Option<char> {
-        self.0.by_ref().find(|character| !character.is_ascii_whitespace())
+        self.0
+            .by_ref()
+            .find(|character| !character.is_ascii_whitespace())
     }
 
     fn expect(&mut self, wanted: char) -> Option<()> {
@@ -75,7 +92,11 @@ impl Parser<'_> {
                 '\\' => match self.0.next()? {
                     'u' => {
                         let digits: String = self.0.by_ref().take(4).collect();
-                        value.push(char::from_u32(u32::from_str_radix(&digits, 16).ok().filter(|_| digits.len() == 4)?)?);
+                        value.push(char::from_u32(
+                            u32::from_str_radix(&digits, 16)
+                                .ok()
+                                .filter(|_| digits.len() == 4)?,
+                        )?);
                     }
                     escaped @ ('"' | '\\' | '/') => value.push(escaped),
                     _ => return None,

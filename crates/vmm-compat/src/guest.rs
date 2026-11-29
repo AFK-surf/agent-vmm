@@ -15,9 +15,9 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
-use vmm_rpc::{Code, Status};
 use vmm_core::BootIdentity;
 use vmm_guest_proto::{client::Client, rpc as g};
+use vmm_rpc::{Code, Status};
 
 pub type Output<T> = ReceiverStream<Result<T, Status>>;
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}

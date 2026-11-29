@@ -10,8 +10,8 @@ use agent_vmm_proto::host::v1 as h;
 use prost::Message;
 use rusqlite::{TransactionBehavior, params};
 use std::time::Duration;
-use vmm_rpc::{Code, Status};
 use vmm_core::{BootIdentity, SandboxState};
+use vmm_rpc::{Code, Status};
 
 const STOP_BUDGET_NS: i64 = 30_000_000_000;
 

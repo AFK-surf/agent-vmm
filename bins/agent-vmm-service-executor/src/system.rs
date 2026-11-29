@@ -59,7 +59,12 @@ impl System for Production {
 
     fn lstat(&self, path: &Path) -> io::Result<Stat> {
         let metadata = std::fs::symlink_metadata(path)?;
-        Ok(Stat { uid: metadata.uid(), mode: metadata.mode() & 0o7777, symlink: metadata.file_type().is_symlink(), regular: metadata.is_file() })
+        Ok(Stat {
+            uid: metadata.uid(),
+            mode: metadata.mode() & 0o7777,
+            symlink: metadata.file_type().is_symlink(),
+            regular: metadata.is_file(),
+        })
     }
 
     fn read(&self, path: &Path) -> io::Result<String> {
@@ -70,7 +75,11 @@ impl System for Production {
         use std::io::Write;
         let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
         let written = (|| {
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&temporary)?;
             file.set_permissions(std::fs::Permissions::from_mode(mode))?;
             file.write_all(data)?;
             file.sync_all()?;
@@ -110,8 +119,18 @@ impl System for Production {
             let user_name = CStr::from_ptr((*user).pw_name).to_str().ok()?.to_string();
             let home = PathBuf::from(CStr::from_ptr((*user).pw_dir).to_str().ok()?);
             let group = libc::getgrgid(gid);
-            let group = if group.is_null() { String::new() } else { CStr::from_ptr((*group).gr_name).to_str().ok()?.to_string() };
-            Some(Owner { user: user_name, group, uid, gid, home })
+            let group = if group.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr((*group).gr_name).to_str().ok()?.to_string()
+            };
+            Some(Owner {
+                user: user_name,
+                group,
+                uid,
+                gid,
+                home,
+            })
         }
     }
 
@@ -123,33 +142,58 @@ impl System for Production {
         if output.status.success() {
             return Launch::Done(String::from_utf8_lossy(&output.stdout).into_owned());
         }
-        let message = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        let absent = ["Could not find service", "Could not find domain", "Domain does not support specified action"].iter().any(|text| message.contains(text));
-        if absent || arguments[0] == "bootout" && message.contains("No such process") { Launch::NotFound } else { Launch::Failed(message.trim().to_string()) }
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let absent = [
+            "Could not find service",
+            "Could not find domain",
+            "Domain does not support specified action",
+        ]
+        .iter()
+        .any(|text| message.contains(text));
+        if absent || arguments[0] == "bootout" && message.contains("No such process") {
+            Launch::NotFound
+        } else {
+            Launch::Failed(message.trim().to_string())
+        }
     }
 
     fn process_running(&self, pid: i32) -> bool {
         // SAFETY: signal 0 only checks that the process exists.
-        unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+        unsafe {
+            libc::kill(pid, 0) == 0
+                || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
     }
 
     fn open_owners(&self, path: &Path) -> io::Result<Vec<i32>> {
         if std::fs::symlink_metadata(path).is_err() {
             return Ok(Vec::new());
         }
-        let output = Command::new("/usr/sbin/lsof").args(["-w", "-n", "-P", "-Fp", "--"]).arg(path).output()?;
+        let output = Command::new("/usr/sbin/lsof")
+            .args(["-w", "-n", "-P", "-Fp", "--"])
+            .arg(path)
+            .output()?;
         // lsof exits with 1 and prints nothing when no process holds the file.
         if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
             return Err(io::Error::other("open-file inspection failed"));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| line.strip_prefix('p')?.parse().ok()).collect())
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix('p')?.parse().ok())
+            .collect())
     }
 
     fn prepare_logs(&self, gid: u32) -> io::Result<()> {
         self.create_dir(Path::new(LOGS), 0o750)?;
         let metadata = std::fs::symlink_metadata(LOGS)?;
         if metadata.uid() != 0 || !metadata.is_dir() {
-            return Err(io::Error::other("daemon log directory must be a directory owned by root"));
+            return Err(io::Error::other(
+                "daemon log directory must be a directory owned by root",
+            ));
         }
         std::os::unix::fs::chown(LOGS, Some(0), Some(gid))?;
         std::fs::set_permissions(LOGS, std::fs::Permissions::from_mode(0o750))

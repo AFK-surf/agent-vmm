@@ -13,11 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_stream::StreamExt;
-use vmm_rpc::{Request, Status};
 use vmm_core::{
     Channel, EgressMode, Limits, Origin, RemoteScopePolicy, Scope, ScopeState, Session,
 };
 use vmm_mcp::{Binding, ToolFailure, ToolRuntime};
+use vmm_rpc::{Request, Status};
 use zeroize::Zeroizing;
 
 const INSTALLATION: &str = "agent-vmm-mcp";

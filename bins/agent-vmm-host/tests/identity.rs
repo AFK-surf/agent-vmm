@@ -37,10 +37,10 @@ async fn operator_signs_only_recoverable_registrations_with_original_device_key(
         });
         let verify = async {
             let rpc_socket = socket.clone();
-        let channel = tokio::time::timeout(Duration::from_secs(5), async {
+            let channel = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     if tokio::net::UnixStream::connect(&rpc_socket).await.is_ok() {
-                    break vmm_rpc::Client::unix(&rpc_socket);
+                        break vmm_rpc::Client::unix(&rpc_socket);
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }

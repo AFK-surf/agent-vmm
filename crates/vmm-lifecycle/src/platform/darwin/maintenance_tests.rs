@@ -22,12 +22,21 @@ struct Recorded {
 
 impl Recorded {
     fn new() -> Self {
-        Self { log: RefCell::default(), restore: RefCell::default(), data: DataSchema::Fresh, commits: RefCell::default(), kill: Cell::default() }
+        Self {
+            log: RefCell::default(),
+            restore: RefCell::default(),
+            data: DataSchema::Fresh,
+            commits: RefCell::default(),
+            kill: Cell::default(),
+        }
     }
 
     fn effect(&self, name: &'static str) -> Result<()> {
         self.log.borrow_mut().push(name);
-        assert!(self.kill.get() != Some(name), "the executor is killed in {name}");
+        assert!(
+            self.kill.get() != Some(name),
+            "the executor is killed in {name}"
+        );
         Ok(())
     }
 
@@ -83,7 +92,12 @@ struct Fixture {
 fn fixture() -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let paths = installed(&root.path().canonicalize().unwrap());
-    Fixture { paths, context: Fake::new().context(), actions: Recorded::new(), _root: root }
+    Fixture {
+        paths,
+        context: Fake::new().context(),
+        actions: Recorded::new(),
+        _root: root,
+    }
 }
 
 impl Fixture {
@@ -95,8 +109,21 @@ impl Fixture {
             action: action.into(),
             data_policy: policy.into(),
             target_app: self.paths.app.display().to_string(),
-            source_app: if uninstall { String::new() } else { self.paths.home.join("staged").join(HOST_APP_NAME).display().to_string() },
-            target_release_id: if uninstall { String::new() } else { "agent-vmm-2".into() },
+            source_app: if uninstall {
+                String::new()
+            } else {
+                self.paths
+                    .home
+                    .join("staged")
+                    .join(HOST_APP_NAME)
+                    .display()
+                    .to_string()
+            },
+            target_release_id: if uninstall {
+                String::new()
+            } else {
+                "agent-vmm-2".into()
+            },
             confirm_shared_host: true,
             confirm_data_deletion: policy == "reset",
             ..MaintenanceRequest::default()
@@ -111,26 +138,54 @@ impl Fixture {
     /// Runs `request` until its executor dies in `effect`. The receipt stays pending.
     fn kill_in(&mut self, request: &MaintenanceRequest, effect: &'static str) {
         self.actions.kill.set(Some(effect));
-        assert!(catch_unwind(AssertUnwindSafe(|| run(&self.context, &self.paths, request, &mut self.actions))).is_err());
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| run(
+                &self.context,
+                &self.paths,
+                request,
+                &mut self.actions
+            )))
+            .is_err()
+        );
         self.actions.kill.set(None);
         self.actions.take_log();
         let killed = self.status(&request.request_id).unwrap();
-        assert_eq!((killed.stage.as_str(), killed.outcome.as_str()), (effect, "pending"));
+        assert_eq!(
+            (killed.stage.as_str(), killed.outcome.as_str()),
+            (effect, "pending")
+        );
     }
 
     /// Leaves the staged release of request `id` beside the installed Host.
     fn stage(&self, id: &str) -> PathBuf {
-        let stage = self.paths.app.parent().unwrap().join(format!(".Agent VMM Host.maintenance-{id}.app"));
+        let stage = self
+            .paths
+            .app
+            .parent()
+            .unwrap()
+            .join(format!(".Agent VMM Host.maintenance-{id}.app"));
         std::fs::create_dir_all(stage.join("Contents")).unwrap();
         stage
     }
 
-    fn replacement(&self, previous: &str, id: &str, action: &str, policy: &str) -> MaintenanceRequest {
-        MaintenanceRequest { supersedes_request_id: previous.into(), ..self.request(id, action, policy) }
+    fn replacement(
+        &self,
+        previous: &str,
+        id: &str,
+        action: &str,
+        policy: &str,
+    ) -> MaintenanceRequest {
+        MaintenanceRequest {
+            supersedes_request_id: previous.into(),
+            ..self.request(id, action, policy)
+        }
     }
 
     fn state(&self) -> MaintenanceState {
-        Journal::open(&self.context, &self.paths).unwrap().state().unwrap()
+        Journal::open(&self.context, &self.paths)
+            .unwrap()
+            .state()
+            .unwrap()
     }
 
     fn status(&self, id: &str) -> Option<MaintenanceReceipt> {
@@ -145,15 +200,53 @@ fn an_update_runs_each_step_once_and_replays_its_completion() {
     let request = fixture.request("update-1", "update", "preserve");
     let (receipt, result) = fixture.run(&request);
     result.unwrap();
-    assert_eq!(fixture.actions.take_log(), ["stop", "replace", "restore", "verify"]);
-    assert_eq!((receipt.stage.as_str(), receipt.outcome.as_str(), receipt.retryable, receipt.attempt), ("settled", "succeeded", false, 1));
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "replace", "restore", "verify"]
+    );
+    assert_eq!(
+        (
+            receipt.stage.as_str(),
+            receipt.outcome.as_str(),
+            receipt.retryable,
+            receipt.attempt
+        ),
+        ("settled", "succeeded", false, 1)
+    );
 
     let value = report(Some(&receipt));
-    assert_eq!((value["contractVersion"].as_u64(), value["version"].as_u64()), (Some(1), Some(1)));
-    assert_eq!((value["operationId"].as_str(), value["kind"].as_str(), value["requestId"].as_str()), (Some("update-1"), Some("update"), Some("update-1")));
-    assert_eq!((value["serviceMode"].as_str(), value["effectsVerified"].as_bool()), (Some("agent"), Some(true)));
-    assert!(value.as_object().unwrap().values().all(|field| !field.is_null()), "an optional field is omitted, never null: {value}");
-    assert!(value.get("failureCode").is_none() && value.get("continue").is_none() && value.get("supersedesRequestId").is_none());
+    assert_eq!(
+        (value["contractVersion"].as_u64(), value["version"].as_u64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        (
+            value["operationId"].as_str(),
+            value["kind"].as_str(),
+            value["requestId"].as_str()
+        ),
+        (Some("update-1"), Some("update"), Some("update-1"))
+    );
+    assert_eq!(
+        (
+            value["serviceMode"].as_str(),
+            value["effectsVerified"].as_bool()
+        ),
+        (Some("agent"), Some(true))
+    );
+    assert!(
+        value
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|field| !field.is_null()),
+        "an optional field is omitted, never null: {value}"
+    );
+    assert!(
+        value.get("failureCode").is_none()
+            && value.get("continue").is_none()
+            && value.get("supersedesRequestId").is_none()
+    );
 
     let (replayed, result) = fixture.run(&request);
     result.unwrap();
@@ -163,31 +256,73 @@ fn an_update_runs_each_step_once_and_replays_its_completion() {
     let state = fixture.state();
     assert!(state.completed("update-1") && state.active_request.is_empty() && !state.uninstalled);
 
-    let other = MaintenanceRequest { action: "reinstall".into(), ..request };
+    let other = MaintenanceRequest {
+        action: "reinstall".into(),
+        ..request
+    };
     let (_, result) = fixture.run(&other);
-    assert_eq!(result.unwrap_err().message, "maintenance requestId belongs to a different action, data policy, service or artifact");
+    assert_eq!(
+        result.unwrap_err().message,
+        "maintenance requestId belongs to a different action, data policy, service or artifact"
+    );
 }
 
 #[test]
 fn a_host_that_does_not_start_pauses_the_restore_window() {
     let mut fixture = fixture();
     let request = fixture.request("reinstall-1", "reinstall", "preserve");
-    fixture.actions.restore.borrow_mut().extend((0..3).map(|_| err("Host did not start")));
+    fixture
+        .actions
+        .restore
+        .borrow_mut()
+        .extend((0..3).map(|_| err("Host did not start")));
     for attempt in 1..=3 {
         let (receipt, result) = fixture.run(&request);
         assert!(result.is_err());
-        assert_eq!((receipt.failure_code.as_str(), receipt.retryable, receipt.attempt, receipt.stage.as_str()), ("maintenance_incomplete", true, attempt, "restore"));
+        assert_eq!(
+            (
+                receipt.failure_code.as_str(),
+                receipt.retryable,
+                receipt.attempt,
+                receipt.stage.as_str()
+            ),
+            ("maintenance_incomplete", true, attempt, "restore")
+        );
     }
-    assert_eq!(fixture.actions.take_log(), ["stop", "replace", "restore", "restore", "restore"], "a retry resumes after the replacement");
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "replace", "restore", "restore", "restore"],
+        "a retry resumes after the replacement"
+    );
     let (paused, result) = fixture.run(&request);
     assert_eq!(result.unwrap_err().kind, Kind::RestoreWindowExhausted);
-    assert_eq!((paused.failure_code.as_str(), paused.retryable, paused.outcome.as_str()), (HOST_START_FAILED, true, "failed"));
+    assert_eq!(
+        (
+            paused.failure_code.as_str(),
+            paused.retryable,
+            paused.outcome.as_str()
+        ),
+        (HOST_START_FAILED, true, "failed")
+    );
     assert!(fixture.actions.take_log().is_empty());
-    assert_eq!(fixture.status("reinstall-1").unwrap().failure_code, HOST_START_FAILED);
+    assert_eq!(
+        fixture.status("reinstall-1").unwrap().failure_code,
+        HOST_START_FAILED
+    );
 
-    let (resumed, result) = fixture.run(&MaintenanceRequest { resume: true, ..request });
+    let (resumed, result) = fixture.run(&MaintenanceRequest {
+        resume: true,
+        ..request
+    });
     result.unwrap();
-    assert_eq!((resumed.outcome.as_str(), resumed.restore_window_attempts, resumed.attempt), ("succeeded", 1, 4));
+    assert_eq!(
+        (
+            resumed.outcome.as_str(),
+            resumed.restore_window_attempts,
+            resumed.attempt
+        ),
+        ("succeeded", 1, 4)
+    );
     assert_eq!(fixture.actions.take_log(), ["restore", "verify"]);
 }
 
@@ -195,13 +330,25 @@ fn a_host_that_does_not_start_pauses_the_restore_window() {
 fn a_schema_refusal_of_the_new_host_is_terminal() {
     let mut fixture = fixture();
     let request = fixture.request("update-1", "update", "preserve");
-    fixture.actions.restore.borrow_mut().push_back(Error::new(Kind::Maintenance(HOST_START_FAILED.into()), "Host refused its database: STATE_SCHEMA_INCOMPATIBLE"));
+    fixture.actions.restore.borrow_mut().push_back(Error::new(
+        Kind::Maintenance(HOST_START_FAILED.into()),
+        "Host refused its database: STATE_SCHEMA_INCOMPATIBLE",
+    ));
     let (receipt, result) = fixture.run(&request);
     assert!(result.is_err());
-    assert_eq!((receipt.failure_code.as_str(), receipt.retryable), (HOST_START_FAILED, false));
-    assert!(fixture.state().active_request.is_empty(), "a terminal failure releases the owner");
+    assert_eq!(
+        (receipt.failure_code.as_str(), receipt.retryable),
+        (HOST_START_FAILED, false)
+    );
+    assert!(
+        fixture.state().active_request.is_empty(),
+        "a terminal failure releases the owner"
+    );
     let (again, result) = fixture.run(&request);
-    assert_eq!(result.unwrap_err().message, "Host refused its database: STATE_SCHEMA_INCOMPATIBLE");
+    assert_eq!(
+        result.unwrap_err().message,
+        "Host refused its database: STATE_SCHEMA_INCOMPATIBLE"
+    );
     assert_eq!(again.failure_code, HOST_START_FAILED);
     assert_eq!(fixture.actions.take_log(), ["stop", "replace", "restore"]);
 }
@@ -212,44 +359,123 @@ fn a_target_that_cannot_open_the_data_is_refused_before_any_effect() {
     fixture.actions.data = DataSchema::Version(37);
     let request = fixture.request("update-1", "update", "preserve");
     let (receipt, result) = fixture.run(&request);
-    assert!(result.unwrap_err().message.contains("schema 37 cannot migrate to schema 1"));
-    assert_eq!((receipt.failure_code.as_str(), receipt.retryable, receipt.outcome.as_str(), receipt.stage.as_str()), (TARGET_OLDER_THAN_DATA, false, "failed", "accepted"));
+    assert!(
+        result
+            .unwrap_err()
+            .message
+            .contains("schema 37 cannot migrate to schema 1")
+    );
+    assert_eq!(
+        (
+            receipt.failure_code.as_str(),
+            receipt.retryable,
+            receipt.outcome.as_str(),
+            receipt.stage.as_str()
+        ),
+        (TARGET_OLDER_THAN_DATA, false, "failed", "accepted")
+    );
     assert!(fixture.actions.take_log().is_empty());
-    assert_eq!(fixture.state(), MaintenanceState { version: 1, ..MaintenanceState::default() }, "a refusal does not change the owner state");
-    assert_eq!(fixture.status("update-1").unwrap().failure_code, TARGET_OLDER_THAN_DATA);
+    assert_eq!(
+        fixture.state(),
+        MaintenanceState {
+            version: 1,
+            ..MaintenanceState::default()
+        },
+        "a refusal does not change the owner state"
+    );
+    assert_eq!(
+        fixture.status("update-1").unwrap().failure_code,
+        TARGET_OLDER_THAN_DATA
+    );
 
     // A reset discards the data, so the same target is accepted.
     let reset = fixture.request("reinstall-1", "reinstall", "reset");
     fixture.run(&reset).1.unwrap();
-    assert_eq!(fixture.actions.take_log(), ["stop", "reset", "replace", "restore", "verify"]);
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "reset", "replace", "restore", "verify"]
+    );
 }
 
 #[test]
 fn only_the_exact_failed_request_can_be_replaced() {
     let mut fixture = fixture();
     let first = fixture.request("update-1", "update", "preserve");
-    fixture.actions.restore.borrow_mut().push_back(err("Host did not start"));
+    fixture
+        .actions
+        .restore
+        .borrow_mut()
+        .push_back(err("Host did not start"));
     assert!(fixture.run(&first).1.is_err());
 
     let second = fixture.request("update-2", "update", "preserve");
-    let (receipt, result) = run(&fixture.context, &fixture.paths, &second, &mut fixture.actions);
+    let (receipt, result) = run(
+        &fixture.context,
+        &fixture.paths,
+        &second,
+        &mut fixture.actions,
+    );
     assert!(receipt.is_none());
-    assert_eq!(result.unwrap_err().message, "continue the existing maintenance request before starting another");
-    let wrong = MaintenanceRequest { supersedes_request_id: "update-0".into(), ..second.clone() };
-    assert_eq!(run(&fixture.context, &fixture.paths, &wrong, &mut fixture.actions).1.unwrap_err().message, "only the exact active maintenance request can be replaced");
-    let other_host = MaintenanceRequest { supersedes_request_id: "update-1".into(), ..second.clone() };
+    assert_eq!(
+        result.unwrap_err().message,
+        "continue the existing maintenance request before starting another"
+    );
+    let wrong = MaintenanceRequest {
+        supersedes_request_id: "update-0".into(),
+        ..second.clone()
+    };
+    assert_eq!(
+        run(
+            &fixture.context,
+            &fixture.paths,
+            &wrong,
+            &mut fixture.actions
+        )
+        .1
+        .unwrap_err()
+        .message,
+        "only the exact active maintenance request can be replaced"
+    );
+    let other_host = MaintenanceRequest {
+        supersedes_request_id: "update-1".into(),
+        ..second.clone()
+    };
     let mut other_user = fixture.paths.clone();
     other_user.service.user = "other".into();
-    assert_eq!(run(&fixture.context, &other_user, &other_host, &mut fixture.actions).1.unwrap_err().message, "replacement requires an unfinished receipt for the same Host and service");
+    assert_eq!(
+        run(
+            &fixture.context,
+            &other_user,
+            &other_host,
+            &mut fixture.actions
+        )
+        .1
+        .unwrap_err()
+        .message,
+        "replacement requires an unfinished receipt for the same Host and service"
+    );
 
-    let replacement = MaintenanceRequest { supersedes_request_id: "update-1".into(), ..second };
+    let replacement = MaintenanceRequest {
+        supersedes_request_id: "update-1".into(),
+        ..second
+    };
     fixture.actions.take_log();
     let (receipt, result) = fixture.run(&replacement);
     result.unwrap();
     assert_eq!(receipt.outcome, "succeeded");
-    assert_eq!(fixture.actions.take_log(), ["stop", "replace", "restore", "verify"]);
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "replace", "restore", "verify"]
+    );
     let superseded = fixture.status("update-1").unwrap();
-    assert_eq!((superseded.outcome.as_str(), superseded.superseded_by_request_id.as_str(), superseded.retryable), ("superseded", "update-2", false));
+    assert_eq!(
+        (
+            superseded.outcome.as_str(),
+            superseded.superseded_by_request_id.as_str(),
+            superseded.retryable
+        ),
+        ("superseded", "update-2", false)
+    );
     let (old, result) = fixture.run(&first);
     assert!(result.is_ok() && old.outcome == "superseded" && fixture.actions.take_log().is_empty());
 }
@@ -262,12 +488,25 @@ fn a_killed_request_is_replaced_and_its_staged_release_is_removed() {
         fixture.kill_in(&first, effect);
         let stage = fixture.stage("reinstall-1");
 
-        let (receipt, result) = fixture.run(&fixture.replacement("reinstall-1", "next-1", action, "preserve"));
+        let (receipt, result) =
+            fixture.run(&fixture.replacement("reinstall-1", "next-1", action, "preserve"));
         result.unwrap();
-        assert_eq!(receipt.outcome, "succeeded", "{action} replaces a request that died in {effect}");
-        assert!(!stage.exists(), "the staged release of the replaced request is removed");
+        assert_eq!(
+            receipt.outcome, "succeeded",
+            "{action} replaces a request that died in {effect}"
+        );
+        assert!(
+            !stage.exists(),
+            "the staged release of the replaced request is removed"
+        );
         let superseded = fixture.status("reinstall-1").unwrap();
-        assert_eq!((superseded.outcome.as_str(), superseded.superseded_by_request_id.as_str()), ("superseded", "next-1"));
+        assert_eq!(
+            (
+                superseded.outcome.as_str(),
+                superseded.superseded_by_request_id.as_str()
+            ),
+            ("superseded", "next-1")
+        );
     }
 }
 
@@ -277,20 +516,40 @@ fn a_reset_that_started_to_delete_data_is_replaced_only_by_a_reset() {
     let first = fixture.request("reinstall-1", "reinstall", "reset");
     fixture.kill_in(&first, "reset");
     let preserve = fixture.replacement("reinstall-1", "uninstall-1", "uninstall", "preserve");
-    let (receipt, result) = run(&fixture.context, &fixture.paths, &preserve, &mut fixture.actions);
+    let (receipt, result) = run(
+        &fixture.context,
+        &fixture.paths,
+        &preserve,
+        &mut fixture.actions,
+    );
     assert!(receipt.is_none());
-    assert_eq!(result.unwrap_err().message, "the replaced request started to delete the Host data; the replacement must also reset the data");
-    assert!(fixture.actions.take_log().is_empty() && fixture.state().active_request == "reinstall-1");
+    assert_eq!(
+        result.unwrap_err().message,
+        "the replaced request started to delete the Host data; the replacement must also reset the data"
+    );
+    assert!(
+        fixture.actions.take_log().is_empty() && fixture.state().active_request == "reinstall-1"
+    );
 
-    let (receipt, result) = fixture.run(&fixture.replacement("reinstall-1", "uninstall-2", "uninstall", "reset"));
+    let (receipt, result) =
+        fixture.run(&fixture.replacement("reinstall-1", "uninstall-2", "uninstall", "reset"));
     result.unwrap();
-    assert_eq!(fixture.actions.take_log(), ["stop", "reset", "remove", "verify"]);
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "reset", "remove", "verify"]
+    );
     assert!(receipt.progress.data_cleared && fixture.state().uninstalled);
 
     // The stop stage removes no data, so the owner can still keep it.
     let mut fixture = self::fixture();
-    fixture.kill_in(&fixture.request("reinstall-1", "reinstall", "reset"), "stop");
-    fixture.run(&fixture.replacement("reinstall-1", "uninstall-1", "uninstall", "preserve")).1.unwrap();
+    fixture.kill_in(
+        &fixture.request("reinstall-1", "reinstall", "reset"),
+        "stop",
+    );
+    fixture
+        .run(&fixture.replacement("reinstall-1", "uninstall-1", "uninstall", "preserve"))
+        .1
+        .unwrap();
     assert_eq!(fixture.actions.take_log(), ["stop", "remove", "verify"]);
 }
 
@@ -299,20 +558,49 @@ fn each_accepted_reset_advances_the_data_epoch_once() {
     let mut fixture = fixture();
     let update = fixture.request("update-1", "update", "preserve");
     fixture.run(&update).1.unwrap();
-    assert_eq!(fixture.state().data_epoch, 0, "a request that preserves the data keeps the epoch");
+    assert_eq!(
+        fixture.state().data_epoch,
+        0,
+        "a request that preserves the data keeps the epoch"
+    );
 
     let reset = fixture.request("reinstall-1", "reinstall", "reset");
     fixture.actions.commits.borrow_mut().push_back(false);
-    assert!(run(&fixture.context, &fixture.paths, &reset, &mut fixture.actions).1.is_err());
-    assert_eq!(fixture.state().data_epoch, 0, "a failed admission commit accepts nothing");
+    assert!(
+        run(
+            &fixture.context,
+            &fixture.paths,
+            &reset,
+            &mut fixture.actions
+        )
+        .1
+        .is_err()
+    );
+    assert_eq!(
+        fixture.state().data_epoch,
+        0,
+        "a failed admission commit accepts nothing"
+    );
 
     fixture.kill_in(&reset, "reset");
-    assert_eq!(fixture.state().data_epoch, 1, "the epoch changes before the data is removed");
-    fixture.actions.restore.borrow_mut().push_back(err("Host did not start"));
+    assert_eq!(
+        fixture.state().data_epoch,
+        1,
+        "the epoch changes before the data is removed"
+    );
+    fixture
+        .actions
+        .restore
+        .borrow_mut()
+        .push_back(err("Host did not start"));
     assert!(fixture.run(&reset).1.is_err());
     fixture.run(&reset).1.unwrap();
     fixture.run(&reset).1.unwrap();
-    assert_eq!(fixture.state().data_epoch, 1, "a continued and a replayed request keep the epoch");
+    assert_eq!(
+        fixture.state().data_epoch,
+        1,
+        "a continued and a replayed request keep the epoch"
+    );
 
     let uninstall = fixture.request("uninstall-1", "uninstall", "reset");
     fixture.run(&uninstall).1.unwrap();
@@ -322,26 +610,59 @@ fn each_accepted_reset_advances_the_data_epoch_once() {
 #[test]
 fn an_uninstall_with_reset_replaces_an_unfinished_service_request() {
     let mut fixture = fixture();
-    let update = LifecycleOperation { operation_id: "op-1".into(), outcome: "pending".into(), stage: "replace".into(), ..LifecycleOperation::unknown("update-1", "update") };
+    let update = LifecycleOperation {
+        operation_id: "op-1".into(),
+        outcome: "pending".into(),
+        stage: "replace".into(),
+        ..LifecycleOperation::unknown("update-1", "update")
+    };
     journal::persist(&fixture.context, &fixture.paths, &update).unwrap();
     assert_eq!(fixture.state().active_request, "update-1");
     let stage = fixture.stage("update-1");
 
-    for (id, action, policy) in [("reinstall-1", "reinstall", "reset"), ("uninstall-1", "uninstall", "preserve")] {
+    for (id, action, policy) in [
+        ("reinstall-1", "reinstall", "reset"),
+        ("uninstall-1", "uninstall", "preserve"),
+    ] {
         let refused = fixture.replacement("update-1", id, action, policy);
-        let (receipt, result) = run(&fixture.context, &fixture.paths, &refused, &mut fixture.actions);
+        let (receipt, result) = run(
+            &fixture.context,
+            &fixture.paths,
+            &refused,
+            &mut fixture.actions,
+        );
         assert!(receipt.is_none());
-        assert_eq!(result.unwrap_err().message, "only an uninstall that resets the data can replace an unfinished service request");
+        assert_eq!(
+            result.unwrap_err().message,
+            "only an uninstall that resets the data can replace an unfinished service request"
+        );
     }
     assert!(fixture.actions.take_log().is_empty() && fixture.state().active_request == "update-1");
 
-    fixture.run(&fixture.replacement("update-1", "uninstall-2", "uninstall", "reset")).1.unwrap();
-    assert_eq!(fixture.actions.take_log(), ["stop", "reset", "remove", "verify"]);
+    fixture
+        .run(&fixture.replacement("update-1", "uninstall-2", "uninstall", "reset"))
+        .1
+        .unwrap();
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "reset", "remove", "verify"]
+    );
     let state = fixture.state();
     assert!(state.uninstalled && state.active_request.is_empty() && !stage.exists());
-    assert_eq!((state.superseded_by("update-1"), state.data_epoch), ("uninstall-2", 1));
-    let (old, result) = operation::run(&fixture.context, &fixture.paths, operation::Request::new("update", "update-1"), &mut || Ok(()));
-    assert_eq!((old.outcome.as_str(), result.unwrap_err().message.as_str()), ("superseded", "request was superseded by uninstall-2"));
+    assert_eq!(
+        (state.superseded_by("update-1"), state.data_epoch),
+        ("uninstall-2", 1)
+    );
+    let (old, result) = operation::run(
+        &fixture.context,
+        &fixture.paths,
+        operation::Request::new("update", "update-1"),
+        &mut || Ok(()),
+    );
+    assert_eq!(
+        (old.outcome.as_str(), result.unwrap_err().message.as_str()),
+        ("superseded", "request was superseded by uninstall-2")
+    );
 }
 
 #[test]
@@ -349,15 +670,28 @@ fn an_uninstall_is_verified_only_after_launchd_drops_both_jobs() {
     let fixture = fixture();
     let request = fixture.request("uninstall-1", "uninstall", "preserve");
     remove_software(&fixture.paths).unwrap();
-    let verify = |running| Production { context: &Fake::with(service_manager(running)).context() }.verify(&fixture.paths, &request);
-    assert_eq!(verify(true).unwrap_err().message, "Host service removal is not confirmed");
+    let verify = |running| {
+        Production {
+            context: &Fake::with(service_manager(running)).context(),
+        }
+        .verify(&fixture.paths, &request)
+    };
+    assert_eq!(
+        verify(true).unwrap_err().message,
+        "Host service removal is not confirmed"
+    );
     verify(false).unwrap();
 }
 
 #[test]
 fn a_reset_fences_old_install_requests_and_an_uninstall_closes_the_installation() {
     let mut fixture = fixture();
-    let legacy = LifecycleOperation { operation_id: "op-1".into(), outcome: "failed".into(), retryable: true, ..LifecycleOperation::unknown("install-1", "install-managed") };
+    let legacy = LifecycleOperation {
+        operation_id: "op-1".into(),
+        outcome: "failed".into(),
+        retryable: true,
+        ..LifecycleOperation::unknown("install-1", "install-managed")
+    };
     journal::persist(&fixture.context, &fixture.paths, &legacy).unwrap();
     let claimed = LifecycleOperation {
         operation_id: "op-2".into(),
@@ -373,30 +707,80 @@ fn a_reset_fences_old_install_requests_and_an_uninstall_closes_the_installation(
     let request = fixture.request("uninstall-1", "uninstall", "reset");
     let (receipt, result) = fixture.run(&request);
     result.unwrap();
-    assert_eq!(fixture.actions.take_log(), ["stop", "reset", "remove", "verify"]);
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "reset", "remove", "verify"]
+    );
     assert!(receipt.progress.data_cleared && receipt.progress.software_removed);
     let state = fixture.state();
-    assert!(state.uninstalled && state.blocked("install-1") && state.blocked("install-2") && state.registration_request("reg-1").is_empty());
+    assert!(
+        state.uninstalled
+            && state.blocked("install-1")
+            && state.blocked("install-2")
+            && state.registration_request("reg-1").is_empty()
+    );
 
     // The fence outranks the historical receipt, which still says retryable, while a new rebind request reads null.
     let arguments = ["--request-id".to_string(), "install-1".to_string()];
-    assert_eq!(crate::report::operation(&fixture.context, &fixture.paths, &arguments).unwrap_err().kind, Kind::RequestBlocked("install-1".into()));
-    let rebind_args = ["--request-id".to_string(), "rebind-1".to_string(), "--registration-id".to_string(), "reg-1".to_string()];
-    assert_eq!(crate::report::operation(&fixture.context, &fixture.paths, &rebind_args).unwrap(), serde_json::Value::Null);
+    assert_eq!(
+        crate::report::operation(&fixture.context, &fixture.paths, &arguments)
+            .unwrap_err()
+            .kind,
+        Kind::RequestBlocked("install-1".into())
+    );
+    let rebind_args = [
+        "--request-id".to_string(),
+        "rebind-1".to_string(),
+        "--registration-id".to_string(),
+        "reg-1".to_string(),
+    ];
+    assert_eq!(
+        crate::report::operation(&fixture.context, &fixture.paths, &rebind_args).unwrap(),
+        serde_json::Value::Null
+    );
 
     // Even when an older reset left registration_requests pointing at a fenced claim, a new request reads null.
     let journal = Journal::open(&fixture.context, &fixture.paths).unwrap();
     let mut legacy_reset_state = journal.state().unwrap();
-    legacy_reset_state.registration_requests.insert("reg-1".into(), "install-2".into());
+    legacy_reset_state
+        .registration_requests
+        .insert("reg-1".into(), "install-2".into());
     journal.write_state(&legacy_reset_state).unwrap();
     drop(journal);
-    assert_eq!(crate::report::operation(&fixture.context, &fixture.paths, &rebind_args).unwrap(), serde_json::Value::Null);
-    let old_claim_args = ["--request-id".to_string(), "install-2".to_string(), "--registration-id".to_string(), "reg-1".to_string()];
-    assert_eq!(crate::report::operation(&fixture.context, &fixture.paths, &old_claim_args).unwrap_err().kind, Kind::RequestBlocked("install-2".into()));
+    assert_eq!(
+        crate::report::operation(&fixture.context, &fixture.paths, &rebind_args).unwrap(),
+        serde_json::Value::Null
+    );
+    let old_claim_args = [
+        "--request-id".to_string(),
+        "install-2".to_string(),
+        "--registration-id".to_string(),
+        "reg-1".to_string(),
+    ];
+    assert_eq!(
+        crate::report::operation(&fixture.context, &fixture.paths, &old_claim_args)
+            .unwrap_err()
+            .kind,
+        Kind::RequestBlocked("install-2".into())
+    );
 
-    let (_, result) = operation::run(&fixture.context, &fixture.paths, operation::Request::new("repair", "repair-1"), &mut || Ok(()));
-    assert_eq!(result.unwrap_err().message, "the local owner removed this registration or Host installation");
-    assert_eq!(journal::lock_mutation(&fixture.context, &fixture.paths).err().unwrap().kind, Kind::HostUninstalled);
+    let (_, result) = operation::run(
+        &fixture.context,
+        &fixture.paths,
+        operation::Request::new("repair", "repair-1"),
+        &mut || Ok(()),
+    );
+    assert_eq!(
+        result.unwrap_err().message,
+        "the local owner removed this registration or Host installation"
+    );
+    assert_eq!(
+        journal::lock_mutation(&fixture.context, &fixture.paths)
+            .err()
+            .unwrap()
+            .kind,
+        Kind::HostUninstalled
+    );
 }
 
 #[test]
@@ -405,7 +789,12 @@ fn a_failed_journal_commit_leaves_a_request_that_the_same_identity_finishes() {
     let request = fixture.request("update-1", "update", "preserve");
     // The admission commit fails: the staged receipt authorizes nothing and is not reported.
     fixture.actions.commits.borrow_mut().push_back(false);
-    let (receipt, result) = run(&fixture.context, &fixture.paths, &request, &mut fixture.actions);
+    let (receipt, result) = run(
+        &fixture.context,
+        &fixture.paths,
+        &request,
+        &mut fixture.actions,
+    );
     assert!(receipt.is_none() && result.unwrap_err().message == "disk full");
     assert!(fixture.actions.take_log().is_empty() && fixture.state().latest_request.is_empty());
     assert_eq!(fixture.status("update-1"), None);
@@ -414,15 +803,31 @@ fn a_failed_journal_commit_leaves_a_request_that_the_same_identity_finishes() {
     fixture.actions.commits.borrow_mut().extend([true, false]);
     let (receipt, result) = fixture.run(&request);
     assert!(result.is_err());
-    assert_eq!((receipt.outcome.as_str(), receipt.retryable, receipt.failure_code.as_str()), ("failed", true, "maintenance_incomplete"));
+    assert_eq!(
+        (
+            receipt.outcome.as_str(),
+            receipt.retryable,
+            receipt.failure_code.as_str()
+        ),
+        ("failed", true, "maintenance_incomplete")
+    );
     assert!(receipt.progress.effects_verified);
-    assert_eq!(fixture.actions.take_log(), ["stop", "replace", "restore", "verify"]);
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "replace", "restore", "verify"]
+    );
     assert_eq!(fixture.status("update-1").unwrap().outcome, "failed");
 
     let (settled, result) = fixture.run(&request);
     result.unwrap();
-    assert!(fixture.actions.take_log().is_empty(), "verified effects are settled without running again");
-    assert_eq!((settled.outcome.as_str(), settled.stage.as_str()), ("succeeded", "settled"));
+    assert!(
+        fixture.actions.take_log().is_empty(),
+        "verified effects are settled without running again"
+    );
+    assert_eq!(
+        (settled.outcome.as_str(), settled.stage.as_str()),
+        ("succeeded", "settled")
+    );
     assert!(fixture.state().completed("update-1"));
 }
 
@@ -436,17 +841,67 @@ fn requests_are_validated_against_the_contract() {
     }))
     .unwrap();
     let decoded = MaintenanceRequest::decode(&encoded).unwrap();
-    assert!(decoded.resume && decoded.supersedes_request_id == "p", "every key of the contract is accepted");
-    assert!(MaintenanceRequest::decode(br#"{"version":1,"requestID":"r"}"#).is_err(), "an unknown key is refused");
+    assert!(
+        decoded.resume && decoded.supersedes_request_id == "p",
+        "every key of the contract is accepted"
+    );
+    assert!(
+        MaintenanceRequest::decode(br#"{"version":1,"requestID":"r"}"#).is_err(),
+        "an unknown key is refused"
+    );
     assert!(MaintenanceRequest::decode(br#"{"version":"1"}"#).is_err());
 
-    let refused = |request: MaintenanceRequest| validate(&fixture.paths, &request).unwrap_err().message;
-    assert!(refused(MaintenanceRequest { confirm_shared_host: false, ..valid.clone() }).contains("explicit shared Host confirmation"));
-    assert_eq!(refused(MaintenanceRequest { data_policy: "reset".into(), confirm_data_deletion: true, ..valid.clone() }), "update must preserve data");
-    assert_eq!(refused(MaintenanceRequest { confirm_data_deletion: true, ..valid.clone() }), "data deletion confirmation conflicts with preserve");
-    assert_eq!(refused(MaintenanceRequest { target_app: "/Applications/Agent VMM Host.app".into(), ..valid.clone() }), "maintenance target must be this service user's standard shared Host app");
-    assert_eq!(refused(MaintenanceRequest { source_app: fixture.paths.logs.join(HOST_APP_NAME).display().to_string(), ..valid.clone() }), "maintenance source must be outside the target and reset data");
-    assert_eq!(refused(MaintenanceRequest { action: "uninstall".into(), ..valid.clone() }), "uninstall does not accept an installation artifact");
-    assert_eq!(refused(MaintenanceRequest { supersedes_request_id: "update-1".into(), ..valid.clone() }), "maintenance replacement requires an exact prior request");
+    let refused =
+        |request: MaintenanceRequest| validate(&fixture.paths, &request).unwrap_err().message;
+    assert!(
+        refused(MaintenanceRequest {
+            confirm_shared_host: false,
+            ..valid.clone()
+        })
+        .contains("explicit shared Host confirmation")
+    );
+    assert_eq!(
+        refused(MaintenanceRequest {
+            data_policy: "reset".into(),
+            confirm_data_deletion: true,
+            ..valid.clone()
+        }),
+        "update must preserve data"
+    );
+    assert_eq!(
+        refused(MaintenanceRequest {
+            confirm_data_deletion: true,
+            ..valid.clone()
+        }),
+        "data deletion confirmation conflicts with preserve"
+    );
+    assert_eq!(
+        refused(MaintenanceRequest {
+            target_app: "/Applications/Agent VMM Host.app".into(),
+            ..valid.clone()
+        }),
+        "maintenance target must be this service user's standard shared Host app"
+    );
+    assert_eq!(
+        refused(MaintenanceRequest {
+            source_app: fixture.paths.logs.join(HOST_APP_NAME).display().to_string(),
+            ..valid.clone()
+        }),
+        "maintenance source must be outside the target and reset data"
+    );
+    assert_eq!(
+        refused(MaintenanceRequest {
+            action: "uninstall".into(),
+            ..valid.clone()
+        }),
+        "uninstall does not accept an installation artifact"
+    );
+    assert_eq!(
+        refused(MaintenanceRequest {
+            supersedes_request_id: "update-1".into(),
+            ..valid.clone()
+        }),
+        "maintenance replacement requires an exact prior request"
+    );
     validate(&fixture.paths, &valid).unwrap();
 }

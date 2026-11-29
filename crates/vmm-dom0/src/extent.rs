@@ -246,9 +246,11 @@ impl Pool {
             return Ok(false);
         }
         let bytes: u64 = tx
-            .query_row("SELECT bytes FROM objects WHERE name=?1", [stage_obj], |r| {
-                read_unsigned(r, 0)
-            })
+            .query_row(
+                "SELECT bytes FROM objects WHERE name=?1",
+                [stage_obj],
+                |r| read_unsigned(r, 0),
+            )
             .optional()?
             .ok_or(Error::Missing("staged image"))?;
         if bytes != expected_bytes

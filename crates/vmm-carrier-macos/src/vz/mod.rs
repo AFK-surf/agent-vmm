@@ -108,8 +108,8 @@ impl VzHypervisor {
         // A new boot has no known service. A known service can stop.
         let known = footprint::of_all(&self.vm_services).filter(|_| !self.vm_services.is_empty());
         own + known.unwrap_or_else(|| {
-            self.vm_services = footprint::holders(&self.settings.pool, footprint::VM_SERVICE)
-                .unwrap_or_default();
+            self.vm_services =
+                footprint::holders(&self.settings.pool, footprint::VM_SERVICE).unwrap_or_default();
             footprint::of_all(&self.vm_services).unwrap_or(0)
         })
     }
