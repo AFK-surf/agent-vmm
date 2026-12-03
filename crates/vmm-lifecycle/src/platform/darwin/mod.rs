@@ -7,6 +7,7 @@ mod disk;
 mod launchd;
 mod maintenance;
 mod maintenance_journal;
+mod maintenance_request;
 mod paths;
 mod plist;
 mod publish;

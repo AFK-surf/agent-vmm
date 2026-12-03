@@ -2,13 +2,14 @@ use super::super::actions::Production;
 use super::super::maintenance_journal::status;
 use super::super::service::remove_software;
 use super::*;
+use crate::HOST_APP_NAME;
 use crate::journal::LifecycleOperation;
 use crate::operation;
 use crate::testing::{Fake, installed, service_manager};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 struct Recorded {
     log: RefCell<Vec<&'static str>>,
@@ -18,6 +19,7 @@ struct Recorded {
     commits: RefCell<VecDeque<bool>>,
     /// The effect in which the executor dies.
     kill: Cell<Option<&'static str>>,
+    reset_context: Option<Context>,
 }
 
 impl Recorded {
@@ -28,6 +30,7 @@ impl Recorded {
             data: DataSchema::Fresh,
             commits: RefCell::default(),
             kill: Cell::default(),
+            reset_context: None,
         }
     }
 
@@ -56,6 +59,9 @@ impl Actions for Recorded {
         Ok(self.data)
     }
     fn commit(&self, journal: &Journal, state: &MaintenanceState) -> Result<()> {
+        if state.active_request.is_empty() && self.kill.get() == Some("completion commit") {
+            panic!("the executor is killed before the completion commit");
+        }
         if self.commits.borrow_mut().pop_front() == Some(false) {
             return Err(err("disk full"));
         }
@@ -67,7 +73,10 @@ impl Actions for Recorded {
     fn remove_software(&mut self, _: &Paths) -> Result<()> {
         self.effect("remove")
     }
-    fn reset_data(&mut self, _: &Paths) -> Result<()> {
+    fn reset_data(&mut self, paths: &Paths) -> Result<()> {
+        if let Some(context) = &self.reset_context {
+            Production { context }.reset_data(paths)?;
+        }
         self.effect("reset")
     }
     fn replace(&mut self, _: &Paths, _: &MaintenanceRequest) -> Result<()> {
@@ -150,9 +159,14 @@ impl Fixture {
         self.actions.kill.set(None);
         self.actions.take_log();
         let killed = self.status(&request.request_id).unwrap();
+        let stage = if effect == "completion commit" {
+            "settled"
+        } else {
+            effect
+        };
         assert_eq!(
             (killed.stage.as_str(), killed.outcome.as_str()),
-            (effect, "pending")
+            (stage, "pending")
         );
     }
 
@@ -904,4 +918,696 @@ fn requests_are_validated_against_the_contract() {
         "maintenance replacement requires an exact prior request"
     );
     validate(&fixture.paths, &valid).unwrap();
+}
+
+fn force_request(fixture: &Fixture) -> MaintenanceRequest {
+    let mut request =
+        serde_json::to_value(fixture.request("force-1", "reinstall", "reset")).unwrap();
+    request["force"] = true.into();
+    serde_json::from_value(request).unwrap()
+}
+
+#[test]
+fn force_requires_a_confirmed_reset_reinstall() {
+    let fixture = fixture();
+    for (action, policy, confirm) in [
+        ("reinstall", "preserve", false),
+        ("update", "preserve", false),
+        ("uninstall", "reset", true),
+        ("reinstall", "reset", false),
+    ] {
+        let request = MaintenanceRequest {
+            force: true,
+            confirm_data_deletion: confirm,
+            ..fixture.request("force-1", action, policy)
+        };
+        assert!(MaintenanceRequest::decode(&serde_json::to_vec(&request).unwrap()).is_err());
+        assert!(validate(&fixture.paths, &request).is_err());
+    }
+    let request = serde_json::to_vec(&force_request(&fixture)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&request).unwrap()["force"],
+        true
+    );
+    assert!(MaintenanceRequest::decode(&request).unwrap().force);
+    let mut request =
+        serde_json::to_value(fixture.request("normal", "update", "preserve")).unwrap();
+    assert!(request.get("force").is_none());
+    request["force"] = false.into();
+    assert!(
+        !MaintenanceRequest::decode(&serde_json::to_vec(&request).unwrap())
+            .unwrap()
+            .force
+    );
+    request["force"] = "true".into();
+    assert!(MaintenanceRequest::decode(&serde_json::to_vec(&request).unwrap()).is_err());
+}
+
+#[test]
+fn force_rebuilds_unreadable_state_and_fences_old_requests() {
+    for broken_state in [b"broken".as_slice(), br#"{"version":2}"#] {
+        let mut fixture = fixture();
+        let old = fixture.request("old-reinstall", "reinstall", "reset");
+        fixture.kill_in(&old, "stop");
+        let journal = Journal::open(&fixture.context, &fixture.paths).unwrap();
+        let old_name = receipt_name(&old.request_id);
+        let old_receipt: serde_json::Value = journal.read(&old_name).unwrap();
+        for (id, kind) in [
+            ("legacy-install", "install-managed"),
+            ("pending-claim", "registration-claim"),
+            ("pending-recover", "registration-recover"),
+        ] {
+            let receipt = LifecycleOperation::unknown(id, kind);
+            journal.write(&receipt_name(id), &receipt).unwrap();
+        }
+        journal.plan_dir("old-plan", true).unwrap();
+        journal
+            .dir()
+            .child_or_create("install-completions", None)
+            .unwrap()
+            .write("old-completion.json", b"{}", 0o600, None)
+            .unwrap();
+        fixture.actions.reset_context = Some(fixture.context.clone());
+        let state_path = fixture.paths.application_data.join("state.json");
+        std::fs::write(&state_path, broken_state).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let data = fixture.paths.application_data.clone();
+        let inode = |name: &str| std::fs::metadata(data.join(name)).unwrap().ino();
+        let owner_identity = (inode(""), inode("owner.lock"));
+        let mut force = force_request(&fixture);
+        force.supersedes_request_id = "unaccepted-comma".into();
+        fixture.actions.commits.borrow_mut().push_back(false);
+        let (_, result) = run(
+            &fixture.context,
+            &fixture.paths,
+            &force,
+            &mut fixture.actions,
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&state_path).unwrap(), broken_state);
+        assert!(fixture.actions.take_log().is_empty());
+
+        fixture.run(&force).1.unwrap();
+        assert_eq!(
+            fixture.actions.take_log(),
+            ["stop", "reset", "replace", "restore", "verify"]
+        );
+        assert_eq!(owner_identity, (inode(""), inode("owner.lock")));
+        assert!(!data.join("install-operations").exists());
+        assert!(!data.join("install-completions").exists());
+        let state = fixture.state();
+        assert_eq!(state.version, 1);
+        assert!(state.data_epoch > 0 && state.completed("force-1"));
+        for id in [
+            "legacy-install",
+            "pending-claim",
+            "pending-recover",
+            "old-plan",
+            "old-completion",
+        ] {
+            assert!(state.blocked(id), "missing fence for {id}");
+        }
+        assert_eq!(state.superseded_by("unaccepted-comma"), "force-1");
+        assert_eq!(
+            journal.read::<serde_json::Value>(&old_name).unwrap(),
+            old_receipt
+        );
+        for replay in [
+            old,
+            fixture.request("unaccepted-comma", "reinstall", "reset"),
+        ] {
+            let (_, result) = run(
+                &fixture.context,
+                &fixture.paths,
+                &replay,
+                &mut fixture.actions,
+            );
+            let message = result.unwrap_err().message;
+            assert!(
+                message.contains("no longer current") || message.contains("receipt is unavailable"),
+                "{message}"
+            );
+            assert!(fixture.actions.take_log().is_empty());
+        }
+    }
+}
+
+#[test]
+fn force_takes_over_an_exclusive_request_without_a_usable_receipt() {
+    for receipt in ["service", "terminal", "unknown", "missing", "corrupt"] {
+        let mut fixture = fixture();
+        let journal = Journal::open_or_create(&fixture.context, &fixture.paths).unwrap();
+        let active = "old-active";
+        let name = receipt_name(active);
+        match receipt {
+            "service" => journal
+                .write(
+                    &name,
+                    &LifecycleOperation {
+                        operation_id: active.into(),
+                        outcome: "pending".into(),
+                        ..LifecycleOperation::unknown(active, "update")
+                    },
+                )
+                .unwrap(),
+            "terminal" | "unknown" => journal
+                .write(
+                    &name,
+                    &MaintenanceReceipt::new(
+                        &fixture.paths,
+                        &fixture.request(active, "update", "preserve"),
+                        if receipt == "terminal" {
+                            "failed"
+                        } else {
+                            "unknown"
+                        },
+                    ),
+                )
+                .unwrap(),
+            "corrupt" => journal.dir().write(&name, b"{", 0o600, None).unwrap(),
+            _ => {}
+        }
+        let mut state = fixture.state();
+        state.active_request = active.into();
+        state.latest_request = active.into();
+        state.data_epoch = 2;
+        state.blocked_installs.insert("old-blocked".into(), true);
+        state.completed_requests.insert("old-complete".into(), true);
+        state
+            .removed_registrations
+            .insert("old-registration".into(), true);
+        state
+            .superseded_requests
+            .insert("old-superseded".into(), "old-complete".into());
+        journal.write_state(&state).unwrap();
+        if receipt != "terminal" {
+            let ordinary = fixture.request("ordinary-reinstall", "reinstall", "reset");
+            let (_, result) = run(
+                &fixture.context,
+                &fixture.paths,
+                &ordinary,
+                &mut fixture.actions,
+            );
+            assert!(result.is_err());
+            assert_eq!(fixture.state().active_request, active);
+            assert!(fixture.actions.take_log().is_empty());
+        }
+        let mut request = force_request(&fixture);
+        request.supersedes_request_id = "another-old".into();
+        fixture.run(&request).1.unwrap();
+        assert_eq!(
+            fixture.actions.take_log(),
+            ["stop", "reset", "replace", "restore", "verify"]
+        );
+        let state = fixture.state();
+        assert_eq!(state.data_epoch, 3);
+        assert_eq!(state.superseded_by(active), "force-1");
+        assert_eq!(state.superseded_by("another-old"), "force-1");
+        assert_eq!(state.superseded_by("old-superseded"), "old-complete");
+        assert!(state.blocked("old-blocked"));
+        assert!(state.completed("old-complete"));
+        assert!(state.removed("old-registration"));
+    }
+}
+
+#[test]
+fn force_resumes_from_committed_cutover_progress() {
+    for (point, cleared, expected) in [
+        (
+            "reset",
+            false,
+            &["stop", "reset", "replace", "restore", "verify"][..],
+        ),
+        (
+            "replace",
+            true,
+            &["stop", "replace", "restore", "verify"][..],
+        ),
+        ("restore", true, &["restore", "verify"][..]),
+        ("completion commit", true, &[][..]),
+    ] {
+        let mut fixture = fixture();
+        let request = force_request(&fixture);
+        fixture.actions.reset_context = Some(fixture.context.clone());
+        Journal::open_or_create(&fixture.context, &fixture.paths).unwrap();
+        let data_file = fixture.paths.application_data.join("host.sqlite");
+        std::fs::write(&data_file, b"old data").unwrap();
+        fixture.kill_in(&request, point);
+        assert!(!data_file.exists());
+        let saved = fixture.status("force-1").unwrap();
+        assert_eq!(saved.progress.data_cleared, cleared);
+        assert!(saved.request.force);
+        if cleared {
+            std::fs::write(&data_file, b"new data").unwrap();
+        }
+        fixture.run(&request).1.unwrap();
+        assert_eq!(fixture.actions.take_log(), expected);
+        if cleared {
+            assert_eq!(std::fs::read(&data_file).unwrap(), b"new data");
+        }
+        assert_eq!(fixture.state().data_epoch, 1);
+    }
+}
+
+#[test]
+fn a_terminal_software_receipt_releases_an_active_pointer_after_a_failed_commit() {
+    let mut fixture = fixture();
+    let old = fixture.request("terminal-update", "update", "preserve");
+    fixture.actions.restore.borrow_mut().push_back(Error::new(
+        Kind::Maintenance(HOST_START_FAILED.into()),
+        "schema refusal",
+    ));
+    fixture.actions.commits.borrow_mut().extend([true, false]);
+    let (terminal, result) = fixture.run(&old);
+    assert!(result.unwrap_err().message.contains("disk full"));
+    assert_eq!(fixture.state().active_request, old.request_id);
+    fixture.actions.take_log();
+    let next = fixture.request("next-update", "update", "preserve");
+    fixture.run(&next).1.unwrap();
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "replace", "restore", "verify"]
+    );
+    assert_eq!(fixture.status(&old.request_id), Some(terminal));
+}
+
+#[test]
+fn system_jobs_and_definitions_block_vm_stop_for_non_root_maintenance() {
+    for (daemon, loaded) in [(false, false), (false, true), (true, true)] {
+        for carrier in [false, true] {
+            for force in [false, true] {
+                let mut fixture = fixture();
+                if daemon {
+                    daemon_paths(&mut fixture);
+                }
+                let job = if carrier {
+                    super::super::launchd::Job::Carrier
+                } else {
+                    super::super::launchd::Job::Host
+                };
+                if !loaded {
+                    let definition = job.alternate_plist(&fixture.paths);
+                    std::fs::create_dir_all(definition.parent().unwrap()).unwrap();
+                    std::fs::write(definition, b"").unwrap();
+                }
+                let system_target = format!("system/{}", job.label());
+                let mut manager = service_manager(true);
+                let mut fake = Fake::with(move |program, args| {
+                    if loaded && program == "/bin/launchctl" && args == ["print", &system_target] {
+                        return crate::testing::output(0, "", "");
+                    }
+                    manager(program, args)
+                });
+                std::sync::Arc::get_mut(&mut fake).unwrap().euid = 501;
+                fixture.paths.service.uid = 501;
+                let request = if force {
+                    force_request(&fixture)
+                } else {
+                    fixture.request("reinstall-1", "reinstall", "reset")
+                };
+                let error = Production {
+                    context: &fake.context(),
+                }
+                .stop(&fixture.paths, &request)
+                .unwrap_err();
+                assert!(error.message.contains("administrator"), "{error}");
+                assert!(fake.calls().is_empty());
+                assert!(
+                    fake.commands
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|cmd| !cmd.contains("bootout"))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn force_retries_admission_and_removes_the_displaced_active_stage() {
+    let mut fixture = fixture();
+    let old = fixture.request("old-active", "update", "preserve");
+    fixture.kill_in(&old, "replace");
+    let stage = fixture.stage(&old.request_id);
+
+    let force = force_request(&fixture);
+    fixture.actions.commits.borrow_mut().push_back(false);
+    let (_, result) = run(
+        &fixture.context,
+        &fixture.paths,
+        &force,
+        &mut fixture.actions,
+    );
+    assert!(result.unwrap_err().message.contains("disk full"));
+    assert_eq!(fixture.state().active_request, old.request_id);
+    assert!(fixture.actions.take_log().is_empty() && stage.is_dir());
+
+    fixture.run(&force).1.unwrap();
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "reset", "replace", "restore", "verify"]
+    );
+    assert!(!stage.exists());
+    assert_eq!(
+        fixture.state().superseded_by(&old.request_id),
+        force.request_id
+    );
+}
+
+#[test]
+fn rebuilding_fences_service_replays_and_inherits_missing_predecessors() {
+    let mut fixture = fixture();
+    let old = LifecycleOperation {
+        operation_id: "old-host-update".into(),
+        outcome: "pending".into(),
+        ..LifecycleOperation::unknown("old-host-update", "update")
+    };
+    journal::persist(&fixture.context, &fixture.paths, &old).unwrap();
+    let state_path = fixture.paths.application_data.join("state.json");
+    let mut force = force_request(&fixture);
+    force.supersedes_request_id = "missing-comma-id".into();
+    for (id, previous) in [("force-1", "missing-comma-id"), ("force-2", "")] {
+        force.request_id = id.into();
+        force.supersedes_request_id = previous.into();
+        std::fs::write(&state_path, b"{").unwrap();
+        fixture.run(&force).1.unwrap();
+        fixture.actions.take_log();
+
+        let mut calls = 0;
+        let (receipt, result) = operation::run(
+            &fixture.context,
+            &fixture.paths,
+            operation::Request::new("update", &old.request_id),
+            &mut || {
+                calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(receipt.outcome, "superseded");
+        assert!(result.unwrap_err().message.contains(id));
+        assert_eq!(calls, 0);
+        let missing = fixture.request("missing-comma-id", "reinstall", "reset");
+        let (_, result) = run(
+            &fixture.context,
+            &fixture.paths,
+            &missing,
+            &mut fixture.actions,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .message
+                .contains("receipt is unavailable")
+        );
+        assert!(fixture.actions.take_log().is_empty());
+    }
+}
+
+#[test]
+fn lifecycle_admission_and_mutation_release_only_a_failed_software_pointer() {
+    for mutation in [false, true] {
+        for outcome in ["failed", "succeeded", "unknown", "retryable"] {
+            let mut fixture = fixture();
+            let old = fixture.request("old-active", "update", "preserve");
+            fixture.kill_in(&old, "restore");
+            let journal = Journal::open(&fixture.context, &fixture.paths).unwrap();
+            let mut receipt = fixture.status(&old.request_id).unwrap();
+            receipt.outcome = if outcome == "retryable" {
+                "failed"
+            } else {
+                outcome
+            }
+            .into();
+            receipt.retryable = outcome == "retryable";
+            let name = receipt_name(&old.request_id);
+            journal.write(&name, &receipt).unwrap();
+            let mut calls = 0;
+            let result = if mutation {
+                journal::lock_mutation(&fixture.context, &fixture.paths).map(|_| ())
+            } else {
+                operation::run(
+                    &fixture.context,
+                    &fixture.paths,
+                    operation::Request::new("update", "new-update"),
+                    &mut || {
+                        calls += 1;
+                        Ok(())
+                    },
+                )
+                .1
+            };
+            if outcome == "failed" {
+                result.unwrap();
+                assert_eq!(calls, u8::from(!mutation));
+                assert!(fixture.state().active_request.is_empty());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().kind,
+                    Kind::ExclusiveBusy(old.request_id.clone())
+                );
+                assert_eq!(fixture.state().active_request, old.request_id);
+                assert_eq!(calls, 0);
+            }
+            assert_eq!(journal.read::<MaintenanceReceipt>(&name).unwrap(), receipt);
+            if outcome == "succeeded" {
+                let next = fixture.request("next-software", "update", "preserve");
+                let (_, result) = run(
+                    &fixture.context,
+                    &fixture.paths,
+                    &next,
+                    &mut fixture.actions,
+                );
+                assert!(result.is_err());
+                assert_eq!(fixture.state().active_request, old.request_id);
+            }
+        }
+    }
+}
+
+fn daemon_paths(fixture: &mut Fixture) {
+    use super::super::launchd::Job;
+    fixture.paths.service.mode = ServiceMode::Daemon;
+    fixture.paths.host_plist = fixture.paths.daemon_plist.clone();
+    std::fs::remove_file(&fixture.paths.agent_plist).unwrap();
+    std::fs::create_dir_all(fixture.paths.daemon_plist.parent().unwrap()).unwrap();
+    for job in [Job::Host, Job::Carrier] {
+        std::fs::write(
+            job.plist(&fixture.paths),
+            job.definition(&fixture.paths, true),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn stopped_daemon_definitions_allow_non_root_host_and_runtime_stops() {
+    use super::super::service::{Scope, stop};
+    let mut fixture = fixture();
+    daemon_paths(&mut fixture);
+    let mut fake = Fake::with(service_manager(false));
+    std::sync::Arc::get_mut(&mut fake).unwrap().euid = 501;
+    let context = fake.context();
+    stop(
+        &context,
+        &fixture.paths,
+        Scope::Host,
+        crate::error::Deadline::after(std::time::Duration::from_secs(2)),
+    )
+    .unwrap();
+    let request = fixture.request("ordinary", "reinstall", "reset");
+    Production { context: &context }
+        .stop(&fixture.paths, &request)
+        .unwrap();
+    assert!(fake.calls().is_empty());
+    assert!(fixture.paths.daemon_plist.is_file());
+}
+
+#[test]
+fn daemon_host_update_leaves_the_matching_system_carrier_running() {
+    use super::super::{carrier, launchd::Job};
+    let mut fixture = fixture();
+    daemon_paths(&mut fixture);
+    let request = fixture.request("new-update", "update", "preserve");
+    for bundle in [&fixture.paths.app, Path::new(&request.source_app)] {
+        for file in [
+            carrier::CARRIER_EXECUTABLE,
+            "Contents/Resources/Guest/manifest.json",
+        ] {
+            let path = bundle.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"same release content").unwrap();
+        }
+    }
+    let carrier = format!("system/{}", Job::Carrier.label());
+    let mut manager = service_manager(false);
+    let mut fake = Fake::with(move |program, args| {
+        if program == "/bin/launchctl" && args == ["print", &carrier] {
+            return crate::testing::output(0, "pid = 4242", "");
+        }
+        manager(program, args)
+    });
+    std::sync::Arc::get_mut(&mut fake).unwrap().euid = 501;
+    let context = fake.context();
+    carrier::record(&context, &fixture.paths).unwrap();
+    Production { context: &context }
+        .stop(&fixture.paths, &request)
+        .unwrap();
+    assert!(fake.calls().is_empty());
+    let commands = fake.commands.lock().unwrap();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| command.contains("-carrier"))
+            .count(),
+        1
+    );
+    assert!(commands.iter().all(|command| !command.contains("bootout")));
+}
+
+#[test]
+fn daemon_maintenance_restores_after_admin_loads_the_replacement() {
+    use super::super::carrier;
+    let mut fixture = fixture();
+    daemon_paths(&mut fixture);
+    for file in [
+        carrier::CARRIER_EXECUTABLE,
+        "Contents/Resources/Guest/manifest.json",
+    ] {
+        let path = fixture.paths.app.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"replacement release content").unwrap();
+    }
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let loaded = Arc::new(AtomicBool::new(false));
+    let launched = loaded.clone();
+    let mut manager = service_manager(false);
+    let mut fake = Fake::with(move |program, args| {
+        if launched.load(Ordering::Relaxed)
+            && program == "/bin/launchctl"
+            && args[0] == "print"
+            && args[1].starts_with("system/")
+        {
+            return crate::testing::output(0, "pid = 4242", "");
+        }
+        manager(program, args)
+    });
+    std::sync::Arc::get_mut(&mut fake).unwrap().euid = 501;
+    let context = fake.context();
+    assert!(!carrier::started_from(
+        &context,
+        &fixture.paths,
+        &fixture.paths.app
+    ));
+    let mut actions = Production { context: &context };
+    let error = actions
+        .restore(&fixture.paths, "resume-daemon")
+        .unwrap_err();
+    assert!(error.message.contains("administrator"));
+    assert!(fake.calls().is_empty() && !fixture.paths.service_config_file.exists());
+    loaded.store(true, Ordering::Relaxed);
+    actions.restore(&fixture.paths, "resume-daemon").unwrap();
+    assert!(carrier::started_from(
+        &context,
+        &fixture.paths,
+        &fixture.paths.app
+    ));
+    assert!(fixture.paths.service_config_file.is_file());
+}
+
+#[test]
+fn force_fences_pending_service_receipts_before_the_owner_index_commit() {
+    let mut replays = Vec::new();
+    for index in ["missing", "previous", "malformed"] {
+        let mut fixture = fixture();
+        let journal = Journal::open_or_create(&fixture.context, &fixture.paths).unwrap();
+        match index {
+            "previous" => journal
+                .write_state(&MaintenanceState {
+                    version: 1,
+                    latest_request: "previous".into(),
+                    data_epoch: 9,
+                    superseded_requests: [("old-fenced".into(), "earlier-force".into())].into(),
+                    ..MaintenanceState::default()
+                })
+                .unwrap(),
+            "malformed" => journal
+                .dir()
+                .write("state.json", b"{", 0o600, None)
+                .unwrap(),
+            _ => {}
+        }
+        // The executor stops after writing each pending receipt and before updating the owner index.
+        for id in ["pending-update", "old-fenced"] {
+            let old = LifecycleOperation {
+                operation_id: id.into(),
+                outcome: "pending".into(),
+                ..LifecycleOperation::unknown(id, "update")
+            };
+            journal.write(&receipt_name(id), &old).unwrap();
+        }
+        fixture.run(&force_request(&fixture)).1.unwrap();
+        let state = fixture.state();
+
+        let mut action_calls = 0;
+        let (receipt, result) = operation::run(
+            &fixture.context,
+            &fixture.paths,
+            operation::Request::retryable("update", "pending-update", ""),
+            &mut || {
+                action_calls += 1;
+                Ok(())
+            },
+        );
+        let expected_epoch = if index == "previous" {
+            state.data_epoch == 10
+        } else {
+            state.data_epoch > 1
+        };
+        let expected_prior_fence = if index == "previous" {
+            "earlier-force"
+        } else {
+            "force-1"
+        };
+        replays.push((
+            index,
+            receipt.outcome,
+            result.is_err(),
+            action_calls,
+            expected_epoch,
+            state.superseded_by("old-fenced") == expected_prior_fence,
+        ));
+    }
+    assert_eq!(
+        replays,
+        ["missing", "previous", "malformed"].map(|index| (
+            index,
+            "superseded".to_string(),
+            true,
+            0,
+            true,
+            true
+        ))
+    );
+}
+
+#[test]
+fn a_staged_first_force_receipt_keeps_the_initial_epoch_on_retry() {
+    let mut fixture = fixture();
+    let force = force_request(&fixture);
+    fixture.actions.commits.borrow_mut().push_back(false);
+    let (_, result) = run(
+        &fixture.context,
+        &fixture.paths,
+        &force,
+        &mut fixture.actions,
+    );
+    assert!(result.unwrap_err().message.contains("disk full"));
+    assert!(!fixture.paths.application_data.join("state.json").exists());
+
+    fixture.run(&force).1.unwrap();
+    assert_eq!(fixture.state().data_epoch, 1);
 }

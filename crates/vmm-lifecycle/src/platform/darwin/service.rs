@@ -13,6 +13,8 @@ use std::path::Path;
 use std::time::Duration;
 
 const DAEMON_LOGS: &str = "/Library/Logs/AgentVMM";
+const SYSTEM_STOP_REQUIRES_ADMIN: &str = "An administrator must stop the system Host services.";
+const AGENT_STOP_REQUIRES_ADMIN: &str = "An administrator must stop the system Host services and remove their LaunchDaemon definitions.";
 
 /// What a stop covers. A Host stop leaves the carrier and its VM running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,9 +153,29 @@ pub fn reconcile_service(
     disable_pairing: bool,
     deadline: Deadline,
 ) -> Result<()> {
+    reconcile(context, paths, disable_pairing, deadline, false)
+}
+
+/// Resumes maintenance after the old jobs stopped and the replacement was published.
+pub(super) fn restore_maintenance_service(
+    context: &Context,
+    paths: &Paths,
+    deadline: Deadline,
+) -> Result<()> {
+    reconcile(context, paths, false, deadline, true)
+}
+
+fn reconcile(
+    context: &Context,
+    paths: &Paths,
+    disable_pairing: bool,
+    deadline: Deadline,
+    maintenance_replacement: bool,
+) -> Result<()> {
     deadline.check()?;
     let euid = context.system.euid();
     let daemon = paths.service.mode == ServiceMode::Daemon;
+    let admin_restores = daemon && euid != 0 && maintenance_replacement;
     // An omitted option keeps the restrictive policy of the administrator. An explicit option can only tighten it.
     let disable_pairing = disable_pairing || paths.service.disable_pairing || daemon;
     if !paths.app.is_dir() {
@@ -168,7 +190,7 @@ pub fn reconcile_service(
     let host_definition = Job::Host.definition(paths, disable_pairing);
     let carrier_current =
         definition_current(context, paths, Job::Carrier, &carrier_definition, deadline)
-            && carrier::started_from(context, paths, &paths.app);
+            && (admin_restores || carrier::started_from(context, paths, &paths.app));
     // The Host is the client of the carrier, so a new carrier needs a new Host.
     let host_current = carrier_current
         && definition_current(context, paths, Job::Host, &host_definition, deadline);
@@ -180,6 +202,10 @@ pub fn reconcile_service(
             ));
         }
         prepare_state_directories(paths, euid)?;
+        if admin_restores && !carrier::started_from(context, paths, &paths.app) {
+            // The admin tools load the fixed jobs after cutover. Reset removed the previous identity.
+            carrier::record(context, paths)?;
+        }
         return paths
             .service
             .persist(
@@ -230,16 +256,21 @@ pub fn reconcile_service(
 /// processes. A runtime stop also waits until the state disk is closed.
 pub fn stop(context: &Context, paths: &Paths, scope: Scope, deadline: Deadline) -> Result<()> {
     deadline.check()?;
-    let jobs: &[Job] = if scope == Scope::Host {
-        &[Job::Host]
-    } else {
-        &[Job::Host, Job::Carrier]
-    };
+    let jobs = [Job::Host, Job::Carrier];
+    let non_root = context.system.euid() != 0;
+    let daemon = paths.service.mode == ServiceMode::Daemon;
+    if non_root && !daemon && jobs.iter().any(|job| !absent(&job.daemon_plist(paths))) {
+        return Err(err(AGENT_STOP_REQUIRES_ADMIN));
+    }
     let mut targets = Vec::new();
     let mut pids = Vec::new();
     let mut host_running = false;
     for job in jobs {
         for domain in [domain(paths), alternate_domain(paths)] {
+            let restricted = non_root && domain == "system";
+            if scope == Scope::Host && job == Job::Carrier && (daemon || !restricted) {
+                continue;
+            }
             let target = format!("{domain}/{}", job.label());
             let facts = match observe(context, &target, deadline) {
                 Ok(facts) => facts,
@@ -248,11 +279,18 @@ pub fn stop(context: &Context, paths: &Paths, scope: Scope, deadline: Deadline) 
                     return Err(error.context("host service status could not be read before stop"));
                 }
             };
+            if restricted {
+                return Err(err(if daemon {
+                    SYSTEM_STOP_REQUIRES_ADMIN
+                } else {
+                    AGENT_STOP_REQUIRES_ADMIN
+                }));
+            }
             if facts.running {
                 pids.push(facts.pid);
-                host_running |= *job == Job::Host;
+                host_running |= job == Job::Host;
             }
-            targets.push((domain, target));
+            targets.push(target);
         }
     }
     let attached = scope == Scope::Runtime
@@ -269,12 +307,7 @@ pub fn stop(context: &Context, paths: &Paths, scope: Scope, deadline: Deadline) 
             eprintln!("VM stop request failed: {error}");
         }
     }
-    if context.system.euid() != 0 && targets.iter().any(|(domain, _)| domain == "system") {
-        return Err(err(
-            "administrator must stop the Host with agent-vmm-service-executor stop, then retry this request",
-        ));
-    }
-    for (_, target) in &targets {
+    for target in &targets {
         stop_job(context, target, deadline)
             .map_err(|error| error.context("host service could not be stopped"))?;
     }
@@ -297,7 +330,9 @@ pub fn jobs_unloaded(context: &Context, paths: &Paths, deadline: Deadline) -> Re
                 Ok(_) => return Ok(false),
                 Err(error) if error.kind == Kind::ServiceNotFound => {}
                 Err(error) => {
-                    return Err(error.context("host service status could not be read after removal"));
+                    return Err(
+                        error.context("host service status could not be read after removal")
+                    );
                 }
             }
         }

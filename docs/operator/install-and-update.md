@@ -131,6 +131,12 @@ Shared software and disk cutovers retain exclusive recovery ownership.
 `host-maintain` accepts the existing maintenance JSON request. Explicit `continue: true` opens another three-start Host restore window.
 It preserves the original cutover receipt and cumulative attempt count. Exhaustion pauses restoration and does not erase data.
 
+If the owner journal or service configuration blocks a reinstall, use a new `requestId` with `force: true`.
+Set `action` to `reinstall` and `dataPolicy` to `reset`.
+Set `confirmSharedHost` and `confirmDataDeletion` to `true` to approve deletion of all shared Host data.
+If the caller has an unfinished local request, pass its ID in `supersedesRequestId`.
+Retry the same force request after an interruption. The receipt records when the data reset has finished.
+
 `repair --registration-id ID` restores software and observes that existing registration after VM health succeeds.
 It does not enable the Registration or replace credentials.
 Status separates loaded job, running process, readable Host, VM health, Guest health, and exact Registration connectivity.
@@ -199,7 +205,8 @@ Retain that bundle until the request settles. The owner verifies the final repla
 | `targetReleaseId` | Selected release. Omit for uninstall. |
 | `confirmSharedHost` | `true` after local confirmation of whole-Host interruption |
 | `confirmDataDeletion` | `true` for reset |
-| `supersedesRequestId` | Exact failed, retryable active request to replace after a new confirmation |
+| `force` | Optional. Use `true` only for a reinstall with confirmed data reset. |
+| `supersedesRequestId` | Exact active request for ordinary replacement. With `force`, use the prior request ID even if its receipt is missing. |
 
 The owner rejects a reused request ID with a different action, policy, target, source, or service identity.
 `maintenance-status` returns the receipt, stage, and outcome.
@@ -211,6 +218,16 @@ Retry the same complete request after `pending`.
 | `target_older_than_data` | `false` | Keep the current Host or confirm a reset reinstall. |
 | `host_start_failed` | `false` | Review the startup failure before a new explicit request. |
 
-Daemon maintenance keeps the administrator boundary. The service user stops the VM and records the request.
-An administrator uses `agent-vmm-service-executor` for the fixed Host job action.
-The service user then retries the same request. Do not run maintenance business operations as root.
+In Daemon mode, an administrator stops the system jobs that the maintenance request needs to stop.
+If the carrier must stop, first stop the VM as the service user.
+Use `agent-vmm-service-executor stop` for the Host and `agent-vmm-service-executor stop carrier` for the carrier.
+Keep the LaunchDaemon definitions for update and reinstall.
+Retry the same request as the service user.
+If restoration requests administrator access, run `install` for stopped jobs or jobs whose definitions need replacement.
+Run `start` for an already loaded job that needs to start.
+If both jobs need restoration, restore the carrier before the Host.
+Retry the same maintenance request after the jobs start.
+
+For an uninstall, the administrator removes both system jobs and their definitions.
+In Agent mode, the administrator also removes any remaining system jobs and definitions before retrying.
+Use `agent-vmm-service-executor remove` for the Host and `agent-vmm-service-executor remove carrier` for the carrier.

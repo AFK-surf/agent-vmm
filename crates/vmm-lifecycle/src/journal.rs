@@ -111,7 +111,7 @@ pub struct MaintenanceState {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub latest_request: String,
     pub uninstalled: bool,
-    /// The count of accepted data resets. A change means that the Host data of an earlier epoch is gone.
+    /// An epoch changes when the owner accepts a data reset. It increments while the state is readable.
     #[serde(skip_serializing_if = "is_zero")]
     pub data_epoch: u64,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -175,6 +175,7 @@ pub fn receipt_name(id: &str) -> String {
 #[serde(rename_all = "camelCase", default)]
 struct MaintenanceRecord {
     version: u32,
+    request_id: String,
     action: String,
     stage: String,
     outcome: String,
@@ -254,13 +255,17 @@ impl Journal {
     }
 
     pub fn state(&self) -> Result<MaintenanceState> {
+        Ok(self.stored_state()?.unwrap_or_else(|| MaintenanceState {
+            version: 1,
+            ..MaintenanceState::default()
+        }))
+    }
+
+    pub fn stored_state(&self) -> Result<Option<MaintenanceState>> {
         match self.read::<MaintenanceState>(STATE_FILE) {
-            Ok(state) if state.version == 1 => Ok(state),
+            Ok(state) if state.version == 1 => Ok(Some(state)),
             Ok(_) => Err(err("unsupported Host maintenance state")),
-            Err(error) if error.not_found() => Ok(MaintenanceState {
-                version: 1,
-                ..MaintenanceState::default()
-            }),
+            Err(error) if error.not_found() => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -292,6 +297,37 @@ impl Journal {
             return Err(err("Host receipt identity or kind is unreadable"));
         }
         Ok(operation)
+    }
+
+    /// Returns the exclusive request that prevents admission. Hold the owner lock.
+    pub fn blocking_request(
+        &self,
+        state: &mut MaintenanceState,
+        next: &str,
+    ) -> Result<Option<LifecycleOperation>> {
+        let active = &state.active_request;
+        if active.is_empty() || active == next {
+            return Ok(None);
+        }
+        let operation = self.receipt(active)?;
+        if operation.exclusive() {
+            if operation.outcome != "failed" || operation.retryable {
+                return Ok(Some(operation));
+            }
+            // Software maintenance writes its terminal failure before it clears the pointer.
+            let record: MaintenanceRecord = self.read(&receipt_name(active))?;
+            if record.version != 1
+                || record.request_id != *active
+                || !matches!(record.action.as_str(), "update" | "reinstall" | "uninstall")
+                || record.outcome != "failed"
+                || record.retryable
+            {
+                return Ok(Some(operation));
+            }
+        }
+        state.active_request.clear();
+        self.write_state(state)?;
+        Ok(None)
     }
 
     /// Writes the receipt, then the indexes that find it.
@@ -426,18 +462,14 @@ pub fn lock_mutation(context: &Context, paths: &Paths) -> Result<OwnerLock> {
     let lock = lock(context, paths)?;
     let journal = Journal::open(context, paths)?;
     let mut state = journal.state()?;
-    if !state.active_request.is_empty() {
-        if journal.receipt(&state.active_request)?.exclusive() {
-            return Err(Error::new(
-                Kind::ExclusiveBusy(state.active_request.clone()),
-                format!(
-                    "exclusive_transition_in_progress: continue request {}",
-                    state.active_request
-                ),
-            ));
-        }
-        state.active_request.clear();
-        journal.write_state(&state)?;
+    if let Some(previous) = journal.blocking_request(&mut state, "")? {
+        return Err(Error::new(
+            Kind::ExclusiveBusy(previous.request_id.clone()),
+            format!(
+                "exclusive_transition_in_progress: continue request {}",
+                previous.request_id
+            ),
+        ));
     }
     if state.uninstalled {
         return Err(Error::new(Kind::HostUninstalled, UNINSTALLED_MESSAGE));

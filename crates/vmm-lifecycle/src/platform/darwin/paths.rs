@@ -121,6 +121,16 @@ pub fn resolve_service_config(
     request: &ServiceRequest,
 ) -> Result<(ServiceConfig, Account)> {
     let account = lookup_account(request.user.as_deref())?;
+    let config = resolve_for_account(context, request, &account, false)?;
+    Ok((config, account))
+}
+
+pub(super) fn resolve_for_account(
+    context: &Context,
+    request: &ServiceRequest,
+    account: &Account,
+    force: bool,
+) -> Result<ServiceConfig> {
     if account.uid == 0 || !account.home.is_absolute() || account.home == Path::new("/") {
         return Err(err(
             "service user must be a non-root macOS user with an absolute home directory",
@@ -138,13 +148,17 @@ pub fn resolve_service_config(
     let configured =
         match ServiceConfig::read(&application_data(&account.home).join("service.json")) {
             Ok(configured) => Some(configured),
-            Err(error) if error.not_found() => None,
+            Err(error) if error.not_found() || force => None,
             Err(error) => return Err(error),
         };
     let requested = request
         .mode
         .or(configured.as_ref().map(|configured| configured.mode))
-        .unwrap_or(ServiceMode::Agent);
+        .unwrap_or(if force {
+            ServiceMode::Auto
+        } else {
+            ServiceMode::Agent
+        });
     let gui = || {
         launchd::run(
             context,
@@ -170,7 +184,7 @@ pub fn resolve_service_config(
         release_id: release_id().to_string(),
         disable_pairing: configured.is_some_and(|configured| configured.disable_pairing),
     };
-    Ok((config, account))
+    Ok(config)
 }
 
 fn current_helper() -> Result<PathBuf> {
@@ -295,4 +309,36 @@ pub fn lifecycle_paths(context: &Context, request: &ServiceRequest) -> Result<Pa
 
 pub fn observation_paths(context: &Context, request: &ServiceRequest) -> Result<Paths> {
     request_paths(context, request, false)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::testing::Fake;
+
+    #[test]
+    fn force_resolves_the_local_service_when_its_config_is_broken() {
+        let home = tempfile::tempdir().unwrap();
+        let account = Account {
+            home: home.path().canonicalize().unwrap(),
+            name: "tester".into(),
+            group: "staff".into(),
+            uid: 501,
+            gid: 20,
+            groups: vec![20],
+        };
+        let data = application_data(&account.home);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("service.json"), b"{").unwrap();
+        let mut fake = Fake::new();
+        std::sync::Arc::get_mut(&mut fake).unwrap().euid = account.uid;
+        let context = fake.context();
+        let request = ServiceRequest::default();
+
+        assert!(resolve_for_account(&context, &request, &account, false).is_err());
+        let config = resolve_for_account(&context, &request, &account, true).unwrap();
+        assert_eq!(config.mode, ServiceMode::Agent);
+        assert_eq!(config.uid, context.system.euid());
+        assert_eq!(config.user, account.name);
+    }
 }

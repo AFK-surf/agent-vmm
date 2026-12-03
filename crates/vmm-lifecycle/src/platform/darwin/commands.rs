@@ -2,7 +2,8 @@
 
 use super::maintenance::{self, MaintenanceRequest};
 use super::paths::{
-    application_data, lookup_account, paths_for, resolve_service_config, shared_host_app,
+    application_data, lookup_account, paths_for, resolve_for_account, resolve_service_config,
+    shared_host_app,
 };
 use super::{actions, maintenance_journal, publish};
 use crate::cli::{Reply, read_input};
@@ -60,8 +61,14 @@ fn maintain(
         return Ok(Reply::ok(maintenance::report(receipt.as_ref())));
     }
     let maintenance_request = MaintenanceRequest::decode(&input)?;
-    let saved =
-        maintenance_journal::service_receipt(context, &journal_paths, &maintenance_request)?;
+    let saved = if maintenance_request.force {
+        // Only this request can supply the service identity for its own retry.
+        maintenance_journal::status(context, &journal_paths, &maintenance_request.request_id)
+            .ok()
+            .flatten()
+    } else {
+        maintenance_journal::service_receipt(context, &journal_paths, &maintenance_request)?
+    };
     if let Some(saved) = &saved
         && matches!(request.mode, None | Some(ServiceMode::Auto))
     {
@@ -71,7 +78,7 @@ fn maintain(
             _ => request.mode,
         };
     }
-    let (mut config, account) = resolve_service_config(context, &request)?;
+    let mut config = resolve_for_account(context, &request, &account, maintenance_request.force)?;
     if let Some(saved) = &saved {
         config.disable_pairing = saved.disable_pairing;
     }
