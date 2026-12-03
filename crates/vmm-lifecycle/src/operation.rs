@@ -94,24 +94,13 @@ fn admit(
     let journal = Journal::open(context, paths)?;
     let mut state = journal.state()?;
 
-    if !state.active_request.is_empty() && state.active_request != *request_id {
-        let previous = journal.receipt(&state.active_request)?;
-        if previous.exclusive() {
-            let busy = Kind::ExclusiveBusy(state.active_request.clone());
-            return Ok((
-                previous,
-                Err(Error::new(
-                    busy,
-                    format!(
-                        "exclusive_transition_in_progress: continue request {}",
-                        state.active_request
-                    ),
-                )),
-            ));
-        }
-        // The lock proves that the old executor exited. Remote waiting is local to its target.
-        state.active_request.clear();
-        journal.write_state(&state)?;
+    if let Some(previous) = journal.blocking_request(&mut state, request_id)? {
+        let busy = Kind::ExclusiveBusy(previous.request_id.clone());
+        let message = format!(
+            "exclusive_transition_in_progress: continue request {}",
+            previous.request_id
+        );
+        return Ok((previous, Err(Error::new(busy, message))));
     }
     let next = state.superseded_by(request_id).to_string();
     if !next.is_empty() {

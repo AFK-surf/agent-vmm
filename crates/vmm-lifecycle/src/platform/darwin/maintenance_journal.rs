@@ -16,7 +16,6 @@ pub fn collect_install_ids(
     paths: &Paths,
     journal: &Journal,
     state: &mut MaintenanceState,
-    scan_receipts: bool,
 ) -> Result<()> {
     if let Some(old) =
         journal::read_latest(context, paths).filter(|old| old.kind == "install-managed")
@@ -55,20 +54,56 @@ pub fn collect_install_ids(
             }
         }
     }
-    if scan_receipts {
-        for name in journal.dir().names()? {
-            if name.starts_with("request-")
-                && name.ends_with(".json")
-                && let Ok(receipt) = journal.read::<LifecycleOperation>(&name)
-                && is_install(&receipt.kind)
-                && valid_id(&receipt.request_id)
-                && name == receipt_name(&receipt.request_id)
-            {
-                state.blocked_installs.insert(receipt.request_id, true);
+    state.registration_requests.clear();
+    Ok(())
+}
+
+/// Recovers request fences from receipts that survive a shared data reset.
+pub fn recover_receipt_fences(
+    journal: &Journal,
+    state: &mut MaintenanceState,
+    request_id: &str,
+    rebuilding: bool,
+) -> Result<()> {
+    for name in journal.dir().names()? {
+        if !name.starts_with("request-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(receipt) = journal.read::<LifecycleOperation>(&name) else {
+            continue;
+        };
+        let id = &receipt.request_id;
+        if !valid_id(id) || name != receipt_name(id) || id == request_id {
+            continue;
+        }
+        if is_install(&receipt.kind) {
+            state.blocked_installs.insert(id.clone(), true);
+        }
+        if !rebuilding {
+            continue;
+        }
+        if receipt.exclusive() && journal::unfinished(&receipt.outcome, receipt.retryable) {
+            state
+                .superseded_requests
+                .insert(id.clone(), request_id.into());
+        }
+        if receipt.extra.contains_key("force")
+            && let Ok(maintenance) = journal.read::<MaintenanceReceipt>(&name)
+            && maintenance.request.version == 1
+            && maintenance.request.force
+        {
+            for previous in [
+                maintenance.request.supersedes_request_id,
+                maintenance.displaced_active_request_id,
+            ] {
+                if previous != request_id && valid_id(&previous) {
+                    state
+                        .superseded_requests
+                        .insert(previous, request_id.into());
+                }
             }
         }
     }
-    state.registration_requests.clear();
     Ok(())
 }
 
@@ -77,38 +112,6 @@ fn is_install(kind: &str) -> bool {
         kind,
         "install-managed" | "registration-claim" | "registration-recover"
     )
-}
-
-/// A terminal software receipt can reach disk before the active pointer is cleared.
-pub fn clear_inactive_request(
-    journal: &Journal,
-    state: &mut MaintenanceState,
-    next: &str,
-) -> Result<()> {
-    let active = &state.active_request;
-    if active.is_empty() || active == next {
-        return Ok(());
-    }
-    let operation = journal.receipt(active)?;
-    if operation.exclusive() {
-        let receipt: MaintenanceReceipt = journal.read(&receipt_name(active))?;
-        let terminal = receipt.request.version == 1
-            && receipt.request.request_id == *active
-            && matches!(
-                receipt.request.action.as_str(),
-                "update" | "reinstall" | "uninstall"
-            )
-            && matches!(
-                receipt.outcome.as_str(),
-                "failed" | "succeeded" | "superseded"
-            )
-            && !journal::unfinished(&receipt.outcome, receipt.retryable);
-        if !terminal {
-            return Ok(());
-        }
-    }
-    state.active_request.clear();
-    journal.write_state(state)
 }
 
 /// Records a terminal refusal that made no effect. The owner state stays as it

@@ -9,7 +9,7 @@ use crate::testing::{Fake, installed, service_manager};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 struct Recorded {
     log: RefCell<Vec<&'static str>>,
@@ -1193,10 +1193,13 @@ fn a_terminal_software_receipt_releases_an_active_pointer_after_a_failed_commit(
 
 #[test]
 fn system_jobs_and_definitions_block_vm_stop_for_non_root_maintenance() {
-    for loaded in [false, true] {
+    for (daemon, loaded) in [(false, false), (false, true), (true, true)] {
         for carrier in [false, true] {
             for force in [false, true] {
                 let mut fixture = fixture();
+                if daemon {
+                    daemon_paths(&mut fixture);
+                }
                 let job = if carrier {
                     super::super::launchd::Job::Carrier
                 } else {
@@ -1239,4 +1242,278 @@ fn system_jobs_and_definitions_block_vm_stop_for_non_root_maintenance() {
             }
         }
     }
+}
+
+#[test]
+fn force_retries_admission_and_removes_the_displaced_active_stage() {
+    let mut fixture = fixture();
+    let old = fixture.request("old-active", "update", "preserve");
+    fixture.kill_in(&old, "replace");
+    let stage = fixture.stage(&old.request_id);
+
+    let force = force_request(&fixture);
+    fixture.actions.commits.borrow_mut().push_back(false);
+    let (_, result) = run(
+        &fixture.context,
+        &fixture.paths,
+        &force,
+        &mut fixture.actions,
+    );
+    assert!(result.unwrap_err().message.contains("disk full"));
+    assert_eq!(fixture.state().active_request, old.request_id);
+    assert!(fixture.actions.take_log().is_empty() && stage.is_dir());
+
+    fixture.run(&force).1.unwrap();
+    assert_eq!(
+        fixture.actions.take_log(),
+        ["stop", "reset", "replace", "restore", "verify"]
+    );
+    assert!(!stage.exists());
+    assert_eq!(
+        fixture.state().superseded_by(&old.request_id),
+        force.request_id
+    );
+}
+
+#[test]
+fn rebuilding_fences_service_replays_and_inherits_missing_predecessors() {
+    let mut fixture = fixture();
+    let old = LifecycleOperation {
+        operation_id: "old-host-update".into(),
+        outcome: "pending".into(),
+        ..LifecycleOperation::unknown("old-host-update", "update")
+    };
+    journal::persist(&fixture.context, &fixture.paths, &old).unwrap();
+    let state_path = fixture.paths.application_data.join("state.json");
+    let mut force = force_request(&fixture);
+    force.supersedes_request_id = "missing-comma-id".into();
+    for (id, previous) in [("force-1", "missing-comma-id"), ("force-2", "")] {
+        force.request_id = id.into();
+        force.supersedes_request_id = previous.into();
+        std::fs::write(&state_path, b"{").unwrap();
+        fixture.run(&force).1.unwrap();
+        fixture.actions.take_log();
+
+        let mut calls = 0;
+        let (receipt, result) = operation::run(
+            &fixture.context,
+            &fixture.paths,
+            operation::Request::new("update", &old.request_id),
+            &mut || {
+                calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(receipt.outcome, "superseded");
+        assert!(result.unwrap_err().message.contains(id));
+        assert_eq!(calls, 0);
+        let missing = fixture.request("missing-comma-id", "reinstall", "reset");
+        let (_, result) = run(
+            &fixture.context,
+            &fixture.paths,
+            &missing,
+            &mut fixture.actions,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .message
+                .contains("receipt is unavailable")
+        );
+        assert!(fixture.actions.take_log().is_empty());
+    }
+}
+
+#[test]
+fn lifecycle_admission_and_mutation_release_only_a_failed_software_pointer() {
+    for mutation in [false, true] {
+        for outcome in ["failed", "succeeded", "unknown", "retryable"] {
+            let mut fixture = fixture();
+            let old = fixture.request("old-active", "update", "preserve");
+            fixture.kill_in(&old, "restore");
+            let journal = Journal::open(&fixture.context, &fixture.paths).unwrap();
+            let mut receipt = fixture.status(&old.request_id).unwrap();
+            receipt.outcome = if outcome == "retryable" {
+                "failed"
+            } else {
+                outcome
+            }
+            .into();
+            receipt.retryable = outcome == "retryable";
+            let name = receipt_name(&old.request_id);
+            journal.write(&name, &receipt).unwrap();
+            let mut calls = 0;
+            let result = if mutation {
+                journal::lock_mutation(&fixture.context, &fixture.paths).map(|_| ())
+            } else {
+                operation::run(
+                    &fixture.context,
+                    &fixture.paths,
+                    operation::Request::new("update", "new-update"),
+                    &mut || {
+                        calls += 1;
+                        Ok(())
+                    },
+                )
+                .1
+            };
+            if outcome == "failed" {
+                result.unwrap();
+                assert_eq!(calls, u8::from(!mutation));
+                assert!(fixture.state().active_request.is_empty());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().kind,
+                    Kind::ExclusiveBusy(old.request_id.clone())
+                );
+                assert_eq!(fixture.state().active_request, old.request_id);
+                assert_eq!(calls, 0);
+            }
+            assert_eq!(journal.read::<MaintenanceReceipt>(&name).unwrap(), receipt);
+            if outcome == "succeeded" {
+                let next = fixture.request("next-software", "update", "preserve");
+                let (_, result) = run(
+                    &fixture.context,
+                    &fixture.paths,
+                    &next,
+                    &mut fixture.actions,
+                );
+                assert!(result.is_err());
+                assert_eq!(fixture.state().active_request, old.request_id);
+            }
+        }
+    }
+}
+
+fn daemon_paths(fixture: &mut Fixture) {
+    use super::super::launchd::Job;
+    fixture.paths.service.mode = ServiceMode::Daemon;
+    fixture.paths.host_plist = fixture.paths.daemon_plist.clone();
+    std::fs::remove_file(&fixture.paths.agent_plist).unwrap();
+    std::fs::create_dir_all(fixture.paths.daemon_plist.parent().unwrap()).unwrap();
+    for job in [Job::Host, Job::Carrier] {
+        std::fs::write(
+            job.plist(&fixture.paths),
+            job.definition(&fixture.paths, true),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn stopped_daemon_definitions_allow_non_root_host_and_runtime_stops() {
+    use super::super::service::{Scope, stop};
+    let mut fixture = fixture();
+    daemon_paths(&mut fixture);
+    let mut fake = Fake::with(service_manager(false));
+    std::sync::Arc::get_mut(&mut fake).unwrap().euid = 501;
+    let context = fake.context();
+    stop(
+        &context,
+        &fixture.paths,
+        Scope::Host,
+        crate::error::Deadline::after(std::time::Duration::from_secs(2)),
+    )
+    .unwrap();
+    let request = fixture.request("ordinary", "reinstall", "reset");
+    Production { context: &context }
+        .stop(&fixture.paths, &request)
+        .unwrap();
+    assert!(fake.calls().is_empty());
+    assert!(fixture.paths.daemon_plist.is_file());
+}
+
+#[test]
+fn daemon_host_update_leaves_the_matching_system_carrier_running() {
+    use super::super::{carrier, launchd::Job};
+    let mut fixture = fixture();
+    daemon_paths(&mut fixture);
+    let request = fixture.request("new-update", "update", "preserve");
+    for bundle in [&fixture.paths.app, Path::new(&request.source_app)] {
+        for file in [
+            carrier::CARRIER_EXECUTABLE,
+            "Contents/Resources/Guest/manifest.json",
+        ] {
+            let path = bundle.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"same release content").unwrap();
+        }
+    }
+    let carrier = format!("system/{}", Job::Carrier.label());
+    let mut manager = service_manager(false);
+    let mut fake = Fake::with(move |program, args| {
+        if program == "/bin/launchctl" && args == ["print", &carrier] {
+            return crate::testing::output(0, "pid = 4242", "");
+        }
+        manager(program, args)
+    });
+    std::sync::Arc::get_mut(&mut fake).unwrap().euid = 501;
+    let context = fake.context();
+    carrier::record(&context, &fixture.paths).unwrap();
+    Production { context: &context }
+        .stop(&fixture.paths, &request)
+        .unwrap();
+    assert!(fake.calls().is_empty());
+    let commands = fake.commands.lock().unwrap();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| command.contains("-carrier"))
+            .count(),
+        1
+    );
+    assert!(commands.iter().all(|command| !command.contains("bootout")));
+}
+
+#[test]
+fn daemon_maintenance_restores_after_admin_loads_the_replacement() {
+    use super::super::carrier;
+    let mut fixture = fixture();
+    daemon_paths(&mut fixture);
+    for file in [
+        carrier::CARRIER_EXECUTABLE,
+        "Contents/Resources/Guest/manifest.json",
+    ] {
+        let path = fixture.paths.app.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"replacement release content").unwrap();
+    }
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let loaded = Arc::new(AtomicBool::new(false));
+    let launched = loaded.clone();
+    let mut manager = service_manager(false);
+    let mut fake = Fake::with(move |program, args| {
+        if launched.load(Ordering::Relaxed)
+            && program == "/bin/launchctl"
+            && args[0] == "print"
+            && args[1].starts_with("system/")
+        {
+            return crate::testing::output(0, "pid = 4242", "");
+        }
+        manager(program, args)
+    });
+    std::sync::Arc::get_mut(&mut fake).unwrap().euid = 501;
+    let context = fake.context();
+    assert!(!carrier::started_from(
+        &context,
+        &fixture.paths,
+        &fixture.paths.app
+    ));
+    let mut actions = Production { context: &context };
+    let error = actions
+        .restore(&fixture.paths, "resume-daemon")
+        .unwrap_err();
+    assert!(error.message.contains("administrator"));
+    assert!(fake.calls().is_empty() && !fixture.paths.service_config_file.exists());
+    loaded.store(true, Ordering::Relaxed);
+    actions.restore(&fixture.paths, "resume-daemon").unwrap();
+    assert!(carrier::started_from(
+        &context,
+        &fixture.paths,
+        &fixture.paths.app
+    ));
+    assert!(fixture.paths.service_config_file.is_file());
 }

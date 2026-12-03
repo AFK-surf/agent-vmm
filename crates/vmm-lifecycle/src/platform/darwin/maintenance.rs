@@ -2,7 +2,7 @@
 //! request that the owner journal makes recoverable at every step.
 
 use super::maintenance_journal::{
-    clear_inactive_request, collect_install_ids, refuse, validate_supersession,
+    collect_install_ids, recover_receipt_fences, refuse, validate_supersession,
 };
 pub(super) use super::maintenance_request::MaintenanceRequest;
 use super::maintenance_request::validate;
@@ -12,7 +12,7 @@ use crate::cutover::{self, CutoverProgress, HOST_START_FAILED, Steps, TARGET_OLD
 use crate::error::{Error, Kind, Result, err};
 use crate::journal::{self, Journal, MaintenanceState, receipt_name};
 use crate::schema::{self, DataSchema};
-use crate::{CONTRACT_VERSION, Context, Paths, ServiceMode, now_millis};
+use crate::{CONTRACT_VERSION, Context, Paths, ServiceMode, now_millis, valid_id};
 use serde::{Deserialize, Serialize};
 
 const RESTORE_WINDOW_ATTEMPTS: u32 = 3;
@@ -34,6 +34,8 @@ pub struct MaintenanceReceipt {
     pub request: MaintenanceRequest,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub admission_previous_request_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub displaced_active_request_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub superseded_by_request_id: String,
     pub service_mode: String,
@@ -232,12 +234,12 @@ fn execute(
     let mut progress = receipt.progress;
     let (reset, remove) = (receipt.request.reset(), receipt.request.uninstall());
     // A replaced request can leave its staged release. Every run of its successor removes it.
-    let previous = receipt.request.supersedes_request_id.clone();
-    let cleaned = if previous.is_empty() {
-        Ok(())
-    } else {
-        maintenance_stage(paths, &previous).and_then(|stage| remove_tree(&stage))
-    };
+    let previous = &receipt.request.supersedes_request_id;
+    let displaced = &receipt.displaced_active_request_id;
+    let cleaned = [previous, displaced]
+        .into_iter()
+        .filter(|id| valid_id(id) && *id != &receipt.request.request_id)
+        .try_for_each(|id| maintenance_stage(paths, id).and_then(|stage| remove_tree(&stage)));
     let mut execution = Execution {
         paths,
         journal,
@@ -308,7 +310,7 @@ fn admit(
     };
     let id = &request.request_id;
     if !request.force {
-        clear_inactive_request(&journal, &mut state, id)?;
+        let _ = journal.blocking_request(&mut state, id)?;
     }
     let name = receipt_name(id);
     let refuse_with = |receipt: MaintenanceReceipt, message: &str| -> Result<Outcome> {
@@ -346,7 +348,7 @@ fn admit(
             }
             let stale = state.latest_request != *id
                 && (request.force || request.supersedes_request_id.is_empty())
-                && (!state.active_request.is_empty()
+                && ((!request.force && !state.active_request.is_empty())
                     || receipt.stage != "accepted"
                     || receipt.outcome != "pending"
                     || receipt.admission_previous_request_id != state.latest_request);
@@ -372,24 +374,16 @@ fn admit(
     let previous = &request.supersedes_request_id;
     let admitted = state.active_request == *id;
     let superseding = !previous.is_empty() && !admitted;
-    if request.force {
-        if !admitted {
-            for displaced in [&state.active_request, previous] {
-                if !displaced.is_empty() {
-                    state
-                        .superseded_requests
-                        .insert(displaced.clone(), id.clone());
-                }
-            }
+    if !request.force {
+        if superseding {
+            validate_supersession(&journal, paths, request, &state)?;
+        } else if !previous.is_empty() && state.superseded_by(previous) != id {
+            return Err(err("maintenance supersession is not owned by this request"));
+        } else if !state.active_request.is_empty() && state.active_request != *id {
+            return Err(err(
+                "continue the existing maintenance request before starting another",
+            ));
         }
-    } else if superseding {
-        validate_supersession(&journal, paths, request, &state)?;
-    } else if !previous.is_empty() && state.superseded_by(previous) != id {
-        return Err(err("maintenance supersession is not owned by this request"));
-    } else if !state.active_request.is_empty() && state.active_request != *id {
-        return Err(err(
-            "continue the existing maintenance request before starting another",
-        ));
     }
     if !request.uninstall() {
         actions.validate_source(request)?;
@@ -412,16 +406,24 @@ fn admit(
         retryable: true,
         ..MaintenanceReceipt::new(paths, request, "pending")
     });
+    let force_admission = request.force && !admitted;
+    if force_admission {
+        receipt
+            .displaced_active_request_id
+            .clone_from(&state.active_request);
+        for displaced in [&receipt.displaced_active_request_id, previous] {
+            if valid_id(displaced) {
+                state
+                    .superseded_requests
+                    .insert(displaced.clone(), id.clone());
+            }
+        }
+        recover_receipt_fences(&journal, &mut state, id, rebuilding)?;
+    }
     state.active_request = id.clone();
     state.latest_request = id.clone();
     if request.reset() {
-        collect_install_ids(
-            context,
-            paths,
-            &journal,
-            &mut state,
-            request.force && !admitted,
-        )?;
+        collect_install_ids(context, paths, &journal, &mut state)?;
         if !admitted {
             // The epoch changes in the admission commit, before any data is removed.
             state.data_epoch = if rebuilding {
@@ -432,7 +434,7 @@ fn admit(
         }
     }
     // A new receipt is staged before the owner pointer. Until the state commit it authorizes no effect.
-    if new || superseding {
+    if new || superseding || force_admission {
         journal.write(&name, &receipt)?;
     }
     if superseding && !request.force {

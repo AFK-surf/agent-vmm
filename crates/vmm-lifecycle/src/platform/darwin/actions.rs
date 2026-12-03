@@ -201,7 +201,11 @@ impl Actions for Production<'_> {
 
     fn restore(&mut self, paths: &Paths, request_id: &str) -> Result<()> {
         cutover::restore_host(self.context, paths, request_id, &mut || {
-            repair(self.context, paths)
+            service::restore_maintenance_service(
+                self.context,
+                paths,
+                Deadline::after(HOST_STOP_TIMEOUT),
+            )
         })
     }
 

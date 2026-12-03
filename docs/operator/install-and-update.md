@@ -205,7 +205,8 @@ Retain that bundle until the request settles. The owner verifies the final repla
 | `targetReleaseId` | Selected release. Omit for uninstall. |
 | `confirmSharedHost` | `true` after local confirmation of whole-Host interruption |
 | `confirmDataDeletion` | `true` for reset |
-| `supersedesRequestId` | Exact failed, retryable active request to replace after a new confirmation |
+| `force` | Optional. Use `true` only for a reinstall with confirmed data reset. |
+| `supersedesRequestId` | Exact active request for ordinary replacement. With `force`, use the prior request ID even if its receipt is missing. |
 
 The owner rejects a reused request ID with a different action, policy, target, source, or service identity.
 `maintenance-status` returns the receipt, stage, and outcome.
@@ -217,7 +218,16 @@ Retry the same complete request after `pending`.
 | `target_older_than_data` | `false` | Keep the current Host or confirm a reset reinstall. |
 | `host_start_failed` | `false` | Review the startup failure before a new explicit request. |
 
-A loaded system job or a system LaunchDaemon definition blocks a service-user maintenance stop.
-Use the service user's VM stop control before the administrator removes the system jobs.
-The administrator uses `agent-vmm-service-executor remove` and `agent-vmm-service-executor remove carrier`.
-Then retry the same maintenance request as the service user.
+In Daemon mode, an administrator stops the system jobs that the maintenance request needs to stop.
+If the carrier must stop, first stop the VM as the service user.
+Use `agent-vmm-service-executor stop` for the Host and `agent-vmm-service-executor stop carrier` for the carrier.
+Keep the LaunchDaemon definitions for update and reinstall.
+Retry the same request as the service user.
+If restoration requests administrator access, run `install` for stopped jobs or jobs whose definitions need replacement.
+Run `start` for an already loaded job that needs to start.
+If both jobs need restoration, restore the carrier before the Host.
+Retry the same maintenance request after the jobs start.
+
+For an uninstall, the administrator removes both system jobs and their definitions.
+In Agent mode, the administrator also removes any remaining system jobs and definitions before retrying.
+Use `agent-vmm-service-executor remove` for the Host and `agent-vmm-service-executor remove carrier` for the carrier.
