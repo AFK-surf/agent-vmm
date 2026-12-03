@@ -3,7 +3,7 @@
 use super::maintenance::{MaintenanceReceipt, MaintenanceRequest, Outcome, mode_name};
 use crate::cutover::TARGET_OLDER_THAN_DATA;
 use crate::error::{Result, err};
-use crate::journal::{self, Journal, MaintenanceState, receipt_name};
+use crate::journal::{self, Journal, LifecycleOperation, MaintenanceState, receipt_name};
 use crate::{Context, Paths, valid_id};
 
 const UNAVAILABLE: &str =
@@ -16,6 +16,7 @@ pub fn collect_install_ids(
     paths: &Paths,
     journal: &Journal,
     state: &mut MaintenanceState,
+    scan_receipts: bool,
 ) -> Result<()> {
     if let Some(old) =
         journal::read_latest(context, paths).filter(|old| old.kind == "install-managed")
@@ -30,12 +31,9 @@ pub fn collect_install_ids(
         .collect();
     for request_id in indexed {
         if valid_id(&request_id)
-            && journal.receipt(&request_id).is_ok_and(|receipt| {
-                matches!(
-                    receipt.kind.as_str(),
-                    "install-managed" | "registration-claim" | "registration-recover"
-                )
-            })
+            && journal
+                .receipt(&request_id)
+                .is_ok_and(|receipt| is_install(&receipt.kind))
         {
             state.blocked_installs.insert(request_id, true);
         }
@@ -57,8 +55,60 @@ pub fn collect_install_ids(
             }
         }
     }
+    if scan_receipts {
+        for name in journal.dir().names()? {
+            if name.starts_with("request-")
+                && name.ends_with(".json")
+                && let Ok(receipt) = journal.read::<LifecycleOperation>(&name)
+                && is_install(&receipt.kind)
+                && valid_id(&receipt.request_id)
+                && name == receipt_name(&receipt.request_id)
+            {
+                state.blocked_installs.insert(receipt.request_id, true);
+            }
+        }
+    }
     state.registration_requests.clear();
     Ok(())
+}
+
+fn is_install(kind: &str) -> bool {
+    matches!(
+        kind,
+        "install-managed" | "registration-claim" | "registration-recover"
+    )
+}
+
+/// A terminal software receipt can reach disk before the active pointer is cleared.
+pub fn clear_inactive_request(
+    journal: &Journal,
+    state: &mut MaintenanceState,
+    next: &str,
+) -> Result<()> {
+    let active = &state.active_request;
+    if active.is_empty() || active == next {
+        return Ok(());
+    }
+    let operation = journal.receipt(active)?;
+    if operation.exclusive() {
+        let receipt: MaintenanceReceipt = journal.read(&receipt_name(active))?;
+        let terminal = receipt.request.version == 1
+            && receipt.request.request_id == *active
+            && matches!(
+                receipt.request.action.as_str(),
+                "update" | "reinstall" | "uninstall"
+            )
+            && matches!(
+                receipt.outcome.as_str(),
+                "failed" | "succeeded" | "superseded"
+            )
+            && !journal::unfinished(&receipt.outcome, receipt.retryable);
+        if !terminal {
+            return Ok(());
+        }
+    }
+    state.active_request.clear();
+    journal.write_state(state)
 }
 
 /// Records a terminal refusal that made no effect. The owner state stays as it
@@ -199,9 +249,8 @@ pub fn status(context: &Context, paths: &Paths, id: &str) -> Result<Option<Maint
         return Err(err("maintenance completion is not committed"));
     }
     // A receipt that was written before a failed admission commit is recovery material, not an accepted request.
-    let terminal = receipt.outcome == "failed" && !receipt.retryable && state.latest_request == id;
-    let accepted =
-        receipt.failure_code == TARGET_OLDER_THAN_DATA || state.active_request == id || terminal;
+    let terminal = receipt.outcome == "failed" && !receipt.retryable;
+    let accepted = state.active_request == id || terminal;
     Ok(accepted.then_some(receipt))
 }
 

@@ -118,13 +118,17 @@ impl Job {
         self.file(&paths.host_plist)
     }
 
+    pub fn daemon_plist(self, paths: &Paths) -> PathBuf {
+        self.file(&paths.daemon_plist)
+    }
+
     /// The definition that the other service mode would install.
     pub fn alternate_plist(self, paths: &Paths) -> PathBuf {
-        self.file(if paths.service.mode == ServiceMode::Daemon {
-            &paths.agent_plist
+        if paths.service.mode == ServiceMode::Daemon {
+            self.file(&paths.agent_plist)
         } else {
-            &paths.daemon_plist
-        })
+            self.daemon_plist(paths)
+        }
     }
 
     pub fn definition(self, paths: &Paths, disable_pairing: bool) -> String {

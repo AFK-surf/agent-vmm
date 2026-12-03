@@ -131,6 +131,12 @@ Shared software and disk cutovers retain exclusive recovery ownership.
 `host-maintain` accepts the existing maintenance JSON request. Explicit `continue: true` opens another three-start Host restore window.
 It preserves the original cutover receipt and cumulative attempt count. Exhaustion pauses restoration and does not erase data.
 
+If the owner journal or service configuration blocks a reinstall, use a new `requestId` with `force: true`.
+Set `action` to `reinstall` and `dataPolicy` to `reset`.
+Set `confirmSharedHost` and `confirmDataDeletion` to `true` to approve deletion of all shared Host data.
+If the caller has an unfinished local request, pass its ID in `supersedesRequestId`.
+Retry the same force request after an interruption. The receipt records when the data reset has finished.
+
 `repair --registration-id ID` restores software and observes that existing registration after VM health succeeds.
 It does not enable the Registration or replace credentials.
 Status separates loaded job, running process, readable Host, VM health, Guest health, and exact Registration connectivity.
@@ -211,6 +217,7 @@ Retry the same complete request after `pending`.
 | `target_older_than_data` | `false` | Keep the current Host or confirm a reset reinstall. |
 | `host_start_failed` | `false` | Review the startup failure before a new explicit request. |
 
-Daemon maintenance keeps the administrator boundary. The service user stops the VM and records the request.
-An administrator uses `agent-vmm-service-executor` for the fixed Host job action.
-The service user then retries the same request. Do not run maintenance business operations as root.
+A loaded system job or a system LaunchDaemon definition blocks a service-user maintenance stop.
+Use the service user's VM stop control before the administrator removes the system jobs.
+The administrator uses `agent-vmm-service-executor remove` and `agent-vmm-service-executor remove carrier`.
+Then retry the same maintenance request as the service user.

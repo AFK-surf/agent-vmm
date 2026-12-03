@@ -1,80 +1,23 @@
 //! Host maintenance: update, reinstall and uninstall of the shared Host, as one
 //! request that the owner journal makes recoverable at every step.
 
-use super::maintenance_journal::{collect_install_ids, refuse, validate_supersession};
-use super::paths::{maintenance_stage, shared_host_app, validate_maintenance_path};
+use super::maintenance_journal::{
+    clear_inactive_request, collect_install_ids, refuse, validate_supersession,
+};
+pub(super) use super::maintenance_request::MaintenanceRequest;
+use super::maintenance_request::validate;
+use super::paths::maintenance_stage;
 use super::service::remove_tree;
 use crate::cutover::{self, CutoverProgress, HOST_START_FAILED, Steps, TARGET_OLDER_THAN_DATA};
 use crate::error::{Error, Kind, Result, err};
 use crate::journal::{self, Journal, MaintenanceState, receipt_name};
 use crate::schema::{self, DataSchema};
-use crate::{CONTRACT_VERSION, Context, HOST_APP_NAME, Paths, ServiceMode, now_millis, valid_id};
+use crate::{CONTRACT_VERSION, Context, Paths, ServiceMode, now_millis};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 const RESTORE_WINDOW_ATTEMPTS: u32 = 3;
-pub const REQUEST_KEYS: [&str; 11] = [
-    "version",
-    "continue",
-    "requestId",
-    "action",
-    "dataPolicy",
-    "targetApp",
-    "sourceApp",
-    "targetReleaseId",
-    "supersedesRequestId",
-    "confirmSharedHost",
-    "confirmDataDeletion",
-];
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 fn is_zero(value: &u32) -> bool {
     *value == 0
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct MaintenanceRequest {
-    pub version: u32,
-    #[serde(rename = "continue", skip_serializing_if = "is_false")]
-    pub resume: bool,
-    pub request_id: String,
-    pub action: String,
-    pub data_policy: String,
-    pub target_app: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub source_app: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub target_release_id: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub supersedes_request_id: String,
-    pub confirm_shared_host: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    pub confirm_data_deletion: bool,
-}
-
-impl MaintenanceRequest {
-    /// Decodes the request of `host-maintain`. A key outside the contract is refused.
-    pub fn decode(input: &[u8]) -> Result<Self> {
-        let invalid = || err("invalid maintenance request");
-        let raw: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(input).map_err(|_| invalid())?;
-        if raw.keys().any(|key| !REQUEST_KEYS.contains(&key.as_str())) {
-            return Err(invalid());
-        }
-        serde_json::from_value(raw.into()).map_err(|_| invalid())
-    }
-
-    pub fn uninstall(&self) -> bool {
-        self.action == "uninstall"
-    }
-
-    pub fn reset(&self) -> bool {
-        self.data_policy == "reset"
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,80 +116,6 @@ pub fn report(receipt: Option<&MaintenanceReceipt>) -> serde_json::Value {
     let mut value = serde_json::to_value(&copy).unwrap_or_default();
     value["contractVersion"] = CONTRACT_VERSION.into();
     value
-}
-
-fn validate(paths: &Paths, request: &MaintenanceRequest) -> Result<()> {
-    if request.version != 1 || !valid_id(&request.request_id) || !request.confirm_shared_host {
-        return Err(err(
-            "maintenance requires version 1, a stable requestId and explicit shared Host confirmation",
-        ));
-    }
-    if !matches!(
-        request.action.as_str(),
-        "update" | "reinstall" | "uninstall"
-    ) {
-        return Err(err("unsupported maintenance action"));
-    }
-    if !matches!(request.data_policy.as_str(), "preserve" | "reset") {
-        return Err(err("maintenance dataPolicy must be preserve or reset"));
-    }
-    if request.action == "update" && request.reset() {
-        return Err(err("update must preserve data"));
-    }
-    if request.reset() != request.confirm_data_deletion {
-        return Err(err(if request.reset() {
-            "reset requires explicit deletion of all shared Host data"
-        } else {
-            "data deletion confirmation conflicts with preserve"
-        }));
-    }
-    let supersedes = &request.supersedes_request_id;
-    if !supersedes.is_empty() && (!valid_id(supersedes) || *supersedes == request.request_id) {
-        return Err(err(
-            "maintenance replacement requires an exact prior request",
-        ));
-    }
-    let standard = shared_host_app(&paths.home);
-    if Path::new(&request.target_app) != standard || paths.app != standard {
-        return Err(err(
-            "maintenance target must be this service user's standard shared Host app",
-        ));
-    }
-    for target in [
-        &paths.app,
-        &paths.application_data,
-        &paths.logs,
-        &paths.agent_plist,
-    ] {
-        validate_maintenance_path(&paths.home, target)?;
-    }
-    if request.uninstall() {
-        if !request.source_app.is_empty() || !request.target_release_id.is_empty() {
-            return Err(err("uninstall does not accept an installation artifact"));
-        }
-        return Ok(());
-    }
-    if request.target_release_id.is_empty() {
-        return Err(err("maintenance requires the selected release"));
-    }
-    let source = Path::new(&request.source_app);
-    if !source.is_absolute()
-        || source.file_name().is_none_or(|name| name != HOST_APP_NAME)
-        || request.source_app == request.target_app
-    {
-        return Err(err(
-            "maintenance requires a separate verified source Host app",
-        ));
-    }
-    if [&paths.app, &paths.application_data, &paths.logs]
-        .iter()
-        .any(|removed| source.starts_with(removed))
-    {
-        return Err(err(
-            "maintenance source must be outside the target and reset data",
-        ));
-    }
-    Ok(())
 }
 
 /// The effects of maintenance outside the journal.
@@ -426,14 +295,20 @@ fn admit(
     validate(paths, request)?;
     let _lock = journal::lock(context, paths)?;
     let journal = Journal::open(context, paths)?;
-    let mut state = journal.state()?;
+    let (mut state, rebuilding) = match journal.state() {
+        Ok(state) => (state, false),
+        Err(_) if request.force => (
+            MaintenanceState {
+                version: 1,
+                ..MaintenanceState::default()
+            },
+            true,
+        ),
+        Err(error) => return Err(error),
+    };
     let id = &request.request_id;
-    if !state.active_request.is_empty()
-        && state.active_request != *id
-        && !journal.receipt(&state.active_request)?.exclusive()
-    {
-        state.active_request.clear();
-        journal.write_state(&state)?;
+    if !request.force {
+        clear_inactive_request(&journal, &mut state, id)?;
     }
     let name = receipt_name(id);
     let refuse_with = |receipt: MaintenanceReceipt, message: &str| -> Result<Outcome> {
@@ -441,7 +316,10 @@ fn admit(
     };
     let saved = match journal.read::<MaintenanceReceipt>(&name) {
         Ok(receipt) => {
-            let same = receipt.request.action == request.action
+            let same = receipt.request.force == request.force
+                && (!request.force
+                    || receipt.request.supersedes_request_id == request.supersedes_request_id)
+                && receipt.request.action == request.action
                 && receipt.request.data_policy == request.data_policy
                 && receipt.request.target_app == request.target_app
                 && receipt.request.target_release_id == request.target_release_id
@@ -467,7 +345,7 @@ fn admit(
                 return refuse_with(receipt, &message);
             }
             let stale = state.latest_request != *id
-                && request.supersedes_request_id.is_empty()
+                && (request.force || request.supersedes_request_id.is_empty())
                 && (!state.active_request.is_empty()
                     || receipt.stage != "accepted"
                     || receipt.outcome != "pending"
@@ -492,8 +370,19 @@ fn admit(
         Err(error) => return Err(error),
     };
     let previous = &request.supersedes_request_id;
-    let superseding = !previous.is_empty() && state.active_request != *id;
-    if superseding {
+    let admitted = state.active_request == *id;
+    let superseding = !previous.is_empty() && !admitted;
+    if request.force {
+        if !admitted {
+            for displaced in [&state.active_request, previous] {
+                if !displaced.is_empty() {
+                    state
+                        .superseded_requests
+                        .insert(displaced.clone(), id.clone());
+                }
+            }
+        }
+    } else if superseding {
         validate_supersession(&journal, paths, request, &state)?;
     } else if !previous.is_empty() && state.superseded_by(previous) != id {
         return Err(err("maintenance supersession is not owned by this request"));
@@ -523,22 +412,30 @@ fn admit(
         retryable: true,
         ..MaintenanceReceipt::new(paths, request, "pending")
     });
-    // A request that the state already names as active continues its own admission.
-    let admitted = state.active_request == *id;
     state.active_request = id.clone();
     state.latest_request = id.clone();
     if request.reset() {
-        collect_install_ids(context, paths, &journal, &mut state)?;
+        collect_install_ids(
+            context,
+            paths,
+            &journal,
+            &mut state,
+            request.force && !admitted,
+        )?;
         if !admitted {
             // The epoch changes in the admission commit, before any data is removed.
-            state.data_epoch = state.data_epoch.saturating_add(1);
+            state.data_epoch = if rebuilding {
+                now_millis().max(1) as u64
+            } else {
+                state.data_epoch.saturating_add(1)
+            };
         }
     }
     // A new receipt is staged before the owner pointer. Until the state commit it authorizes no effect.
     if new || superseding {
         journal.write(&name, &receipt)?;
     }
-    if superseding {
+    if superseding && !request.force {
         state
             .superseded_requests
             .insert(previous.clone(), id.clone());

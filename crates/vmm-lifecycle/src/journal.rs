@@ -111,7 +111,7 @@ pub struct MaintenanceState {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub latest_request: String,
     pub uninstalled: bool,
-    /// The count of accepted data resets. A change means that the Host data of an earlier epoch is gone.
+    /// An epoch changes when the owner accepts a data reset. It increments while the state is readable.
     #[serde(skip_serializing_if = "is_zero")]
     pub data_epoch: u64,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

@@ -13,6 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const DAEMON_LOGS: &str = "/Library/Logs/AgentVMM";
+const SYSTEM_STOP_REQUIRES_ADMIN: &str = "An administrator must stop the system Host services and remove their LaunchDaemon definitions.";
 
 /// What a stop covers. A Host stop leaves the carrier and its VM running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,16 +231,20 @@ pub fn reconcile_service(
 /// processes. A runtime stop also waits until the state disk is closed.
 pub fn stop(context: &Context, paths: &Paths, scope: Scope, deadline: Deadline) -> Result<()> {
     deadline.check()?;
-    let jobs: &[Job] = if scope == Scope::Host {
-        &[Job::Host]
-    } else {
-        &[Job::Host, Job::Carrier]
-    };
+    let jobs = [Job::Host, Job::Carrier];
+    let non_root = context.system.euid() != 0;
+    if non_root && jobs.iter().any(|job| !absent(&job.daemon_plist(paths))) {
+        return Err(err(SYSTEM_STOP_REQUIRES_ADMIN));
+    }
     let mut targets = Vec::new();
     let mut pids = Vec::new();
     let mut host_running = false;
     for job in jobs {
         for domain in [domain(paths), alternate_domain(paths)] {
+            let restricted = non_root && domain == "system";
+            if scope == Scope::Host && job == Job::Carrier && !restricted {
+                continue;
+            }
             let target = format!("{domain}/{}", job.label());
             let facts = match observe(context, &target, deadline) {
                 Ok(facts) => facts,
@@ -248,11 +253,14 @@ pub fn stop(context: &Context, paths: &Paths, scope: Scope, deadline: Deadline) 
                     return Err(error.context("host service status could not be read before stop"));
                 }
             };
+            if restricted {
+                return Err(err(SYSTEM_STOP_REQUIRES_ADMIN));
+            }
             if facts.running {
                 pids.push(facts.pid);
-                host_running |= *job == Job::Host;
+                host_running |= job == Job::Host;
             }
-            targets.push((domain, target));
+            targets.push(target);
         }
     }
     let attached = scope == Scope::Runtime
@@ -269,12 +277,7 @@ pub fn stop(context: &Context, paths: &Paths, scope: Scope, deadline: Deadline) 
             eprintln!("VM stop request failed: {error}");
         }
     }
-    if context.system.euid() != 0 && targets.iter().any(|(domain, _)| domain == "system") {
-        return Err(err(
-            "administrator must stop the Host with agent-vmm-service-executor stop, then retry this request",
-        ));
-    }
-    for (_, target) in &targets {
+    for target in &targets {
         stop_job(context, target, deadline)
             .map_err(|error| error.context("host service could not be stopped"))?;
     }
