@@ -297,17 +297,16 @@ fn admit(
     validate(paths, request)?;
     let _lock = journal::lock(context, paths)?;
     let journal = Journal::open(context, paths)?;
-    let (mut state, rebuilding) = match journal.state() {
+    let (stored, mut rebuilding) = match journal.stored_state() {
         Ok(state) => (state, false),
-        Err(_) if request.force => (
-            MaintenanceState {
-                version: 1,
-                ..MaintenanceState::default()
-            },
-            true,
-        ),
+        Err(_) if request.force => (None, true),
         Err(error) => return Err(error),
     };
+    let index_missing = stored.is_none();
+    let mut state = stored.unwrap_or_else(|| MaintenanceState {
+        version: 1,
+        ..MaintenanceState::default()
+    });
     let id = &request.request_id;
     if !request.force {
         let _ = journal.blocking_request(&mut state, id)?;
@@ -415,10 +414,12 @@ fn admit(
             if valid_id(displaced) {
                 state
                     .superseded_requests
-                    .insert(displaced.clone(), id.clone());
+                    .entry(displaced.clone())
+                    .or_insert_with(|| id.clone());
             }
         }
-        recover_receipt_fences(&journal, &mut state, id, rebuilding)?;
+        let has_history = recover_receipt_fences(&journal, &mut state, id)?;
+        rebuilding |= index_missing && has_history;
     }
     state.active_request = id.clone();
     state.latest_request = id.clone();

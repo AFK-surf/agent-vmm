@@ -58,34 +58,34 @@ pub fn collect_install_ids(
     Ok(())
 }
 
-/// Recovers request fences from receipts that survive a shared data reset.
+/// Recovers fences and reports whether another request left a receipt.
 pub fn recover_receipt_fences(
     journal: &Journal,
     state: &mut MaintenanceState,
     request_id: &str,
-    rebuilding: bool,
-) -> Result<()> {
+) -> Result<bool> {
+    let current = receipt_name(request_id);
+    let mut has_history = false;
     for name in journal.dir().names()? {
-        if !name.starts_with("request-") || !name.ends_with(".json") {
+        if !name.starts_with("request-") || !name.ends_with(".json") || name == current {
             continue;
         }
+        has_history = true;
         let Ok(receipt) = journal.read::<LifecycleOperation>(&name) else {
             continue;
         };
         let id = &receipt.request_id;
-        if !valid_id(id) || name != receipt_name(id) || id == request_id {
+        if !valid_id(id) || name != receipt_name(id) {
             continue;
         }
         if is_install(&receipt.kind) {
             state.blocked_installs.insert(id.clone(), true);
         }
-        if !rebuilding {
-            continue;
-        }
         if receipt.exclusive() && journal::unfinished(&receipt.outcome, receipt.retryable) {
             state
                 .superseded_requests
-                .insert(id.clone(), request_id.into());
+                .entry(id.clone())
+                .or_insert_with(|| request_id.into());
         }
         if receipt.extra.contains_key("force")
             && let Ok(maintenance) = journal.read::<MaintenanceReceipt>(&name)
@@ -99,12 +99,13 @@ pub fn recover_receipt_fences(
                 if previous != request_id && valid_id(&previous) {
                     state
                         .superseded_requests
-                        .insert(previous, request_id.into());
+                        .entry(previous)
+                        .or_insert_with(|| request_id.into());
                 }
             }
         }
     }
-    Ok(())
+    Ok(has_history)
 }
 
 fn is_install(kind: &str) -> bool {

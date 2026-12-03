@@ -1517,3 +1517,97 @@ fn daemon_maintenance_restores_after_admin_loads_the_replacement() {
     ));
     assert!(fixture.paths.service_config_file.is_file());
 }
+
+#[test]
+fn force_fences_pending_service_receipts_before_the_owner_index_commit() {
+    let mut replays = Vec::new();
+    for index in ["missing", "previous", "malformed"] {
+        let mut fixture = fixture();
+        let journal = Journal::open_or_create(&fixture.context, &fixture.paths).unwrap();
+        match index {
+            "previous" => journal
+                .write_state(&MaintenanceState {
+                    version: 1,
+                    latest_request: "previous".into(),
+                    data_epoch: 9,
+                    superseded_requests: [("old-fenced".into(), "earlier-force".into())].into(),
+                    ..MaintenanceState::default()
+                })
+                .unwrap(),
+            "malformed" => journal
+                .dir()
+                .write("state.json", b"{", 0o600, None)
+                .unwrap(),
+            _ => {}
+        }
+        // The executor stops after writing each pending receipt and before updating the owner index.
+        for id in ["pending-update", "old-fenced"] {
+            let old = LifecycleOperation {
+                operation_id: id.into(),
+                outcome: "pending".into(),
+                ..LifecycleOperation::unknown(id, "update")
+            };
+            journal.write(&receipt_name(id), &old).unwrap();
+        }
+        fixture.run(&force_request(&fixture)).1.unwrap();
+        let state = fixture.state();
+
+        let mut action_calls = 0;
+        let (receipt, result) = operation::run(
+            &fixture.context,
+            &fixture.paths,
+            operation::Request::retryable("update", "pending-update", ""),
+            &mut || {
+                action_calls += 1;
+                Ok(())
+            },
+        );
+        let expected_epoch = if index == "previous" {
+            state.data_epoch == 10
+        } else {
+            state.data_epoch > 1
+        };
+        let expected_prior_fence = if index == "previous" {
+            "earlier-force"
+        } else {
+            "force-1"
+        };
+        replays.push((
+            index,
+            receipt.outcome,
+            result.is_err(),
+            action_calls,
+            expected_epoch,
+            state.superseded_by("old-fenced") == expected_prior_fence,
+        ));
+    }
+    assert_eq!(
+        replays,
+        ["missing", "previous", "malformed"].map(|index| (
+            index,
+            "superseded".to_string(),
+            true,
+            0,
+            true,
+            true
+        ))
+    );
+}
+
+#[test]
+fn a_staged_first_force_receipt_keeps_the_initial_epoch_on_retry() {
+    let mut fixture = fixture();
+    let force = force_request(&fixture);
+    fixture.actions.commits.borrow_mut().push_back(false);
+    let (_, result) = run(
+        &fixture.context,
+        &fixture.paths,
+        &force,
+        &mut fixture.actions,
+    );
+    assert!(result.unwrap_err().message.contains("disk full"));
+    assert!(!fixture.paths.application_data.join("state.json").exists());
+
+    fixture.run(&force).1.unwrap();
+    assert_eq!(fixture.state().data_epoch, 1);
+}

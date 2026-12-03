@@ -255,13 +255,17 @@ impl Journal {
     }
 
     pub fn state(&self) -> Result<MaintenanceState> {
+        Ok(self.stored_state()?.unwrap_or_else(|| MaintenanceState {
+            version: 1,
+            ..MaintenanceState::default()
+        }))
+    }
+
+    pub fn stored_state(&self) -> Result<Option<MaintenanceState>> {
         match self.read::<MaintenanceState>(STATE_FILE) {
-            Ok(state) if state.version == 1 => Ok(state),
+            Ok(state) if state.version == 1 => Ok(Some(state)),
             Ok(_) => Err(err("unsupported Host maintenance state")),
-            Err(error) if error.not_found() => Ok(MaintenanceState {
-                version: 1,
-                ..MaintenanceState::default()
-            }),
+            Err(error) if error.not_found() => Ok(None),
             Err(error) => Err(error),
         }
     }
