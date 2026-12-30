@@ -67,25 +67,39 @@ jobs:
       - name: Set up local Guest builder
         if: ${{ !(startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))) }}
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Restore Guest BuildKit cache
+        id: guest-buildkit-cache
+        if: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && needs.plan.outputs.guest_hash != '' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/buildx-cache
+          key: guest-buildkit-arm64-${{ needs.plan.outputs.guest_hash }}-${{ github.sha }}
+          restore-keys: |
+            guest-buildkit-arm64-${{ needs.plan.outputs.guest_hash }}-
+            guest-buildkit-arm64-
       - name: Build Guest bundle
         env:
           AGENT_VMM_REFRESH_DEPENDENCIES: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
-          AGENT_VMM_BUILDX_CACHE_FROM: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && 'type=gha,scope=guest-arm64' || '' }}
-          AGENT_VMM_BUILDX_CACHE_TO: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=guest-arm64' || '' }}
-        run: build/guest/build.sh "$RUNNER_TEMP/guest-bundle" release runtime
-      - name: Prepare Guest BuildKit cache stamp
-        if: github.ref == 'refs/heads/main' && !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && needs.plan.outputs.guest_hash != ''
-        env:
-          GUEST_HASH: ${{ needs.plan.outputs.guest_hash }}
+          USE_LOCAL_BUILDX_CACHE: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && '1' || '0' }}
+          SAVE_LOCAL_BUILDX_CACHE: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && github.ref == 'refs/heads/main' && '1' || '0' }}
         run: |
-          mkdir -p "$RUNNER_TEMP/guest-cache-stamp"
-          printf '%s\n' "$GUEST_HASH" > "$RUNNER_TEMP/guest-cache-stamp/hash"
-      - name: Save Guest BuildKit cache stamp
-        if: github.ref == 'refs/heads/main' && !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && needs.plan.outputs.guest_hash != ''
+          if [ "$USE_LOCAL_BUILDX_CACHE" = 1 ] && [ -f "$RUNNER_TEMP/buildx-cache/index.json" ]; then
+            export AGENT_VMM_BUILDX_CACHE_FROM="type=local,src=$RUNNER_TEMP/buildx-cache"
+          fi
+          if [ "$SAVE_LOCAL_BUILDX_CACHE" = 1 ]; then
+            export AGENT_VMM_BUILDX_CACHE_TO="type=local,dest=$RUNNER_TEMP/buildx-cache-new,mode=max"
+          fi
+          build/guest/build.sh "$RUNNER_TEMP/guest-bundle" release runtime
+          if [ "$SAVE_LOCAL_BUILDX_CACHE" = 1 ] && [ -f "$RUNNER_TEMP/buildx-cache-new/index.json" ]; then
+            rm -rf "$RUNNER_TEMP/buildx-cache"
+            mv "$RUNNER_TEMP/buildx-cache-new" "$RUNNER_TEMP/buildx-cache"
+          fi
+      - name: Save Guest BuildKit cache
+        if: github.ref == 'refs/heads/main' && !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && needs.plan.outputs.guest_hash != '' && steps.guest-buildkit-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/guest-cache-stamp
-          key: guest-buildkit-stamp-arm64-${{ needs.plan.outputs.guest_hash }}-${{ github.sha }}
+          path: ${{ runner.temp }}/buildx-cache
+          key: guest-buildkit-arm64-${{ needs.plan.outputs.guest_hash }}-${{ github.sha }}
       - name: Unpack Guest root filesystem and check its executables
         run: |
           unsquashfs -d "$RUNNER_TEMP/guest-rootfs" "$RUNNER_TEMP/guest-bundle/rootfs.squashfs"
