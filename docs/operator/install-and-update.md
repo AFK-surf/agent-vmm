@@ -7,7 +7,6 @@
 | `agent-vmm` | Managed CLI, appliance commands, and MCP token commands. |
 | `agent-vmm-lifecycle` | macOS lifecycle helper. Linux uses `agent-vmm lifecycle`. |
 | `agent-vmm-service-executor` | macOS fixed administrator service actions. |
-| `agent-vmm-data` | Host-supervised peer transport worker. |
 
 The managed command list is [generated from its command table](../reference/cli.md).
 

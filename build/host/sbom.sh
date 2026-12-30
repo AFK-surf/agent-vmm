@@ -13,7 +13,6 @@ syft scan "dir:$host" \
   -o "spdx-json=$output/host.spdx.json"
 worker_source=$(mktemp -d)
 trap 'rm -rf "$worker_source"' EXIT
-mkdir -p "$worker_source/bins" "$worker_source/crates"
-cp -R "$repository/bins/agent-vmm-data" "$worker_source/bins/"
+mkdir -p "$worker_source/crates"
 cp -R "$repository/crates/vmm-data" "$repository/crates/netdev-compat" "$worker_source/crates/"
-syft scan "dir:$worker_source" --source-name agent-vmm-data -o "spdx-json=$output/data-worker.spdx.json"
+syft scan "dir:$worker_source" --source-name vmm-data -o "spdx-json=$output/data-worker.spdx.json"

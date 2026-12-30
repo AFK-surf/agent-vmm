@@ -4,7 +4,6 @@ set -eu
 repo=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 output=${OUTPUT_DIRECTORY:-"$repo/dist/linux-arm64"}
 guest=${AGENT_VMM_GUEST_BUNDLE:?set AGENT_VMM_GUEST_BUNDLE to the Guest bundle directory}
-data_worker=${AGENT_VMM_DATA_WORKER:-}
 host=${AGENT_VMM_HOST_BIN:-}
 release_id=${AGENT_VMM_RELEASE_ID:-agent-vmm-host}
 case "$release_id" in
@@ -47,11 +46,6 @@ report=$("$release/agent-vmm" lifecycle version --json)
 printf '%s\n' "$report" | jq -e --arg release_id "$release_id" '.release_id == $release_id' >/dev/null
 
 set -- -cargo-manifest "$repo/bins/agent-vmm/Cargo.toml"
-if [ -n "$data_worker" ]; then
-	test -x "$data_worker"
-	install -m 0755 "$data_worker" "$release/agent-vmm-data"
-	set -- "$@" -cargo-manifest "$repo/bins/agent-vmm-data/Cargo.toml"
-fi
 cp "$repo/LICENSE" "$repo/NOTICE" "$release/"
 (cd "$repo" && cargo run --locked -p xtask -- notices -o "$release/THIRD_PARTY_NOTICES" \
 	-licenses "$repo/third_party/licenses" -cargo-target "$target" "$@")
@@ -60,7 +54,7 @@ cp "$repo/LICENSE" "$repo/NOTICE" "$release/"
 # installed directory name under /opt/agent-vmm.
 (cd "$release" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) | while read -r path; do
 	executable=false
-	case "$path" in agent-vmm|agent-vmm-data) executable=true ;; esac
+	case "$path" in agent-vmm) executable=true ;; esac
 	jq -cn --arg path "$path" --argjson size "$(wc -c < "$release/$path" | tr -d ' ')" \
 		--arg sha256 "$(sha256 "$release/$path")" --argjson executable "$executable" \
 		'{path: $path, size: $size, sha256: $sha256, executable: $executable}'

@@ -48,7 +48,6 @@ Verify the installed helper set before you report the local version.
 
 The Carrier embeds the canonical Guest manifest digest at link time.
 Use Rust 1.96.0 and the Protobuf compiler to build the package.
-Build and check the console with `./apps/console/scripts/verify.sh`.
 
 ## Linux Host package
 
@@ -60,7 +59,6 @@ AGENT_VMM_GUEST_BUNDLE=GUEST_DIRECTORY \
 ```
 
 Set `AGENT_VMM_HOST_BIN` to use an existing `agent-vmm` executable with the selected release ID.
-Set `AGENT_VMM_DATA_WORKER` to include an existing data worker in the archive.
 The script writes a tar archive and a JSON artifact record.
 The `release.json` file of the release lists its files, sizes, and SHA-256 content identities.
 Read [Install and update](operator/install-and-update.md) for installation and updates.

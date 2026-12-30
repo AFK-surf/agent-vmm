@@ -14,7 +14,6 @@
       {"path": "Contents/Helpers/agent-vmm-service-executor", "sources": ["Cue host-preparation.ts:315-321", "Cue darwin-install.sh:31-33", "Cue mac-mini-provisioner-install.sh:242", "Cue .github/workflows/agent-vmm.yml:241"]}
     ],
     "ci_only": [
-      {"path": "Contents/Helpers/agent-vmm-data", "check": "test -x after `make headless-release` (assemble phase)", "sources": ["Cue .github/workflows/agent-vmm.yml:239"]},
       {"path": "Contents/Resources/Guest/rootfs.squashfs", "check": "unsquashfs for the Guest vulnerability report (continue-on-error job)", "sources": ["Cue .github/workflows/agent-vmm.yml:292-293"]}
     ],
     "signature": {"command": ["/usr/bin/codesign", "--verify", "--deep", "--strict", "<app>"], "sources": ["Cue host-preparation.ts:314", "Cue darwin-install.sh:34"]}
@@ -41,8 +40,7 @@
       {"entry": "build/guest/sbom.sh <rootfs> <out>", "sources": ["Cue .github/workflows/agent-vmm.yml:152"]},
       {"entry": "build/host/sbom.sh <app-or-dir> <out>", "sources": ["Cue .github/workflows/agent-vmm.yml:383,486"]},
       {"entry": "build/host/test-keychain.sh", "env": ["CODE_SIGN_IDENTITY", "OUTPUT_DIRECTORY"], "sources": ["Cue .github/workflows/agent-vmm.yml:375-380"]},
-      {"entry": "build/host-linux/package.sh", "env": ["AGENT_VMM_GUEST_BUNDLE", "AGENT_VMM_DATA_WORKER", "OUTPUT_DIRECTORY", "AGENT_VMM_RELEASE_ID"], "outputs": ["$OUTPUT_DIRECTORY/agent-vmm-$AGENT_VMM_RELEASE_ID-linux-arm64.tar.gz", "$OUTPUT_DIRECTORY/agent-vmm-$AGENT_VMM_RELEASE_ID-linux-arm64.json"], "sources": ["Cue .github/workflows/agent-vmm.yml:474-480,484-485,500-511"]},
-      {"entry": "cargo build --locked --release --target aarch64-unknown-linux-gnu -p agent-vmm-data", "outputs": ["agent-vmm-data"], "sources": ["Cue .github/workflows/agent-vmm.yml:455-461,466"]}
+      {"entry": "build/host-linux/package.sh", "env": ["AGENT_VMM_GUEST_BUNDLE", "OUTPUT_DIRECTORY", "AGENT_VMM_RELEASE_ID"], "outputs": ["$OUTPUT_DIRECTORY/agent-vmm-$AGENT_VMM_RELEASE_ID-linux-arm64.tar.gz", "$OUTPUT_DIRECTORY/agent-vmm-$AGENT_VMM_RELEASE_ID-linux-arm64.json"], "sources": ["Cue .github/workflows/agent-vmm.yml:474-480,484-485,500-511"]}
     ]
   }
 }

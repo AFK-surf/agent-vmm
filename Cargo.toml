@@ -4,7 +4,6 @@ members = [
     "xtask",
     "bins/agent-vmm",
     "bins/agent-vmm-carrier",
-    "bins/agent-vmm-data",
     "bins/agent-vmm-host",
     "bins/agent-vmm-lifecycle",
     "bins/agent-vmm-service-executor",
@@ -26,7 +25,6 @@ members = [
     "crates/vmm-rpc",
     "crates/vmm-signing",
 ]
-exclude = ["apps/console"]
 
 [workspace.package]
 edition = "2024"
