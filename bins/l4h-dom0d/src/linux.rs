@@ -46,15 +46,12 @@ pub async fn run() -> Result<()> {
     };
     let mut config = Dom0Config::read(Path::new(&path))?;
     let socket = config.socket.take();
-    if socket.is_none() && config.carrier_listen.is_none() {
+    let carrier_listen = config.carrier_listen.take();
+    if socket.is_none() && carrier_listen.is_none() {
         return Err("configure a Unix or carrier control listener".into());
     }
-    let carrier = match config.carrier_listen {
-        Some(addr) => Some(crate::carrier::Server::bind(addr).await?),
-        None => None,
-    };
     let tls_config = config.tls.take();
-    let mut handle = config.open(init).await?;
+    let (mut handle, carrier) = init_and_bind_carrier(carrier_listen, config.open(init)).await?;
     let backend = handle.backend.clone();
     if let Some(c) = &carrier {
         backend.set_remote_share_dialer(c.dialer());
@@ -97,6 +94,21 @@ pub async fn run() -> Result<()> {
     }
 }
 
+async fn init_and_bind_carrier<T, F>(
+    carrier_listen: Option<std::net::SocketAddr>,
+    init: F,
+) -> Result<(T, Option<crate::carrier::Server>)>
+where
+    F: Future<Output = Result<T>>,
+{
+    let state = init.await?;
+    let carrier = match carrier_listen {
+        Some(addr) => Some(crate::carrier::Server::bind(addr).await?),
+        None => None,
+    };
+    Ok((state, carrier))
+}
+
 async fn optional<F: Future>(future: Option<F>) -> F::Output {
     match future {
         Some(f) => f.await,
@@ -122,4 +134,44 @@ async fn bind_unix(socket: &Path) -> Result<UnixListener> {
     let unix = UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     Ok(unix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    fn pick_unused_addr() -> SocketAddr {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    #[tokio::test]
+    async fn carrier_listener_stays_unbound_until_backend_init_succeeds() {
+        let addr = pick_unused_addr();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let init_task = tokio::spawn(init_and_bind_carrier(Some(addr), async move {
+            release_rx.await.unwrap();
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        }));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let err = tokio::net::TcpStream::connect(addr).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+
+        release_tx.send(()).unwrap();
+        let ((), server) = init_task.await.unwrap().unwrap();
+        let _server = server.expect("carrier server bound");
+        tokio::net::TcpStream::connect(addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn carrier_listener_is_not_bound_when_backend_init_fails() {
+        let addr = pick_unused_addr();
+        let res: Result<((), Option<crate::carrier::Server>)> =
+            init_and_bind_carrier(Some(addr), async { Err("init failed".into()) }).await;
+        assert!(res.is_err());
+        let err = tokio::net::TcpStream::connect(addr).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
 }

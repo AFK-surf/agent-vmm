@@ -17,7 +17,7 @@ use tokio::{
     net::UnixStream,
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinSet,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
@@ -25,28 +25,38 @@ const OP_CONTROL: u8 = 0x01;
 const OP_GUEST_RELAY: u8 = 0x02;
 const OP_HOST_SHARE: u8 = 0x03;
 const OP_SHUTDOWN: u8 = 0x04;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 
 type OpenReply = oneshot::Sender<io::Result<yamux::Stream>>;
 
 #[derive(Clone)]
 struct MuxClient {
     open_tx: mpsc::Sender<OpenReply>,
+    closed: watch::Receiver<bool>,
     driver: tokio::task::AbortHandle,
 }
 
 impl MuxClient {
     fn is_closed(&self) -> bool {
-        self.open_tx.is_closed()
+        *self.closed.borrow() || self.open_tx.is_closed()
     }
 
-    async fn open_stream(&self) -> io::Result<yamux::Stream> {
+    async fn open_stream(&self) -> io::Result<(yamux::Stream, watch::Receiver<bool>)> {
+        if self.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "carrier mux closed",
+            ));
+        }
         let (reply, rx) = oneshot::channel();
         self.open_tx
             .send(reply)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "carrier mux closed"))?;
-        rx.await
-            .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "carrier mux closed"))?
+        let stream = rx
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "carrier mux closed"))??;
+        Ok((stream, self.closed.clone()))
     }
 
     fn close(&self) {
@@ -89,6 +99,7 @@ impl CarrierTransportClient {
         cfg.set_split_send_size(16 * 1024).set_max_num_streams(2048);
         let mut conn = yamux::Connection::new(io.compat(), cfg, yamux::Mode::Client);
         let (open_tx, mut open_rx) = mpsc::channel::<OpenReply>(128);
+        let (session_closed_tx, session_closed_rx) = watch::channel(false);
         let shares = self.shares.clone();
         let stop = self.stop_tx.subscribe();
         let driver = tokio::spawn(async move {
@@ -126,8 +137,9 @@ impl CarrierTransportClient {
                         Some(Ok(stream)) => {
                             let shares = shares.clone();
                             let stop = stop.clone();
+                            let session_closed = session_closed_tx.subscribe();
                             inbound.spawn(async move {
-                                serve_reverse_share_stream(stream, shares, stop).await;
+                                serve_reverse_share_stream(stream, shares, stop, session_closed).await;
                             });
                         }
                         _ => break,
@@ -135,10 +147,14 @@ impl CarrierTransportClient {
                     _ = inbound.join_next(), if !inbound.is_empty() => {}
                 }
             }
-            inbound.shutdown().await;
+            drop(conn);
+            drop(open_rx);
+            session_closed_tx.send_replace(true);
+            while inbound.join_next().await.is_some() {}
         });
         let client = MuxClient {
             open_tx,
+            closed: session_closed_rx,
             driver: driver.abort_handle(),
         };
         if let Some(old) = guard.replace(client.clone()) {
@@ -186,8 +202,8 @@ impl CarrierTransportClient {
             }
         };
         let sess = self.session().await?;
-        let raw_stream = match sess.open_stream().await {
-            Ok(s) => s,
+        let (raw_stream, mut session_closed) = match sess.open_stream().await {
+            Ok(pair) => pair,
             Err(_) => {
                 // Retry once if the cached mux session closed concurrently.
                 self.session().await?.open_stream().await?
@@ -198,27 +214,34 @@ impl CarrierTransportClient {
         mux_stream.flush().await?;
         let (client_end, mut bridge_end) = UnixStream::pair()?;
         tokio::spawn(async move {
-            let _ = copy_bidirectional(&mut bridge_end, &mut mux_stream).await;
+            tokio::select! {
+                _ = copy_bidirectional(&mut bridge_end, &mut mux_stream) => {}
+                _ = session_closed.wait_for(|&closed| closed) => {}
+            }
         });
         Ok(client_end)
     }
 
     pub(super) async fn request_shutdown(&self) -> io::Result<()> {
-        let sess = timeout(Duration::from_secs(5), self.session())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "carrier shutdown connect"))??;
-        let mut mux_stream = sess.open_stream().await?.compat();
-        mux_stream.write_u8(OP_SHUTDOWN).await?;
-        mux_stream.shutdown().await?;
-        let ack = timeout(Duration::from_secs(20), mux_stream.read_u8())
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "dom0 shutdown ack timed out")
-            })??;
-        if ack != 0 {
-            return Err(io::Error::other("dom0 graceful shutdown failed"));
-        }
-        Ok(())
+        self.request_shutdown_with_timeout(SHUTDOWN_TIMEOUT).await
+    }
+
+    async fn request_shutdown_with_timeout(&self, budget: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + budget;
+        timeout_at(deadline, async {
+            let sess = self.session().await?;
+            let (raw_stream, _closed) = sess.open_stream().await?;
+            let mut mux_stream = raw_stream.compat();
+            mux_stream.write_u8(OP_SHUTDOWN).await?;
+            mux_stream.shutdown().await?;
+            let ack = mux_stream.read_u8().await?;
+            if ack != 0 {
+                return Err(io::Error::other("dom0 graceful shutdown failed"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dom0 graceful shutdown timed out"))?
     }
 
     pub(super) fn close(&self) {
@@ -236,6 +259,7 @@ async fn serve_reverse_share_stream(
     stream: yamux::Stream,
     shares: Arc<RwLock<Shares>>,
     stop: watch::Receiver<bool>,
+    mut session_closed: watch::Receiver<bool>,
 ) {
     let mut stream = stream.compat();
     let Ok(Ok(op)) = timeout(Duration::from_secs(5), stream.read_u8()).await else {
@@ -280,7 +304,10 @@ async fn serve_reverse_share_stream(
     if stream.write_u8(0).await.is_err() || stream.flush().await.is_err() {
         return;
     }
-    let _ = vmm_dom0::host_share::serve_stream(stream, Arc::new(file), name, ro != 0, stop).await;
+    tokio::select! {
+        _ = vmm_dom0::host_share::serve_stream(stream, Arc::new(file), name, ro != 0, stop) => {}
+        _ = session_closed.wait_for(|&closed| closed) => {}
+    }
 }
 
 #[cfg(test)]
@@ -528,6 +555,76 @@ mod tests {
         assert_eq!(&resp[4..], payload.as_slice());
 
         server.driver.abort();
+        client.close();
+        peer.stop();
+    }
+
+    #[tokio::test]
+    async fn session_disconnect_cancels_half_open_forward_bridge() {
+        let (host, guest_fd) = socket_pair().unwrap();
+        let guest: std::os::unix::net::UnixDatagram = guest_fd.into();
+        let mut peer = TestPeerTcpListener::start(guest, GUEST_TCP_PORT).unwrap();
+        let client =
+            CarrierTransportClient::new(host, Arc::new(RwLock::new(Shares::new()))).unwrap();
+
+        let (ready_res, server_io) =
+            tokio::join!(client.wait_ready(Duration::from_secs(5)), peer.accept());
+        ready_res.unwrap();
+        let server = start_test_server_mux(server_io.unwrap());
+
+        // Open a forward control stream and keep the local write half open.
+        let mut ctl = client.open_stream(CONTROL_PORT).await.unwrap();
+        ctl.write_all(b"half-open").await.unwrap();
+
+        // Disconnect the server session while the local UnixStream never sends EOF.
+        server.driver.abort();
+        let _ = server.driver.await;
+
+        let mut buf = Vec::new();
+        let n = timeout(Duration::from_secs(2), ctl.read_to_end(&mut buf))
+            .await
+            .expect("forward bridge leaked after session disconnect")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        client.close();
+        peer.stop();
+    }
+
+    #[tokio::test]
+    async fn request_shutdown_respects_total_deadline_when_streams_saturated() {
+        let (host, guest_fd) = socket_pair().unwrap();
+        let guest: std::os::unix::net::UnixDatagram = guest_fd.into();
+        let mut peer = TestPeerTcpListener::start(guest, GUEST_TCP_PORT).unwrap();
+        let client =
+            CarrierTransportClient::new(host, Arc::new(RwLock::new(Shares::new()))).unwrap();
+
+        // Accept TCP on the peer side, but NEVER poll yamux (simulating a
+        // wedged dom0 that never acknowledges outbound streams).
+        let (ready_res, server_io) =
+            tokio::join!(client.wait_ready(Duration::from_secs(5)), peer.accept());
+        ready_res.unwrap();
+        let _wedged_server_io = server_io.unwrap();
+
+        // Saturate yamux's max_unacked_streams (256) so further open_stream calls queue.
+        let mut held = Vec::new();
+        for _ in 0..256 {
+            held.push(client.open_stream(CONTROL_PORT).await.unwrap());
+        }
+
+        let started = Instant::now();
+        let err = client
+            .request_shutdown_with_timeout(Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown exceeded total deadline: {:?}",
+            started.elapsed()
+        );
+
+        drop(held);
         client.close();
         peer.stop();
     }

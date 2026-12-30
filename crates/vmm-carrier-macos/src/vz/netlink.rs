@@ -41,6 +41,7 @@ const ETH_MTU: usize = 1514;
 const TCP_BUF_SIZE: usize = 256 * 1024;
 const RX_QUEUE_CAP: usize = 128;
 const TX_QUEUE_CAP: usize = 64;
+const MAX_POLL_STEPS: usize = 64;
 const ENOBUFS_BACKOFF: Duration = Duration::from_millis(1);
 const EPHEMERAL_START: u16 = 41800;
 const EPHEMERAL_END: u16 = 60000;
@@ -246,8 +247,10 @@ async fn run_stack(
     let mut app_read_buf = [0u8; 16 * 1024];
 
     let driver = poll_fn(|cx| {
+        let mut steps = 0usize;
         loop {
             let mut progress = false;
+            let mut tx_blocked = false;
 
             // 1. Accept new outbound connect requests.
             if let Poll::Ready(req_opt) = connect_rx.poll_recv(cx) {
@@ -316,11 +319,13 @@ async fn run_stack(
             }
 
             // 4. Flush outgoing Ethernet frames with ENOBUFS backoff.
-            if let Some(sleep) = enobufs_backoff.as_mut()
-                && sleep.as_mut().poll(cx).is_ready()
-            {
-                enobufs_backoff = None;
-                progress = true;
+            if let Some(sleep) = enobufs_backoff.as_mut() {
+                if sleep.as_mut().poll(cx).is_ready() {
+                    enobufs_backoff = None;
+                    progress = true;
+                } else {
+                    tx_blocked = true;
+                }
             }
             if enobufs_backoff.is_none() {
                 while let Some(frame) = device.tx_queue.front() {
@@ -336,12 +341,16 @@ async fn run_stack(
                             let mut sleep = Box::pin(tokio::time::sleep(ENOBUFS_BACKOFF));
                             let _ = sleep.as_mut().poll(cx);
                             enobufs_backoff = Some(sleep);
+                            tx_blocked = true;
                             break;
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             match dgram.poll_send_ready(cx) {
                                 Poll::Ready(Ok(())) => continue,
-                                Poll::Pending => break,
+                                Poll::Pending => {
+                                    tx_blocked = true;
+                                    break;
+                                }
                                 Poll::Ready(Err(_)) => return Poll::Ready(()),
                             }
                         }
@@ -470,17 +479,39 @@ async fn run_stack(
             }
 
             if progress {
+                steps += 1;
+                if steps >= MAX_POLL_STEPS {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 continue;
             }
 
             // 7. Schedule smoltcp retransmit/keepalive timer.
+            // When TX is blocked (ENOBUFS backoff or send readiness pending) or
+            // the TX queue is full, do not spin on poll_delay == 0: the backoff
+            // timer or send-ready waker will wake us once frames can drain.
             let now = SmolInstant::now();
             match iface.poll_delay(now, &sockets) {
-                Some(delay) if delay == SmolDuration::ZERO => continue,
+                Some(delay) if delay == SmolDuration::ZERO => {
+                    if !tx_blocked && device.tx_queue.len() < TX_QUEUE_CAP {
+                        steps += 1;
+                        if steps >= MAX_POLL_STEPS {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        continue;
+                    }
+                }
                 Some(delay) => {
                     let deadline = Instant::now() + Duration::from_micros(delay.total_micros());
                     smoltcp_timer.as_mut().reset(deadline);
                     if smoltcp_timer.as_mut().poll(cx).is_ready() {
+                        steps += 1;
+                        if steps >= MAX_POLL_STEPS {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
                         continue;
                     }
                 }
@@ -558,11 +589,14 @@ async fn run_peer_listener(
     let mut conns: Vec<ActiveConn> = Vec::new();
     let mut raw_rx = [0u8; 4096];
     let mut app_read_buf = [0u8; 16 * 1024];
+    let mut enobufs_backoff: Option<Pin<Box<Sleep>>> = None;
     let mut smoltcp_timer = Box::pin(tokio::time::sleep(Duration::ZERO));
 
     let driver = poll_fn(|cx| {
+        let mut steps = 0usize;
         loop {
             let mut progress = false;
+            let mut tx_blocked = false;
 
             if listener_handle.is_none() {
                 let mut s = new_tcp_socket();
@@ -594,23 +628,40 @@ async fn run_peer_listener(
                 progress = true;
             }
 
-            while let Some(frame) = device.tx_queue.front() {
-                match dgram.try_send(frame) {
-                    Ok(_) => {
-                        device.tx_queue.pop_front();
-                        progress = true;
-                    }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            || e.raw_os_error() == Some(libc::ENOBUFS) =>
-                    {
-                        match dgram.poll_send_ready(cx) {
-                            Poll::Ready(Ok(())) => continue,
-                            Poll::Pending => break,
-                            Poll::Ready(Err(_)) => return Poll::Ready(()),
+            if let Some(sleep) = enobufs_backoff.as_mut() {
+                if sleep.as_mut().poll(cx).is_ready() {
+                    enobufs_backoff = None;
+                    progress = true;
+                } else {
+                    tx_blocked = true;
+                }
+            }
+            if enobufs_backoff.is_none() {
+                while let Some(frame) = device.tx_queue.front() {
+                    match dgram.try_send(frame) {
+                        Ok(_) => {
+                            device.tx_queue.pop_front();
+                            progress = true;
                         }
+                        Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                            let mut sleep = Box::pin(tokio::time::sleep(ENOBUFS_BACKOFF));
+                            let _ = sleep.as_mut().poll(cx);
+                            enobufs_backoff = Some(sleep);
+                            tx_blocked = true;
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            match dgram.poll_send_ready(cx) {
+                                Poll::Ready(Ok(())) => continue,
+                                Poll::Pending => {
+                                    tx_blocked = true;
+                                    break;
+                                }
+                                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                            }
+                        }
+                        Err(_) => return Poll::Ready(()),
                     }
-                    Err(_) => return Poll::Ready(()),
                 }
             }
 
@@ -706,16 +757,35 @@ async fn run_peer_listener(
             }
 
             if progress {
+                steps += 1;
+                if steps >= MAX_POLL_STEPS {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 continue;
             }
 
             let now = SmolInstant::now();
             match iface.poll_delay(now, &sockets) {
-                Some(delay) if delay == SmolDuration::ZERO => continue,
+                Some(delay) if delay == SmolDuration::ZERO => {
+                    if !tx_blocked && device.tx_queue.len() < TX_QUEUE_CAP {
+                        steps += 1;
+                        if steps >= MAX_POLL_STEPS {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        continue;
+                    }
+                }
                 Some(delay) => {
                     let deadline = Instant::now() + Duration::from_micros(delay.total_micros());
                     smoltcp_timer.as_mut().reset(deadline);
                     if smoltcp_timer.as_mut().poll(cx).is_ready() {
+                        steps += 1;
+                        if steps >= MAX_POLL_STEPS {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
                         continue;
                     }
                 }
@@ -773,6 +843,57 @@ mod tests {
             drop(client);
             drop(server);
         }
+
+        stack.close();
+        peer.stop();
+    }
+
+    #[tokio::test]
+    async fn tx_queue_saturation_and_enobufs_do_not_spin_and_recover() {
+        // Use a small peer receive buffer so a large burst triggers ENOBUFS and
+        // saturates DgramDevice's 64-frame TX queue on a single-threaded Tokio runtime.
+        let (host, guest) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let small: libc::c_int = 8192;
+        for fd in [host.as_raw_fd(), guest.as_raw_fd()] {
+            for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&raw const small).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
+        }
+        host.set_nonblocking(true).unwrap();
+
+        let mut peer = TestPeerTcpListener::start(guest, GUEST_TCP_PORT).unwrap();
+        let stack = CarrierTcpStack::new(host).unwrap();
+        let (client_res, server_opt) =
+            tokio::join!(stack.connect(GUEST_IP, GUEST_TCP_PORT), peer.accept());
+        let mut client = client_res.unwrap();
+        let mut server = server_opt.unwrap();
+
+        // Blast 256 KiB from client while delaying server reads; if run_stack
+        // spun on TX-full + ENOBUFS, this current_thread runtime would deadlock
+        // and never advance the timer or server reader.
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let to_send = payload.clone();
+        let writer = tokio::spawn(async move {
+            client.write_all(&to_send).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut received = Vec::with_capacity(payload.len());
+        tokio::time::timeout(Duration::from_secs(10), server.read_to_end(&mut received))
+            .await
+            .expect("stack spun or stalled under TX saturation")
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(received, payload);
 
         stack.close();
         peer.stop();
