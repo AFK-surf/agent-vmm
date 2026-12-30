@@ -80,6 +80,7 @@ pub struct LocalDom0Backend {
     pub(crate) boots: BootServer,
     pub(crate) switch: u64,
     pub(crate) effects: Mutex<()>,
+    pub(crate) main_exits: Mutex<BTreeMap<String, BootIdentity>>,
     pub(crate) routes: Mutex<crate::policy::Routes>,
     pub(crate) host_shares: std::sync::RwLock<BTreeMap<String, PathBuf>>,
     pub(crate) shares: crate::host_share::Shares,
@@ -134,9 +135,14 @@ impl LocalDom0Backend {
         catalog.put("switch", &switch)?;
         let routes = catalog.get("routes")?.unwrap_or_default();
         firewall.replace(&BTreeMap::new())?;
+        let saved_boots = catalog.boots()?;
+        let main_exits = saved_boots
+            .iter()
+            .filter(|b| b.auto_stop && !b.retired && b.vm.is_some())
+            .map(|b| (b.identity.instance_id.clone(), b.identity.clone()))
+            .collect();
         let recovery = Mutex::new(crate::build_vm::Recovery {
-            helpers: catalog
-                .boots()?
+            helpers: saved_boots
                 .into_iter()
                 .filter(|b| b.helper && !b.retired)
                 .map(|b| b.identity)
@@ -156,6 +162,7 @@ impl LocalDom0Backend {
             boots,
             switch,
             effects: Mutex::new(()),
+            main_exits: Mutex::new(main_exits),
             port_forwards: Mutex::default(),
             routes: Mutex::new(crate::policy::Routes {
                 local: routes,

@@ -178,3 +178,96 @@ async fn replacement_host_adopts_running_workload_and_reconnects_guest() -> Resu
     dom0.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn forwards_rebind_immediately_and_take_over_fenced_owner() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vmm_dom0::port_forward::PortForward;
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let path = |s| tmp.path().join(s);
+    let control = UnixListener::bind(path("control"))?;
+    let listener = UnixListener::bind(path("carrier"))?;
+    let client = CarrierClient::new(path("carrier"));
+    let machine = Arc::new(Mutex::new(MockCarrierHypervisor::new(BTreeMap::from([(
+        CONTROL_PORT,
+        path("control"),
+    )]))));
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let carrier = tokio::spawn(serve(listener, machine.clone(), async {
+        let _ = done.await;
+    }));
+    let old_live = Arc::new(AtomicBool::new(true));
+    let dom0 = tokio::spawn({
+        let old_live = old_live.clone();
+        async move {
+            loop {
+                let (mut stream, _) = control.accept().await.unwrap();
+                let n = stream.read_u32().await.unwrap();
+                let mut bytes = vec![0; n as usize];
+                stream.read_exact(&mut bytes).await.unwrap();
+                let request = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+                let id = request[1]["GuestAddress"]["instance_id"].as_str().unwrap();
+                let response = if id == "old" && !old_live.load(Ordering::Acquire) {
+                    br#"{"Err":"Fenced"}"#.as_slice()
+                } else {
+                    br#"{"Ok":"10.77.0.2:8181"}"#.as_slice()
+                };
+                stream.write_u32(response.len() as u32).await.unwrap();
+                stream.write_all(response).await.unwrap();
+            }
+        }
+    });
+    let boot = |id: &str| BootIdentity {
+        sandbox: SandboxKey {
+            scope_id: "project".into(),
+            sandbox_id: "web".into(),
+            generation_id: id.into(),
+        },
+        instance_id: id.into(),
+        boot_token_hash: [0; 32],
+    };
+    let old = boot("old");
+    let new = boot("new");
+    client
+        .control(Request::EnsureStarted {
+            operation_id: "boot".into(),
+        })
+        .await?;
+    let allocated = client
+        .set_port_forwards(
+            old.clone(),
+            vec![PortForward {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                guest_port: 8080,
+            }],
+        )
+        .await?;
+    assert!(
+        client
+            .set_port_forwards(new.clone(), allocated.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .set_port_forwards(old.clone(), vec![])
+            .await?
+            .is_empty()
+    );
+    client
+        .set_port_forwards(old.clone(), allocated.clone())
+        .await?;
+    old_live.store(false, Ordering::Release);
+    let takeover = client
+        .set_port_forwards(new.clone(), allocated.clone())
+        .await?;
+    assert_eq!(takeover[0].listen, allocated[0].listen);
+    assert!(client.set_port_forwards(old, vec![]).await?.is_empty());
+    assert!(client.set_port_forwards(new, vec![]).await?.is_empty());
+    let reused = tokio::net::TcpListener::bind(allocated[0].listen).await?;
+    drop(reused);
+    let _ = stop.send(());
+    carrier.await.unwrap()?;
+    dom0.abort();
+    Ok(())
+}

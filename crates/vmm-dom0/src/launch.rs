@@ -394,6 +394,12 @@ impl LocalDom0Backend {
         };
         b.vm = Some(inc.clone());
         self.catalog().save(&b)?;
+        if b.auto_stop {
+            self.main_exits
+                .lock()
+                .await
+                .insert(b.identity.instance_id.clone(), b.identity.clone());
+        }
         self.catalog().confirm(&b.disks)?;
         self.refresh_project_services().await?;
         Ok(LiveVm {
@@ -486,7 +492,7 @@ impl LocalDom0Backend {
             return Ok(());
         }
         b.retiring = true;
-        self.port_forwards.lock().await.remove(id);
+        self.port_forwards.lock().await.remove(id).await;
         catalog.save(&b)?;
         let mut clean_unmount = false;
         if let Some(vm) = self.present(&b, &self.inventory()?)? {
@@ -512,7 +518,9 @@ impl LocalDom0Backend {
         // Keep the slot reserved until every listener and firewall grant is gone.
         self.release_network(&b).await?;
         b.retired = true;
-        catalog.save(&b)
+        catalog.save(&b)?;
+        self.main_exits.lock().await.remove(&id.instance_id);
+        Ok(())
     }
     pub async fn forward_tcp(&self, b: &BootIdentity, port: u16) -> Result<tokio::net::TcpStream> {
         if port == 0 || port == self.cfg.rpc_port {

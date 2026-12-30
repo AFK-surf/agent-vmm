@@ -94,6 +94,8 @@ async fn inspect_keeps_retiring_and_unauthenticated_vms_visible() -> Result<()> 
             retiring: name == "retiring",
             retired: false,
             helper: name == "helper",
+            auto_stop: false,
+            exit_code: None,
             share_ports: Default::default(),
         })?;
         let id = ctl
@@ -357,7 +359,10 @@ async fn gateway_dns_scopes_aliases_and_upstream_by_live_source_over_udp_and_tcp
         name: "vm".into(),
         slot: 0,
         vm: None,
-        scope: support::scope("scope"),
+        scope: Scope {
+            generation: 2,
+            ..support::scope("scope")
+        },
         definition: def,
         encrypted_token: vec![],
         disks: vec![],
@@ -396,6 +401,37 @@ async fn gateway_dns_scopes_aliases_and_upstream_by_live_source_over_udp_and_tcp
         .await
         .external
         .insert(route.id.clone(), route);
+    let service_generation = boot.scope.generation;
+    let project_vip = b
+        .set_project_service(crate::project_service::Service {
+            project_scope: boot.scope.id.clone(),
+            scope_generation: service_generation,
+            service_name: "internal-db".into(),
+            sandbox_id: boot.identity.sandbox.sandbox_id.clone(),
+            guest_port: 80,
+        })
+        .await?;
+    assert_eq!(project_vip, Ipv4Addr::new(100, 127, 253, 1));
+    for tcp in [false, true] {
+        let answer = query(dns, "internal-db", TYPE::A.into(), tcp).await;
+        assert_eq!(answer.answers[0].rdata, RData::A(project_vip.into()));
+        assert_eq!(answer.answers[0].ttl, 1);
+        let mesh = query(dns, "db", TYPE::A.into(), tcp).await;
+        assert_eq!(mesh.answers[0].rdata, RData::A(vip.into()));
+    }
+    assert!(matches!(
+        b.remove_project_service(&boot.scope.id, service_generation - 1, "internal-db")
+            .await,
+        Err(Error::Fenced)
+    ));
+    b.remove_project_service(&boot.scope.id, service_generation + 1, "internal-db")
+        .await?;
+    assert_eq!(
+        query(dns, "internal-db", TYPE::A.into(), false)
+            .await
+            .rcode(),
+        RCODE::NameError
+    );
     for tcp in [false, true] {
         let edns = query_wire(dns, EDNS_QUERY, tcp).await;
         assert_eq!(edns.rcode(), RCODE::NoError);
@@ -1380,6 +1416,11 @@ async fn main_exit_observer_records_exit_and_retires_the_exact_boot() -> Result<
     let mut saved = backend.catalog().boot(&boot)?;
     saved.auto_stop = true;
     backend.catalog().save(&saved)?;
+    backend
+        .main_exits
+        .lock()
+        .await
+        .insert(boot.instance_id.clone(), boot.clone());
 
     let watcher = tokio::spawn(crate::main_exit::watch(backend.clone()));
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -1414,5 +1455,66 @@ async fn main_exit_observer_records_exit_and_retires_the_exact_boot() -> Result<
     watcher.abort();
     assert_eq!(backend.exit_code(&boot)?, Some(23));
     assert!(backend.inventory()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconcile_retains_only_an_allocated_build_cache() -> Result<()> {
+    use crate::{build_vm::CACHE_DISK, inventory::AllocationInventory};
+    let (dir, pool, ctl) = setup()?;
+    let backend = open(&pool, &ctl, options(dir.path()))?;
+    let inventory = AllocationInventory::default();
+
+    pool.allocate("orphan-before-cache", 1)?;
+    assert_eq!(
+        backend.reconcile_allocations(&inventory).await?,
+        ["orphan-before-cache"]
+    );
+    backend.ensure_disk(CACHE_DISK, crate::extent::BLOCK_BYTES)?;
+    assert!(backend.reconcile_allocations(&inventory).await?.is_empty());
+    assert!(pool.has_object(CACHE_DISK)?);
+    backend.clear_buildkit_cache().await?;
+    pool.allocate("orphan-after-cache", 1)?;
+    assert_eq!(
+        backend.reconcile_allocations(&inventory).await?,
+        ["orphan-after-cache"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn newer_scope_generation_rekeys_build_cache_and_other_scopes_skip_lease() -> Result<()> {
+    use crate::build_vm::CACHE_DISK;
+    let (dir, pool, ctl) = setup()?;
+    let mut cfg = options(dir.path());
+    cfg.buildkit_cache_bytes = Some(crate::extent::BLOCK_BYTES);
+    let backend = open(&pool, &ctl, cfg)?;
+    let mut owner = Scope {
+        generation: 1,
+        ..support::scope("owner")
+    };
+    let (_, lock) = backend.acquire_build_cache(&owner).await?.unwrap();
+    let (old_key, _) = backend
+        .catalog()
+        .disk_secret(CACHE_DISK, backend.sealer.as_ref())?;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            backend.acquire_build_cache(&support::scope("other"))
+        )
+        .await
+        .unwrap()?
+        .is_none()
+    );
+    drop(lock);
+    owner.generation += 1;
+    let (_, lock) = backend.acquire_build_cache(&owner).await?.unwrap();
+    let (new_key, _) = backend
+        .catalog()
+        .disk_secret(CACHE_DISK, backend.sealer.as_ref())?;
+    assert!(old_key != new_key);
+    owner.generation -= 1;
+    assert!(backend.acquire_build_cache(&owner).await?.is_none());
+    drop(lock);
     Ok(())
 }

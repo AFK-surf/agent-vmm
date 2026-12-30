@@ -58,14 +58,9 @@ impl LocalDom0Backend {
             old.service = service;
             old.vip
         } else {
-            let table = self.routes.lock().await;
             let vip = (1..=254)
-                .map(|n| Ipv4Addr::new(100, 127, 254, n))
-                .find(|vip| {
-                    !configured.iter().any(|r| r.vip == *vip)
-                        && !table.local.values().any(|r| r.binding.vip == *vip)
-                        && !table.external.values().any(|r| r.vip == *vip)
-                })
+                .map(|n| Ipv4Addr::new(100, 127, 253, n))
+                .find(|vip| !configured.iter().any(|r| r.vip == *vip))
                 .ok_or(Error::Conflict("project VIP range exhausted"))?;
             configured.push(Route { service, vip });
             vip
@@ -86,7 +81,7 @@ impl LocalDom0Backend {
         if configured.iter().any(|r| {
             r.service.project_scope == scope
                 && r.service.service_name.eq_ignore_ascii_case(name)
-                && r.service.scope_generation != generation
+                && r.service.scope_generation > generation
         }) {
             return Err(Error::Fenced);
         }

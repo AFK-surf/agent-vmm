@@ -254,6 +254,7 @@ fn configure_gateway(interface: &str) -> Result<()> {
     for args in [
         &["address", "replace", "10.77.0.1/16", "dev", interface][..],
         &["link", "set", "dev", interface, "up"],
+        &["route", "replace", "local", "100.127.253.0/24", "dev", "lo"],
         &["route", "replace", "local", "100.127.254.0/24", "dev", "lo"],
         &["route", "replace", "local", "100.127.255.1/32", "dev", "lo"],
     ] {

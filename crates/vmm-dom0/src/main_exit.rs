@@ -14,13 +14,13 @@ pub(crate) async fn watch(backend: Arc<LocalDom0Backend>) -> io::Result<()> {
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                let boots = backend.catalog().boots().map_err(io::Error::other)?;
-                for boot in boots.into_iter().filter(|b| b.auto_stop && !b.retired && b.vm.is_some()) {
-                    if active.insert(boot.identity.instance_id.clone()) {
+                for boot in backend.main_exits.lock().await.values() {
+                    if active.insert(boot.instance_id.clone()) {
                         let backend = backend.clone();
+                        let boot = boot.clone();
                         workers.spawn(async move {
-                            let result = backend.observe_main_exit(&boot.identity).await;
-                            (boot.identity.instance_id, result)
+                            let result = backend.observe_main_exit(&boot).await;
+                            (boot.instance_id, result)
                         });
                     }
                 }

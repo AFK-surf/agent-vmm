@@ -32,8 +32,44 @@ impl Drop for Listener {
 pub struct PortForwards(BTreeMap<SocketAddrV4, (BootIdentity, Listener)>);
 
 impl PortForwards {
-    pub fn remove(&mut self, boot: &BootIdentity) {
-        self.0.retain(|_, (owner, _)| owner != boot);
+    pub async fn remove(&mut self, boot: &BootIdentity) {
+        self.release_where(|_, owner| owner == boot).await;
+    }
+
+    pub fn conflicts(&self, boot: &BootIdentity, requested: &[PortForward]) -> Vec<BootIdentity> {
+        self.owners()
+            .into_iter()
+            .filter(|owner| {
+                owner != boot
+                    && self.0.iter().any(|(listen, (current, _))| {
+                        current == owner
+                            && requested.iter().any(|forward| {
+                                forward.listen.port() == listen.port()
+                                    && (forward.listen.ip() == listen.ip()
+                                        || forward.listen.ip().is_unspecified()
+                                        || listen.ip().is_unspecified())
+                            })
+                    })
+            })
+            .collect()
+    }
+
+    async fn release_where(
+        &mut self,
+        mut remove: impl FnMut(&SocketAddrV4, &BootIdentity) -> bool,
+    ) {
+        let addresses: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(address, (owner, _))| remove(address, owner))
+            .map(|(address, _)| *address)
+            .collect();
+        for address in addresses {
+            if let Some((_, mut listener)) = self.0.remove(&address) {
+                listener.task.abort();
+                let _ = (&mut listener.task).await;
+            }
+        }
     }
 
     pub fn owners(&self) -> Vec<BootIdentity> {
@@ -48,8 +84,8 @@ impl PortForwards {
             })
     }
 
-    pub fn clear(&mut self) {
-        self.0.clear();
+    pub async fn clear(&mut self) {
+        self.release_where(|_, _| true).await;
     }
 
     pub async fn replace<D, F>(
@@ -90,8 +126,8 @@ impl PortForwards {
             staged.push((listen, listener, guest_port));
             result.push(PortForward { listen, guest_port });
         }
-        self.0
-            .retain(|addr, (owner, _)| owner != boot || seen.contains(addr));
+        self.release_where(|addr, owner| owner == boot && !seen.contains(addr))
+            .await;
         for entry in &result {
             if let Some((_, listener)) = self.0.get(&entry.listen) {
                 listener.port.send_if_modified(|port| {
@@ -135,9 +171,18 @@ impl crate::backend::LocalDom0Backend {
         forwards: Vec<PortForward>,
     ) -> vmm_core::Result<Vec<PortForward>> {
         let _effects = self.effects.lock().await;
+        if forwards.is_empty() {
+            self.port_forwards.lock().await.remove(boot).await;
+            return Ok(Vec::new());
+        }
         self.guest_address(boot)?;
-        if forwards.iter().any(|f| f.guest_port == self.cfg.rpc_port) {
-            return Err(vmm_core::Error::Invalid("guest RPC port"));
+        if forwards
+            .iter()
+            .any(|f| f.guest_port == self.cfg.rpc_port || !linux_bind_ip(*f.listen.ip()))
+        {
+            return Err(vmm_core::Error::Invalid(
+                "host forward address or guest RPC port",
+            ));
         }
         let backend = std::sync::Arc::downgrade(self);
         let identity = boot.clone();
@@ -161,4 +206,14 @@ impl crate::backend::LocalDom0Backend {
             })
             .await?)
     }
+}
+
+fn linux_bind_ip(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && (!ip.is_loopback() || ip == std::net::Ipv4Addr::LOCALHOST)
+        && (a, b) != (10, 77)
+        && !(a == 100 && (64..128).contains(&b))
 }

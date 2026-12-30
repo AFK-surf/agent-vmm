@@ -197,7 +197,6 @@ impl LocalDom0Backend {
         if route.vip.octets()[..3] != [100, 127, 254]
             || route.port == 0
             || route.port == self.cfg.rpc_port
-            || self.project_services()?.iter().any(|r| r.vip == route.vip)
         {
             return Err(Error::Invalid("service route endpoint"));
         }

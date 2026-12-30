@@ -121,10 +121,10 @@ impl LocalDom0Backend {
             return Err(Error::Invalid("build quota"));
         }
         let object = build_object(id)?;
-        let cache_lock = if self.cfg.buildkit_cache_bytes.is_some() {
-            Some(self.mounts.acquire(CACHE_DISK.into()).await?)
-        } else {
-            None
+        let cache = self.acquire_build_cache(scope).await?;
+        let (cache_bytes, cache_lock) = match cache {
+            Some((bytes, lock)) => (Some(bytes), Some(lock)),
+            None => (None, None),
         };
         let _lock = self.effects.lock().await;
         let key = format!("build-lease/{id}");
@@ -156,24 +156,11 @@ impl LocalDom0Backend {
         };
         self.ensure_disk(&object, disk_bytes)?;
         self.ensure_disk(&format!("{object}/root"), disk_bytes)?;
-        let cache = match self.cfg.buildkit_cache_bytes {
-            Some(bytes) if bytes > 0 => {
-                let owner = self.catalog().get::<(String, u64)>(CACHE_OWNER)?;
-                let scope_key = (scope.id.clone(), scope.generation);
-                if owner.as_ref().is_none_or(|owner| owner == &scope_key) {
-                    self.catalog().put(CACHE_OWNER, &scope_key)?;
-                    self.ensure_disk(CACHE_DISK, bytes)?;
-                    Some(Volume {
-                        volume_id: "buildkit-cache".into(),
-                        quota_bytes: bytes,
-                        ..volume.clone()
-                    })
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
+        let cache = cache_bytes.map(|bytes| Volume {
+            volume_id: "buildkit-cache".into(),
+            quota_bytes: bytes,
+            ..volume.clone()
+        });
         let use_cache = cache.is_some();
         let (boot, guest) = self
             .launch_helper(
@@ -224,9 +211,48 @@ impl LocalDom0Backend {
             cleanup: cancel.0.take(),
         })
     }
+    pub(crate) async fn acquire_build_cache(
+        &self,
+        scope: &Scope,
+    ) -> Result<Option<(u64, tokio::sync::OwnedMutexGuard<()>)>> {
+        let Some(bytes) = self.cfg.buildkit_cache_bytes.filter(|bytes| *bytes > 0) else {
+            return Ok(None);
+        };
+        let read_owner = || self.catalog().get::<(String, u64)>(CACHE_OWNER);
+        let eligible = |owner: &Option<(String, u64)>| {
+            owner
+                .as_ref()
+                .is_none_or(|(id, generation)| id == &scope.id && *generation <= scope.generation)
+        };
+        if !eligible(&read_owner()?) {
+            return Ok(None);
+        }
+        let lock = self.mounts.acquire(CACHE_DISK.into()).await?;
+        let _effects = self.effects.lock().await;
+        let owner = read_owner()?;
+        if !eligible(&owner) {
+            return Ok(None);
+        }
+        let current = (scope.id.clone(), scope.generation);
+        if owner.as_ref() != Some(&current) {
+            self.discard_build_cache_disk()?;
+            self.catalog().put(CACHE_OWNER, &current)?;
+        }
+        self.ensure_disk(CACHE_DISK, bytes)?;
+        Ok(Some((bytes, lock)))
+    }
+
     pub(crate) async fn clear_buildkit_cache(&self) -> Result<()> {
         let _cache = self.mounts.acquire(CACHE_DISK.into()).await?;
         let _effects = self.effects.lock().await;
+        self.discard_build_cache_disk()?;
+        self.catalog().delete(CACHE_OWNER)
+    }
+
+    fn discard_build_cache_disk(&self) -> Result<()> {
+        if !self.pool.has_object(CACHE_DISK)? {
+            return Ok(());
+        }
         if self
             .catalog()
             .boots()?
@@ -236,7 +262,7 @@ impl LocalDom0Backend {
             return Err(Error::Conflict("buildkit cache still attached"));
         }
         self.pool.discard(CACHE_DISK)?;
-        self.catalog().delete(CACHE_OWNER)
+        Ok(())
     }
 
     /// Reclaim transient ownership left by the previous daemon, before

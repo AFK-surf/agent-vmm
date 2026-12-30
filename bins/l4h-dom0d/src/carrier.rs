@@ -74,7 +74,7 @@ where
     let mut config = yamux::Config::default();
     config
         .set_split_send_size(16 * 1024)
-        .set_max_num_streams(2048);
+        .set_max_num_streams(2560);
     let mut connection = yamux::Connection::new(io.compat(), config, yamux::Mode::Server);
     let (tx, mut requests) = mpsc::channel::<OpenReply>(128);
     let (closed_tx, closed_rx) = watch::channel(false);

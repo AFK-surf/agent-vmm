@@ -5,9 +5,11 @@
 use super::netlink::{CarrierTcpStack, GUEST_IP, GUEST_TCP_PORT};
 use crate::protocol::{CONTROL_PORT, GUEST_PORT, Shares};
 use std::{
+    collections::BTreeMap,
     fs::File,
     future::poll_fn,
     io,
+    path::PathBuf,
     sync::{Arc, RwLock},
     task::Poll,
     time::Duration,
@@ -26,6 +28,31 @@ const OP_GUEST_RELAY: u8 = 0x02;
 const OP_HOST_SHARE: u8 = 0x03;
 const OP_SHUTDOWN: u8 = 0x04;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+pub(super) struct ShareGrants(RwLock<BTreeMap<String, (PathBuf, watch::Sender<bool>)>>);
+
+impl ShareGrants {
+    pub(super) fn replace(&self, shares: Shares) -> io::Result<()> {
+        let mut grants = self
+            .0
+            .write()
+            .map_err(|_| io::Error::other("host shares lock"))?;
+        grants.retain(|id, (path, _)| shares.get(id) == Some(path));
+        for (id, path) in shares {
+            grants
+                .entry(id)
+                .or_insert_with(|| (path, watch::channel(false).0));
+        }
+        Ok(())
+    }
+
+    fn get(&self, id: &str) -> Option<(PathBuf, watch::Receiver<bool>)> {
+        let grants = self.0.read().ok()?;
+        let (path, grant) = grants.get(id)?;
+        Some((path.clone(), grant.subscribe()))
+    }
+}
 
 type OpenReply = oneshot::Sender<io::Result<yamux::Stream>>;
 
@@ -68,14 +95,14 @@ impl MuxClient {
 pub(super) struct CarrierTransportClient {
     stack: CarrierTcpStack,
     session: Arc<Mutex<Option<MuxClient>>>,
-    shares: Arc<RwLock<Shares>>,
+    shares: Arc<ShareGrants>,
     stop_tx: Arc<watch::Sender<bool>>,
 }
 
 impl CarrierTransportClient {
     pub(super) fn new(
         host_socket: std::os::unix::net::UnixDatagram,
-        shares: Arc<RwLock<Shares>>,
+        shares: Arc<ShareGrants>,
     ) -> io::Result<Self> {
         let stack = CarrierTcpStack::new(host_socket)?;
         let (stop_tx, _) = watch::channel(false);
@@ -96,7 +123,7 @@ impl CarrierTransportClient {
         }
         let io = self.stack.connect(GUEST_IP, GUEST_TCP_PORT).await?;
         let mut cfg = yamux::Config::default();
-        cfg.set_split_send_size(16 * 1024).set_max_num_streams(2048);
+        cfg.set_split_send_size(16 * 1024).set_max_num_streams(2560);
         let mut conn = yamux::Connection::new(io.compat(), cfg, yamux::Mode::Client);
         let (open_tx, mut open_rx) = mpsc::channel::<OpenReply>(128);
         let (session_closed_tx, session_closed_rx) = watch::channel(false);
@@ -261,8 +288,8 @@ impl CarrierTransportClient {
 
 async fn serve_reverse_share_stream(
     stream: yamux::Stream,
-    shares: Arc<RwLock<Shares>>,
-    stop: watch::Receiver<bool>,
+    shares: Arc<ShareGrants>,
+    mut stop: watch::Receiver<bool>,
     mut session_closed: watch::Receiver<bool>,
 ) {
     let mut stream = stream.compat();
@@ -289,8 +316,7 @@ async fn serve_reverse_share_stream(
         let _ = stream.shutdown().await;
         return;
     };
-    let path = shares.read().ok().and_then(|g| g.get(&name).cloned());
-    let Some(path) = path else {
+    let Some((path, grant)) = shares.get(&name) else {
         let _ = stream.write_u8(1).await;
         let _ = stream.shutdown().await;
         return;
@@ -308,9 +334,13 @@ async fn serve_reverse_share_stream(
     if stream.write_u8(0).await.is_err() || stream.flush().await.is_err() {
         return;
     }
+    let mut revoked = grant.clone();
     tokio::select! {
-        _ = vmm_dom0::host_share::serve_stream(stream, Arc::new(file), name, ro != 0, stop) => {}
+        biased;
+        _ = stop.changed() => {}
+        _ = revoked.changed() => {}
         _ = session_closed.wait_for(|&closed| closed) => {}
+        _ = vmm_dom0::host_share::serve_stream(stream, Arc::new(file), name, ro != 0, grant) => {}
     }
 }
 
@@ -427,10 +457,13 @@ mod tests {
     #[tokio::test]
     async fn bidirectional_mux_reverse_9p_share_and_reconnect() {
         let share_dir = tempfile::tempdir().unwrap();
-        let shares = Arc::new(RwLock::new(Shares::from([(
-            "work".to_owned(),
-            share_dir.path().to_path_buf(),
-        )])));
+        let shares = Arc::new(ShareGrants::default());
+        shares
+            .replace(Shares::from([(
+                "work".to_owned(),
+                share_dir.path().to_path_buf(),
+            )]))
+            .unwrap();
 
         let (host, guest_fd) = socket_pair().unwrap();
         let guest: std::os::unix::net::UnixDatagram = guest_fd.into();
@@ -526,8 +559,7 @@ mod tests {
     async fn wait_ready_retries_until_listener_starts_and_streams_large_payload() {
         let (host, guest_fd) = socket_pair().unwrap();
         let guest: std::os::unix::net::UnixDatagram = guest_fd.into();
-        let client =
-            CarrierTransportClient::new(host, Arc::new(RwLock::new(Shares::new()))).unwrap();
+        let client = CarrierTransportClient::new(host, Arc::new(ShareGrants::default())).unwrap();
 
         let peer_task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -568,8 +600,7 @@ mod tests {
         let (host, guest_fd) = socket_pair().unwrap();
         let guest: std::os::unix::net::UnixDatagram = guest_fd.into();
         let mut peer = TestPeerTcpListener::start(guest, GUEST_TCP_PORT).unwrap();
-        let client =
-            CarrierTransportClient::new(host, Arc::new(RwLock::new(Shares::new()))).unwrap();
+        let client = CarrierTransportClient::new(host, Arc::new(ShareGrants::default())).unwrap();
 
         let (ready_res, server_io) =
             tokio::join!(client.wait_ready(Duration::from_secs(5)), peer.accept());
@@ -600,8 +631,7 @@ mod tests {
         let (host, guest_fd) = socket_pair().unwrap();
         let guest: std::os::unix::net::UnixDatagram = guest_fd.into();
         let mut peer = TestPeerTcpListener::start(guest, GUEST_TCP_PORT).unwrap();
-        let client =
-            CarrierTransportClient::new(host, Arc::new(RwLock::new(Shares::new()))).unwrap();
+        let client = CarrierTransportClient::new(host, Arc::new(ShareGrants::default())).unwrap();
 
         // Accept TCP on the peer side, but NEVER poll yamux (simulating a
         // wedged dom0 that never acknowledges outbound streams).

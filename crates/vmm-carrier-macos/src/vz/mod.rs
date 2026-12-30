@@ -17,7 +17,7 @@ use std::{
     fs::{File, OpenOptions},
     io,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::Arc,
 };
 use tokio::sync::mpsc;
 
@@ -57,7 +57,7 @@ pub struct VzHypervisor {
     settings: Settings,
     boot: Option<String>,
     target: u64,
-    shares: Arc<RwLock<Shares>>,
+    shares: Arc<transport::ShareGrants>,
     transport: Option<transport::CarrierTransportClient>,
     /// The VM service processes of the current boot.
     vm_services: Vec<libc::pid_t>,
@@ -72,7 +72,7 @@ impl VzHypervisor {
             boot: None,
             target: settings.memory,
             settings,
-            shares: Arc::new(RwLock::new(Shares::new())),
+            shares: Arc::new(transport::ShareGrants::default()),
             transport: None,
             vm_services: Vec::new(),
             last_error: None,
@@ -294,10 +294,7 @@ impl CarrierHypervisor for VzHypervisor {
     }
     async fn set_host_shares(&mut self, shares: Shares) -> io::Result<()> {
         config::validate_shares(&shares)?;
-        if let Ok(mut guard) = self.shares.write() {
-            *guard = shares;
-        }
-        Ok(())
+        self.shares.replace(shares)
     }
     async fn punch(&mut self, offset: u64, len: u64) -> io::Result<()> {
         if self.state()? == State::Running {
