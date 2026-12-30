@@ -21,10 +21,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Install Protobuf compiler and console build packages
+      - name: Install Protobuf compiler
         run: |
           sudo apt-get update
-          sudo apt-get install --yes protobuf-compiler libfontconfig1-dev mesa-vulkan-drivers
+          sudo apt-get install --yes protobuf-compiler
       - name: Install Rust toolchain
         run: |
           rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
@@ -33,10 +33,6 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
         run: make fmt-check test-rust lint-rust
-      - name: Test and lint the console
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: ./apps/console/scripts/verify.sh
 
   linux-arm64:
     name: Protocol and workflows / Linux arm64
@@ -87,10 +83,6 @@ jobs:
           rustup default 1.96.0
       - name: Test build tools on macOS
         run: make test
-      - name: Test and lint the console
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: ./apps/console/scripts/verify.sh
       - name: Check generated API reference
         run: make check-api-docs
       - name: Test Host installer resume contract

@@ -4,12 +4,6 @@ Agent VMM is a sandbox runtime for AI agent workloads.
 It runs each workload in its own [l4h](https://github.com/losfair/l4h) Linux VM on the FL4 microkernel.
 The Host keeps durable policy and gives each MCP client, operator, and remote controller a fenced scope.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/console/host-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/console/host-light.png">
-  <img alt="The Host and Memory page of the Agent VMM console" src="docs/assets/console/host-light.png" width="100%">
-</picture>
-
 ## Capabilities
 
 - **One VM for each workload**: Each container has its own l4h VM, Linux kernel, and `vmm-guest-init` PID 1.
@@ -22,7 +16,7 @@ The Host keeps durable policy and gives each MCP client, operator, and remote co
 
 - **Checked network**: The dom0 switch isolates each workload VM. Nftables, the dom0 DNS service, and TCP proxies apply egress and service route policy.
 
-- **Control surfaces**: Each MCP token selects one environment for its workload tools. The operator CLI, the console, and the remote controller protocol manage the Host.
+- **Control surfaces**: Each MCP token selects one environment for its workload tools. The operator CLI and the remote controller protocol manage the Host.
 
 ## Platforms
 
@@ -33,7 +27,6 @@ This repository does not publish binaries.
 | --- | --- | --- |
 | macOS 15 or later, Apple Silicon | Primary platform | The Carrier runs FL4, l4h, and dom0 in one Virtualization.framework VM |
 | Linux arm64 | Experimental | The Host runs in the dom0 of a native FL4 and l4h computer |
-| Console in `apps/console` | Development tool | A macOS window, and Linux drawing without a window for tests |
 
 The macOS package is `Agent VMM Host.app`. It contains the Host, `agent-vmm-carrier`, and the Guest bundle.
 On macOS, the Carrier and `l4h-dom0d` connect through QUIC on a private link.
@@ -47,7 +40,6 @@ flowchart TB
   subgraph local [Local clients]
     MCP[MCP clients]
     CLI[agent-vmm CLI]
-    Console[Console]
   end
   subgraph remote [Remote parties]
     Controller[Remote controller]
@@ -63,7 +55,6 @@ flowchart TB
   end
   MCP -->|loopback HTTP, Bearer token| Host
   CLI -->|operator Unix socket| Host
-  Console -->|operator Unix socket| Host
   Controller -->|commands on a TLS 1.3 link that the Host opens| Host
   Peers <-->|iroh service tunnel| Host
   Host -->|Unix socket on macOS| Carrier
@@ -83,51 +74,6 @@ The l4h components own memory, block devices, and virtual switches below dom0.
 Dom0 can stop a VM or change its memory size. It cannot read the memory of a VM.
 
 Read [the design overview](docs/design/overview.md) for owners, listeners, and lifetimes.
-
-## Console
-
-The console shows one Host to the people who build and debug Agent VMM.
-Use MCP for workloads.
-
-<table>
-<tr>
-<th width="33%">Environments</th>
-<th width="33%">Logs</th>
-<th width="33%">Access and appliances</th>
-</tr>
-
-<tr>
-<td>
-
-<picture>
-<source media="(prefers-color-scheme: dark)" srcset="docs/assets/console/environments-dark.png">
-<source media="(prefers-color-scheme: light)" srcset="docs/assets/console/environments-light.png">
-<img alt="The Environments page of the console" src="docs/assets/console/environments-light.png">
-</picture>
-
-</td>
-<td>
-
-<picture>
-<source media="(prefers-color-scheme: dark)" srcset="docs/assets/console/logs-dark.png">
-<source media="(prefers-color-scheme: light)" srcset="docs/assets/console/logs-light.png">
-<img alt="The Logs page of the console" src="docs/assets/console/logs-light.png">
-</picture>
-
-</td>
-<td>
-
-<picture>
-<source media="(prefers-color-scheme: dark)" srcset="docs/assets/console/access-dark.png">
-<source media="(prefers-color-scheme: light)" srcset="docs/assets/console/access-light.png">
-<img alt="The Access and Appliances page of the console" src="docs/assets/console/access-light.png">
-</picture>
-
-</td>
-</tr>
-</table>
-
-Read [the console guide](apps/console/README.md) to run it.
 
 ## Get started
 

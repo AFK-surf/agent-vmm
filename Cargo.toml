@@ -26,7 +26,6 @@ members = [
     "crates/vmm-rpc",
     "crates/vmm-signing",
 ]
-exclude = ["apps/console"]
 
 [workspace.package]
 edition = "2024"

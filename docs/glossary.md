@@ -15,8 +15,6 @@ On macOS, it is the `l4h-dom0d` daemon. On Linux, the Host includes the same `vm
 
 **`l4h-memd`**: The l4h component that owns free memory and the memory blocks of each VM.
 
-**Console**: The development tool in `apps/console`. It reads one Host through the operator socket.
-
 **Controller**: An external service that owns registrations, allocations, and command policy.
 
 ## Runtime objects
