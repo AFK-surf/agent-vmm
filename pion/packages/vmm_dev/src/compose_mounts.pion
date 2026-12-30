@@ -1,0 +1,77 @@
+import "fs"
+import "yaml"
+
+fn forbidden_docker_socket(path : String) -> Bool {
+  let normalized = normalized_path(path)
+  normalized == "/var/run/docker.sock" || normalized == "/run/docker.sock" || normalized.ends_with("/docker.sock")
+}
+
+fn parse_compose_mount(
+  w : World,
+  source : ComposeSource,
+  item : yaml::YamlValue,
+  volumes : Array[String],
+  mounts : Array[VolumeMountSpec],
+  shares : Array[HostShareSpec],
+  external : Array[ComposeExternalMount],
+  line : Int,
+) -> Result[Unit, ComposeIssue] {
+  let text = match yaml_scalar(item) {
+    Ok(s) => s
+    Err(_) => return Err(compose_error(source, line, "volumes must use source:target[:ro|rw]"))
+  }
+  let parts = split_by_colon(text)
+  if parts.length() < 2 || parts.length() > 3 || parts[0] == "" || !parts[1].starts_with("/") {
+    return Err(compose_error(source, line, "volumes must use source:/absolute/target[:ro|rw]"))
+  }
+  let mode = if parts.length() == 3 { parts[2] } else { "rw" }
+  if mode != "ro" && mode != "rw" { return Err(compose_error(source, line, "mount mode must be ro or rw")) }
+  let src = parts[0]
+  let guest_path = normalized_path(parts[1])
+  let read_only = mode == "ro"
+  if forbidden_docker_socket(src) || forbidden_docker_socket(guest_path) {
+    return Err(compose_error(source, line, "mounting docker.sock is forbidden"))
+  }
+  if guest_path == "/" || within_project("/proc", guest_path) ||
+  within_project("/sys", guest_path) || within_project("/dev", guest_path) {
+    return Err(compose_error(source, line, "reserved mount point '" + guest_path + "'"))
+  }
+  for mount in mounts {
+    if mount.guest_path == guest_path { return Err(compose_error(source, line, "duplicate mount point '" + guest_path + "'")) }
+  }
+  for share in shares {
+    if share.guest_path == guest_path { return Err(compose_error(source, line, "duplicate mount point '" + guest_path + "'")) }
+  }
+  if !is_host_path_source(src) {
+    if !volumes.contains(src) { return Err(compose_error(source, line, "undeclared named volume '" + src + "'")) }
+    mounts.push(VolumeMountSpec::{ volume_id: src, guest_path, read_only })
+    return Ok(())
+  }
+  let path = if src.starts_with("/") || src.starts_with("~/") { src } else { source.directory + "/" + src }
+  let host_path = match resolve_host_source(w, path) {
+    Ok(p) => p
+    Err(e) => return Err(compose_error(source, line, "cannot resolve host path '" + src + "': " + e))
+  }
+  if forbidden_docker_socket(host_path) { return Err(compose_error(source, line, "mounting docker.sock is forbidden")) }
+  match fs::stat(w, host_path) {
+    Ok(meta) if meta.kind == fs::FileKind::Dir => ()
+    _ => return Err(compose_error(source, line, "host volume source must be a directory"))
+  }
+  if !within_project(source.directory, host_path) {
+    external.push(ComposeExternalMount::{ file: source.file, line, host_path, read_only })
+  }
+  let share_id = "share-" + str_slice(sha256_hex(host_path.to_bytes()), 0, 12)
+  shares.push(HostShareSpec::{ share_id, host_path, guest_path, read_only })
+  Ok(())
+}
+
+fn valid_compose_volume(name : String) -> Bool {
+  let bytes = name.to_bytes()
+  if bytes.length() == 0 || bytes.length() + "compose-".length() + 24 + 1 > 128 { return false }
+  for i in 0..<bytes.length() {
+    let c = bytes[i].to_int()
+    if !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) &&
+    c != 45 && c != 46 && c != 95 { return false }
+  }
+  name != "." && name != ".."
+}

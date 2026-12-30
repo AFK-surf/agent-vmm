@@ -13,6 +13,7 @@ proc = { std = true }
 rand = { std = true }
 term = { std = true }
 thread = { std = true }
+yaml = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "1eaa8b5ad7b6579186027d84d31482b8a5243759", subdir = "packages/yaml" }
 
 [link]
 c_sources = ["native/poll_write.c"]

@@ -1,0 +1,493 @@
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+import "rand"
+import "term"
+import "yaml"
+
+struct ComposeArgs {
+  file : String
+  project : String
+  allow_external : Bool
+  detach : Bool
+  offline : Bool
+  volumes : Bool
+}
+
+struct PreparedComposeService {
+  service : ComposeService
+  tag : String
+  image : CachedImage
+  context_digest : String
+}
+
+fn compose_args(args : Array[String], down : Bool) -> Result[ComposeArgs, String] {
+  let mut file = "compose.yaml"
+  let mut project = ""
+  let mut allow_external = false
+  let mut detach = false
+  let mut offline = false
+  let mut volumes = false
+  let mut i = 0
+  while i < args.length() {
+    match args[i] {
+      "-f" if i + 1 < args.length() => { i = i + 1; file = args[i] }
+      "-p" if i + 1 < args.length() => { i = i + 1; project = args[i] }
+      "--allow-external-paths" if !down => allow_external = true
+      "-d" if !down => detach = true
+      "--offline" if !down => offline = true
+      "--volumes" if down => volumes = true
+      _ => return Err("invalid Compose option '" + args[i] + "'")
+    }
+    i = i + 1
+  }
+  Ok(ComposeArgs::{ file, project, allow_external, detach, offline, volumes })
+}
+
+fn compose_project(w : World, args : ComposeArgs) -> Result[String, String] {
+  if args.project != "" { return Ok(args.project) }
+  match fs::read_to_string(w, args.file) {
+    Ok(text) => match yaml::parse(text) {
+      Ok(node) => match yaml_optional_string(yaml_get(node, "name"))? {
+        Some(name) if name != "" => return Ok(name)
+        _ => ()
+      }
+      Err(_) => ()
+    }
+    Err(e) if ioerr::is_not_found(e) => ()
+    Err(e) => return Err(e.to_string())
+  }
+  let directory = compose_directory(w, args.file)?
+  Ok(directory)
+}
+
+fn project_scope(w : World, state_dir : String, project : String) -> Result[String, String] {
+  ensure_state_dir(w, state_dir)?
+  let canonical = io(fs::canonicalize_existing(w, state_dir))?
+  Ok("compose-" + str_slice(sha256_hex((canonical + "\u{0}" + project).to_bytes()), 0, 24))
+}
+
+fn compose_lock_dir(state_dir : String, scope_id : String) -> String {
+  state_dir + "/projects/" + scope_id
+}
+
+fn format_issue(issue : ComposeIssue) -> String {
+  issue.file + ":" + issue.line.to_string() + ": " + issue.reason
+}
+
+fn confirm_external_mounts(w : World, validation : ComposeValidation, allowed : Bool) -> Result[Unit, String] {
+  if validation.external_mounts.length() == 0 || allowed { return Ok(()) }
+  let _ = os::stderr_write_str(w, "Compose requests access to these external paths:\n")
+  for mount in validation.external_mounts {
+    let mode = if mount.read_only { "read-only" } else { "read-write" }
+    let path = json::stringify(json::JsonValue::JStr(mount.host_path))
+    let _ = os::stderr_write_str(w, mount.file + ":" + mount.line.to_string() + ": " + path + " (" + mode + ")\n")
+  }
+  if !term::is_terminal(w, 0) {
+    return Err("external paths require confirmation in a terminal or --allow-external-paths")
+  }
+  let _ = os::stderr_write_str(w, "Allow these mounts? [y/N] ")
+  let mut answer = ""
+  while answer.length() < 32 && !answer.contains("\n") {
+    match io(os::stdin_read(w, 32 - answer.length()))? {
+      Some(bytes) if bytes.length() > 0 => answer = answer + bytes.to_string()
+      _ => break
+    }
+  }
+  if answer.trim() == "y" || answer.trim() == "Y" { Ok(()) } else { Err("external paths were not approved") }
+}
+
+fn healthcheck_wait(w : World, endpoint : Endpoint, inst : InstanceRecord, probe : ComposeHealthcheck) -> Result[Unit, String] {
+  let grace = proc::monotonic_ms(w) + probe.start_period_ms.to_int64()
+  let env : Array[String] = []
+  for pair in inst.env { let (key, value) = pair; env.push(key + "=" + value) }
+  let opts = exec_options(ExecCommand::{ argv: probe.argv, env, workdir: inst.workdir, user: inst.user },
+    false, probe.timeout_ms, 65536L)
+  let mut failures = 0
+  while failures < probe.retries {
+    if os::terminated_signal(w) != 0 { return Err("healthcheck interrupted") }
+    let result = stream_exec(w, endpoint, inst.boot, opts, Bytes::new(0), false, ExecSink::Callback(fn(_) { Ok(()) }, fn(_) { Ok(()) }))?
+    if result.exit.code == 0 && !result.timed_out && result.exit.signal.is_none() { return Ok(()) }
+    if proc::monotonic_ms(w) >= grace { failures = failures + 1 }
+    if failures < probe.retries { let _ = os::wait_terminated(w, probe.interval_ms) }
+  }
+  Err("service '" + inst.name + "' did not become healthy")
+}
+
+fn compose_instance(state : DevState, scope_id : String, name : String) -> Option[InstanceRecord] {
+  for inst in state.instances {
+    if inst.scope_id == scope_id {
+      match inst.compose {
+        Some(c) if c.service == name => return Some(inst)
+        _ => ()
+      }
+    }
+  }
+  None
+}
+
+fn remove_compose_instance(w : World, endpoint : Endpoint, state_dir : String, inst : InstanceRecord, route : Bool) -> Result[Unit, String] {
+  if route {
+    match inst.compose {
+      Some(c) if c.route_port.is_some() => remove_project_service(w, endpoint, inst.scope_id, inst.scope_generation, c.service)?
+      _ => ()
+    }
+  }
+  let _ = remove_existing_instance(w, endpoint, state_dir, inst.id, true)?
+  Ok(())
+}
+
+fn compose_fingerprint(service : ComposeService, context_digest : String, image_digest : String) -> String {
+  let parts = [service.configuration, context_digest, image_digest]
+  for pair in service.environment { let (key, value) = pair; parts.push(key); parts.push(value) }
+  for share in service.host_shares { parts.push(share.host_path) }
+  sha256_hex(json::stringify(str_array_to_json(parts)).to_bytes())
+}
+
+fn effective_route_port(file : String, service : ComposeService, image : CachedImage) -> Result[Option[Int], String] {
+  if service.route_port.is_some() { return Ok(service.route_port) }
+  let mut exposed : Option[Int] = None
+  for raw in image.exposed_tcp {
+    let port = compose_port(yaml::YamlValue::Str(raw))?
+    match exposed {
+      None => exposed = Some(port)
+      Some(existing) if existing == port => ()
+      Some(existing) => return Err(
+        file + ":" + service.line.to_string() + ": image exposes multiple internal ports (" +
+        existing.to_string() + ", " + port.to_string() + "); declare a single 'expose' port to select one",
+      )
+    }
+  }
+  Ok(exposed)
+}
+
+fn present_compose_service(
+  w : World, endpoint : Endpoint, state_dir : String, scope_id : String, scope_generation : Int64,
+  file : String, service : ComposeService, tag : String, image : CachedImage, context_digest : String,
+  registry : String, offline : Bool,
+) -> Result[InstanceRecord, String] {
+  let fingerprint = compose_fingerprint(service, context_digest, image.digest_hex)
+  let route_port = effective_route_port(file, service, image)?
+  let state = list_reconciled_state(w, endpoint, state_dir)?
+  let previous = compose_instance(state, scope_id, service.name)
+  let mut retained_route = false
+  match previous {
+    Some(inst) => match inst.compose {
+      Some(old) if old.fingerprint == fingerprint && inst.internet == !offline && inst.scope_generation == scope_generation => {
+        return start_existing_instance(w, endpoint, state_dir, inst.id)
+      }
+      old => {
+        retained_route = route_port.is_some() && inst.scope_generation == scope_generation && match old {
+          Some(c) => c.route_port.is_some()
+          None => false
+        }
+        remove_compose_instance(w, endpoint, state_dir, inst, !retained_route)?
+      }
+    }
+    None => ()
+  }
+  let mounts : Array[VolumeMountSpec] = []
+  for mount in service.mounts {
+    mounts.push(VolumeMountSpec::{ ..mount, volume_id: scope_id + "-" + mount.volume_id })
+  }
+  let spec = RunSpec::{
+    name: scope_id + "-" + service.name, image: tag, kind: "container", internet: !offline, offline_pull: offline,
+    env: service.environment, workdir: service.workdir, entrypoint: service.entrypoint, command: service.command,
+    user: None, mounts, host_shares: service.host_shares, ports: service.ports, registry_override: registry,
+    owner: "cli",
+  }
+  let config = ComposeInstance::{ service: service.name, fingerprint, restart: service.restart, route_port }
+  match create_scoped_instance(w, endpoint, state_dir, scope_id, scope_generation, spec, image, Some(config)) {
+    Err(e) if retained_route => match remove_project_service(w, endpoint, scope_id, scope_generation, service.name) {
+      Ok(_) => Err(e)
+      Err(cleanup) => Err(e + "\nCould not remove project service '" + service.name + "': " + cleanup)
+    }
+    result => result
+  }
+}
+
+fn prepare_compose_service(
+  w : World, endpoint : Endpoint, state_dir : String, scope_id : String, scope_generation : Int64,
+  service : ComposeService, registry : String, offline : Bool,
+) -> Result[PreparedComposeService, String] {
+  match service.build {
+    None => {
+      let image = resolve_image_unlocked(w, endpoint, state_dir, service.image, offline, registry)?
+      Ok(PreparedComposeService::{ service, tag: service.image, image, context_digest: "" })
+    }
+    Some(build) => {
+      let tag = if service.image != "" { service.image } else { scope_id + "-" + service.name + ":latest" }
+      with_build_context(w, build, fn(temp, dockerfile) {
+        let digest = build_context_digest(w, temp + "/context.tar")?
+        let state = load_state(w, state_dir)?
+        let canonical = parse_image_ref(tag)?.canonical
+        let mut reuse : Option[CachedImage] = None
+        match (compose_instance(state, scope_id, service.name), find_cached_image(state, tag, canonical)) {
+          (Some(inst), Some(image)) => match inst.compose {
+            Some(c) if c.fingerprint == compose_fingerprint(service, digest, image.digest_hex) => {
+              if image_installed(w, endpoint, digest_hex_to_ints(image.digest_hex)?)? { reuse = Some(image) }
+            }
+            _ => ()
+          }
+          _ => ()
+        }
+        let image = match reuse {
+          Some(previous) => previous
+          None => build_archived_context(w, endpoint, state_dir, scope_id, scope_generation, temp, dockerfile, tag, false, offline)?
+        }
+        Ok(PreparedComposeService::{ service, tag, image, context_digest: digest })
+      })
+    }
+  }
+}
+
+fn publish_compose_route(w : World, endpoint : Endpoint, inst : InstanceRecord) -> Result[Unit, String] {
+  match inst.compose {
+    Some(c) => match c.route_port {
+      Some(port) => {
+        let _ = set_project_service(w, endpoint, inst.boot, inst.scope_generation, c.service, port)?
+        Ok(())
+      }
+      None => Ok(())
+    }
+    None => Ok(())
+  }
+}
+
+fn compose_up(
+  w : World, endpoint : Endpoint, state_dir : String, scope_id : String, scope_generation : Int64,
+  file : String, services : Array[PreparedComposeService], registry : String, offline : Bool,
+) -> Result[Unit, String] {
+  let wanted : Map[String, Bool] = Map::new()
+  for prepared in services { wanted.set(prepared.service.name, true) }
+  let previous = load_state(w, state_dir)?
+  let mut had_shares = false
+  for inst in previous.instances {
+    if inst.scope_id == scope_id {
+      if inst.host_shares.length() > 0 { had_shares = true }
+      match inst.compose {
+        Some(c) if wanted.get(c.service).is_none() =>
+        remove_compose_instance(w, endpoint, state_dir, inst, true)?
+        _ => ()
+      }
+    }
+  }
+  let started : Map[String, InstanceRecord] = Map::new()
+  let healthy : Map[String, Bool] = Map::new()
+  for prepared in services {
+    let service = prepared.service
+    for dep in service.dependencies {
+      if dep.healthy && healthy.get(dep.service).is_none() {
+        let target = required(started.get(dep.service), "dependency not started")?
+        let mut health : Option[ComposeHealthcheck] = None
+        for candidate in services {
+          if candidate.service.name == dep.service { health = candidate.service.healthcheck }
+        }
+        healthcheck_wait(w, endpoint, target, required(health, "dependency requires a healthcheck")?)?
+        healthy.set(dep.service, true)
+      }
+    }
+    let inst = present_compose_service(w, endpoint, state_dir, scope_id, scope_generation, file, service,
+      prepared.tag, prepared.image, prepared.context_digest, registry, offline)?
+    publish_compose_route(w, endpoint, inst)?
+    started.set(service.name, inst)
+    io_println(w, service.name + " " + inst.status)
+  }
+  if had_shares {
+    with_state_lock(w, state_dir, fn() {
+      let state = load_state(w, state_dir)?
+      set_host_shares(w, endpoint, collect_all_host_shares(state, []))
+    })?
+  }
+  Ok(())
+}
+
+fn compose_down(w : World, endpoint : Endpoint, state_dir : String, scope_id : String, drop_volumes : Bool, declared : Array[String]) -> Result[Unit, String] {
+  let before = load_state(w, state_dir)?
+  let scope_generation = current_project_scope_generation(before, scope_id)
+  let mut unshare = false
+  let removed : Map[String, Bool] = Map::new()
+  for inst in before.instances {
+    if inst.scope_id == scope_id {
+      if inst.host_shares.length() > 0 { unshare = true }
+      remove_compose_instance(w, endpoint, state_dir, inst, true)?
+      match inst.compose {
+        Some(c) if c.route_port.is_some() => removed.set(c.service, true)
+        _ => ()
+      }
+      io_println(w, inst.name + " removed")
+    }
+  }
+  for service in declared {
+    if removed.get(service).is_none() { remove_project_service(w, endpoint, scope_id, scope_generation, service)? }
+  }
+  if unshare {
+    with_state_lock(w, state_dir, fn() {
+      let state = load_state(w, state_dir)?
+      set_host_shares(w, endpoint, collect_all_host_shares(state, []))
+    })?
+  }
+  if drop_volumes {
+    for volume in before.volumes {
+      if volume.scope_id == scope_id {
+        let _ = remove_existing_volume(w, endpoint, state_dir, volume.name)?
+      }
+    }
+  }
+  deactivate_project_scope(w, state_dir, scope_id)?
+  Ok(())
+}
+
+fn declared_compose_services(w : World, file : String) -> Array[String] {
+  let names : Array[String] = []
+  match fs::read_to_string(w, file) {
+    Ok(text) => match yaml::parse(text) {
+      Ok(root) => match yaml_fields(yaml_get(root, "services")) {
+        Ok(fields) => {
+          for pair in fields {
+            let (name, _) = pair
+            if compose_label(name) { names.push(name) }
+          }
+        }
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+    Err(_) => ()
+  }
+  names
+}
+
+fn compose_supervise(
+  w : World, endpoint : Endpoint, state_dir : String, scope_id : String, token : String, foreground : Bool,
+) -> Result[Int, String] {
+  let lock_dir = compose_lock_dir(state_dir, scope_id)
+  let marker = lock_dir + "/supervisor"
+  while os::terminated_signal(w) == 0 {
+    let active = with_state_lock_for(w, lock_dir, 0L, fn() {
+      let current = match fs::read_to_string(w, marker) {
+        Ok(value) => value
+        Err(e) if ioerr::is_not_found(e) => return Ok(false)
+        Err(e) => return Err(e.to_string())
+      }
+      if current != token { return Ok(false) }
+      let state = list_reconciled_state(w, endpoint, state_dir)?
+      let mut watch = false
+      for inst in state.instances {
+        if inst.scope_id != scope_id { continue }
+        match inst.compose {
+          Some(c) => {
+            if c.restart != "no" || (foreground && inst.status == "running") { watch = true }
+            let failed = inst.exit_code.unwrap_or(0) != 0
+            let should_restart = inst.status == "exited" &&
+            (c.restart == "always" || c.restart == "unless-stopped" || (c.restart == "on-failure" && failed))
+            if should_restart {
+              let restarted = start_existing_instance(w, endpoint, state_dir, inst.id)?
+              publish_compose_route(w, endpoint, restarted)?
+            }
+          }
+          None => ()
+        }
+      }
+      Ok(watch)
+    })?
+    if !active.unwrap_or(true) { return Ok(0) }
+    let _ = os::wait_terminated(w, 1000)
+  }
+  if foreground {
+    with_state_lock(w, lock_dir, fn() {
+      match fs::read_to_string(w, marker) {
+        Ok(value) if value == token => {
+          let state = load_state(w, state_dir)?
+          for inst in state.instances {
+            if inst.scope_id == scope_id {
+              let _ = stop_existing_instance(w, endpoint, state_dir, inst.id, false)?
+            }
+          }
+          clear_supervisor(w, marker)
+        }
+        _ => Ok(())
+      }
+    })?
+  }
+  Ok(0)
+}
+
+fn clear_supervisor(w : World, marker : String) -> Result[Unit, String] {
+  match fs::remove_file(w, marker) {
+    Ok(_) => Ok(())
+    Err(e) if ioerr::is_not_found(e) => Ok(())
+    Err(e) => Err(e.to_string())
+  }
+}
+
+fn launch_compose_supervisor(w : World, endpoint : Endpoint, state_dir : String, scope_id : String, token : String) -> Result[Unit, String] {
+  let args = [io(os::current_exe(w))?, "--state-dir", state_dir]
+  match endpoint {
+    Endpoint::Linux(socket) => { args.push("--dom0-sock"); args.push(socket) }
+    Endpoint::Carrier(lock, socket) => {
+      args.push("--carrier-sock")
+      args.push(socket)
+      args.push("--carrier-lock")
+      args.push(lock)
+    }
+  }
+  args.push("_compose-supervisor")
+  args.push(scope_id)
+  args.push(token)
+  let options = proc::SpawnOptions::{ ..proc::spawn_options(),
+    stdin: proc::Stdio::Null, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null,
+  }
+  let _ = io(proc::spawn_detached(w, args, options))?
+  Ok(())
+}
+
+fn cmd_compose(
+  w : World, endpoint : Endpoint, state_dir : String, registry : String, argv : Array[String], down : Bool,
+) -> Result[Int, String] {
+  let args = compose_args(argv, down)?
+  if down {
+    let scope_id = project_scope(w, state_dir, compose_project(w, args)?)?
+    let lock_dir = compose_lock_dir(state_dir, scope_id)
+    return with_state_lock(w, lock_dir, fn() {
+      clear_supervisor(w, lock_dir + "/supervisor")?
+      compose_down(w, endpoint, state_dir, scope_id, args.volumes, declared_compose_services(w, args.file))?
+      Ok(0)
+    })
+  }
+  let validation = validate_compose(w, args.file)?
+  if validation.hard_errors.length() > 0 {
+    let errors : Array[String] = []
+    for issue in validation.hard_errors { errors.push(format_issue(issue)) }
+    return Err(errors.join("\n"))
+  }
+  confirm_external_mounts(w, validation, args.allow_external)?
+  let scope_id = project_scope(w, state_dir, compose_project(w, args)?)?
+  let scope_generation = begin_project_scope_generation(w, state_dir, scope_id)?
+  let lock_dir = compose_lock_dir(state_dir, scope_id)
+  let token = io(rand::random_hex(w, 16))?
+  let prepared : Array[PreparedComposeService] = []
+  for service in validation.services {
+    prepared.push(prepare_compose_service(w, endpoint, state_dir, scope_id, scope_generation, service, registry, args.offline)?)
+  }
+  with_state_lock(w, lock_dir, fn() {
+    compose_up(w, endpoint, state_dir, scope_id, scope_generation, args.file, prepared, registry, args.offline)?
+    if !args.detach || compose_needs_supervisor(validation) {
+      io(fs::write_atomic(w, lock_dir + "/supervisor", token.to_bytes()))?
+      if args.detach { launch_compose_supervisor(w, endpoint, state_dir, scope_id, token)? }
+    } else {
+      clear_supervisor(w, lock_dir + "/supervisor")?
+    }
+    Ok(())
+  })?
+  if args.detach { Ok(0) } else { compose_supervise(w, endpoint, state_dir, scope_id, token, true) }
+}
+
+fn compose_needs_supervisor(validation : ComposeValidation) -> Bool {
+  for service in validation.services {
+    if service.restart != "no" { return true }
+  }
+  false
+}

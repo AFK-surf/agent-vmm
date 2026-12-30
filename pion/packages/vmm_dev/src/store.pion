@@ -16,6 +16,7 @@ pub struct CachedImage {
   pub digest_hex : String
   pub extent_id : String
   pub physical_bytes : Int64
+  pub exposed_tcp : Array[String]
   pub entrypoint : Array[String]
   pub cmd : Array[String]
   pub env : Array[String]
@@ -46,7 +47,21 @@ pub struct HostShareSpec {
   pub read_only : Bool
 }
 
+struct ComposeInstance {
+  service : String
+  fingerprint : String
+  restart : String
+  route_port : Option[Int]
+}
+
+pub struct ProjectScopeState {
+  pub scope_id : String
+  pub mut generation : Int64
+  pub mut active : Bool
+}
+
 pub struct InstanceRecord {
+  compose : Option[ComposeInstance]
   pub id : String
   pub name : String
   pub kind : String
@@ -55,6 +70,7 @@ pub struct InstanceRecord {
   pub extent_id : String
   pub physical_bytes : Int64
   pub scope_id : String
+  pub scope_generation : Int64
   pub generation_id : String
   pub overlay_extent : String
   pub internet : Bool
@@ -78,6 +94,7 @@ pub struct DevState {
   pub images : Array[CachedImage]
   pub volumes : Array[StoredVolume]
   pub instances : Array[InstanceRecord]
+  pub scopes : Array[ProjectScopeState]
 }
 
 pub struct RunSpec {
@@ -99,7 +116,7 @@ pub struct RunSpec {
 }
 
 fn empty_state() -> DevState {
-  DevState::{ images: [], volumes: [], instances: [] }
+  DevState::{ images: [], volumes: [], instances: [], scopes: [] }
 }
 
 fn state_file_path(state_dir : String) -> String {
@@ -115,10 +132,16 @@ fn ensure_state_dir(w : World, state_dir : String) -> Result[Unit, String] {
 }
 
 pub fn with_state_lock[T](w : World, state_dir : String, op : () -> Result[T, String]) -> Result[T, String] {
+  required(with_state_lock_for(w, state_dir, 15000L, op)?, "Timed out acquiring developer state lock")
+}
+
+fn with_state_lock_for[T](
+  w : World, state_dir : String, timeout_ms : Int64, op : () -> Result[T, String],
+) -> Result[Option[T], String] {
   ensure_state_dir(w, state_dir)?
   let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, mode: 0x180 }
   let lock = io(fs::open(w, state_dir + "/dev-state.lock", opts))?
-  let deadline = proc::monotonic_ms(w) + 15000L
+  let deadline = proc::monotonic_ms(w) + timeout_ms
   let mut acquired = false
   while !acquired {
     match fs::try_lock_whole(w, lock) {
@@ -126,7 +149,7 @@ pub fn with_state_lock[T](w : World, state_dir : String, op : () -> Result[T, St
       Ok(false) => {
         if proc::monotonic_ms(w) >= deadline {
           let _ = fs::close(w, lock)
-          return Err("Timed out acquiring developer state lock")
+          return Ok(None)
         }
         let _ = os::wait_terminated(w, 25)
       }
@@ -139,7 +162,7 @@ pub fn with_state_lock[T](w : World, state_dir : String, op : () -> Result[T, St
   let res = op()
   let _ = fs::unlock(w, lock)
   let _ = fs::close(w, lock)
-  res
+  Ok(Some(res?))
 }
 
 fn str_arr_field(obj : json::JsonValue, key : String) -> Array[String] {
@@ -205,6 +228,7 @@ fn parse_cached_image(jval : json::JsonValue) -> Result[CachedImage, String] {
     digest_hex: json_text(jval, "digest_hex")?,
     extent_id: json_text(jval, "extent_id")?,
     physical_bytes: required(json::as_int(json_field(jval, "physical_bytes")?), "Invalid physical_bytes")?,
+    exposed_tcp: str_arr_field(jval, "exposed_tcp"),
     entrypoint: str_arr_field(jval, "entrypoint"),
     cmd: str_arr_field(jval, "cmd"),
     env: str_arr_field(jval, "env"),
@@ -220,6 +244,7 @@ fn encode_cached_image(img : CachedImage) -> json::JsonValue {
     json::field("digest_hex", json::JsonValue::JStr(img.digest_hex)),
     json::field("extent_id", json::JsonValue::JStr(img.extent_id)),
     json::field("physical_bytes", json::JsonValue::JInt(img.physical_bytes)),
+    json::field("exposed_tcp", str_array_to_json(img.exposed_tcp)),
     json::field("entrypoint", str_array_to_json(img.entrypoint)),
     json::field("cmd", str_array_to_json(img.cmd)),
     json::field("env", str_array_to_json(img.env)),
@@ -334,8 +359,34 @@ fn parse_ports_field(jval : json::JsonValue, key : String) -> Array[PortForward]
   out
 }
 
+fn parse_compose_instance(jval : json::JsonValue) -> Result[Option[ComposeInstance], String] {
+  match json::obj_get(jval, "compose") {
+    None | Some(json::JsonValue::JNull) => Ok(None)
+    Some(value) => Ok(Some(ComposeInstance::{
+      service: json_text(value, "service")?, fingerprint: json_text(value, "fingerprint")?,
+      restart: json_text(value, "restart")?, route_port: opt_int_field(value, "route_port"),
+    }))
+  }
+}
+
+fn encode_compose_instance(config : Option[ComposeInstance]) -> json::JsonValue {
+  match config {
+    None => json::JsonValue::JNull
+    Some(value) => json::JsonValue::JObj([
+      json::field("service", json::JsonValue::JStr(value.service)),
+      json::field("fingerprint", json::JsonValue::JStr(value.fingerprint)),
+      json::field("restart", json::JsonValue::JStr(value.restart)),
+      json::field("route_port", match value.route_port {
+        Some(port) => json::JsonValue::JInt(port.to_int64())
+        None => json::JsonValue::JNull
+      }),
+    ])
+  }
+}
+
 fn parse_instance(jval : json::JsonValue) -> Result[InstanceRecord, String] {
   Ok(InstanceRecord::{
+    compose: parse_compose_instance(jval)?,
     id: json_text(jval, "id")?,
     name: json_text(jval, "name")?,
     kind: json_text(jval, "kind")?,
@@ -344,6 +395,7 @@ fn parse_instance(jval : json::JsonValue) -> Result[InstanceRecord, String] {
     extent_id: json_text(jval, "extent_id")?,
     physical_bytes: required(json::as_int(json_field(jval, "physical_bytes")?), "Invalid physical_bytes")?,
     scope_id: json_text(jval, "scope_id")?,
+    scope_generation: json::as_int(json::obj_get(jval, "scope_generation").unwrap_or(json::JsonValue::JNull)).unwrap_or(1L),
     generation_id: json_text(jval, "generation_id")?,
     overlay_extent: json_text(jval, "overlay_extent")?,
     internet: json::as_bool(json::obj_get(jval, "internet").unwrap_or(json::JsonValue::JNull)).unwrap_or(false),
@@ -412,12 +464,14 @@ fn encode_instance(inst : InstanceRecord) -> json::JsonValue {
   json::JsonValue::JObj([
     json::field("id", json::JsonValue::JStr(inst.id)),
     json::field("name", json::JsonValue::JStr(inst.name)),
+    json::field("compose", encode_compose_instance(inst.compose)),
     json::field("kind", json::JsonValue::JStr(inst.kind)),
     json::field("image", json::JsonValue::JStr(inst.image)),
     json::field("manifest_digest_hex", json::JsonValue::JStr(inst.manifest_digest_hex)),
     json::field("extent_id", json::JsonValue::JStr(inst.extent_id)),
     json::field("physical_bytes", json::JsonValue::JInt(inst.physical_bytes)),
     json::field("scope_id", json::JsonValue::JStr(inst.scope_id)),
+    json::field("scope_generation", json::JsonValue::JInt(inst.scope_generation)),
     json::field("generation_id", json::JsonValue::JStr(inst.generation_id)),
     json::field("overlay_extent", json::JsonValue::JStr(inst.overlay_extent)),
     json::field("internet", json::JsonValue::JBool(inst.internet)),
@@ -435,6 +489,22 @@ fn encode_instance(inst : InstanceRecord) -> json::JsonValue {
     json::field("exit_code", exit_json),
     json::field("vm_id", json::JsonValue::JStr(inst.vm_id)),
     json::field("owner", json::JsonValue::JStr(inst.owner)),
+  ])
+}
+
+fn parse_project_scope_state(jval : json::JsonValue) -> Result[ProjectScopeState, String] {
+  let scope_id = json_text(jval, "scope_id")?
+  let generation = required(json::as_int(json_field(jval, "generation")?), "Invalid scope generation")?
+  if generation <= 0L { return Err("Invalid scope generation") }
+  let active = json::as_bool(json::obj_get(jval, "active").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+  Ok(ProjectScopeState::{ scope_id, generation, active })
+}
+
+fn encode_project_scope_state(entry : ProjectScopeState) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("scope_id", json::JsonValue::JStr(entry.scope_id)),
+    json::field("generation", json::JsonValue::JInt(entry.generation)),
+    json::field("active", json::JsonValue::JBool(entry.active)),
   ])
 }
 
@@ -470,7 +540,15 @@ pub fn load_state(w : World, state_dir : String) -> Result[DevState, String] {
     }
     None => ()
   }
-  Ok(DevState::{ images, volumes, instances })
+  let scopes : Array[ProjectScopeState] = []
+  match json::obj_get(parsed, "scopes") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => { for item in arr { scopes.push(parse_project_scope_state(item)?) } }
+      None => ()
+    }
+    None => ()
+  }
+  Ok(DevState::{ images, volumes, instances, scopes })
 }
 
 pub fn save_state(w : World, state_dir : String, state : DevState) -> Result[Unit, String] {
@@ -481,15 +559,73 @@ pub fn save_state(w : World, state_dir : String, state : DevState) -> Result[Uni
   for vol in state.volumes { vol_arr.push(encode_stored_volume(vol)) }
   let inst_arr : Array[json::JsonValue] = []
   for inst in state.instances { inst_arr.push(encode_instance(inst)) }
+  let scope_arr : Array[json::JsonValue] = []
+  for entry in state.scopes { scope_arr.push(encode_project_scope_state(entry)) }
   let root = json::JsonValue::JObj([
     json::field("version", json::JsonValue::JInt(1L)),
     json::field("images", json::JsonValue::JArr(img_arr)),
     json::field("volumes", json::JsonValue::JArr(vol_arr)),
     json::field("instances", json::JsonValue::JArr(inst_arr)),
+    json::field("scopes", json::JsonValue::JArr(scope_arr)),
   ])
   let tmp = state_dir + "/dev-state.json.tmp." + io(rand::random_hex(w, 6))?
   io(fs::write_file(w, tmp, json::stringify(root).to_bytes()))?
   io(fs::rename(w, tmp, state_file_path(state_dir)))
+}
+
+fn begin_project_scope_generation(w : World, state_dir : String, scope_id : String) -> Result[Int64, String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    let mut has_instances = false
+    for inst in state.instances {
+      if inst.scope_id == scope_id { has_instances = true; break }
+    }
+    for entry in state.scopes {
+      if entry.scope_id == scope_id {
+        if entry.active && has_instances {
+          return Ok(entry.generation)
+        }
+        entry.generation = entry.generation + 1L
+        entry.active = true
+        save_state(w, state_dir, state)?
+        return Ok(entry.generation)
+      }
+    }
+    let entry = ProjectScopeState::{ scope_id, generation: 1L, active: true }
+    state.scopes.push(entry)
+    save_state(w, state_dir, state)?
+    Ok(entry.generation)
+  })
+}
+
+fn current_project_scope_generation(state : DevState, scope_id : String) -> Int64 {
+  for entry in state.scopes {
+    if entry.scope_id == scope_id { return entry.generation }
+  }
+  for inst in state.instances {
+    if inst.scope_id == scope_id { return inst.scope_generation }
+  }
+  1L
+}
+
+fn deactivate_project_scope(w : World, state_dir : String, scope_id : String) -> Result[Unit, String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    let mut changed = false
+    for entry in state.scopes {
+      if entry.scope_id == scope_id {
+        if entry.active {
+          entry.active = false
+          changed = true
+        }
+        break
+      }
+    }
+    if changed {
+      save_state(w, state_dir, state)?
+    }
+    Ok(())
+  })
 }
 
 pub fn find_instance_index(state : DevState, query : String) -> Option[Int] {
@@ -646,6 +782,7 @@ pub fn resolve_image_unlocked(
     digest_hex: pulled.manifest_digest_hex,
     extent_id: artifact.extent_id,
     physical_bytes: artifact.physical_bytes,
+    exposed_tcp: pulled.defaults.exposed_tcp,
     entrypoint: pulled.defaults.entrypoint,
     cmd: pulled.defaults.cmd,
     env: pulled.defaults.env,
@@ -673,9 +810,9 @@ fn build_volume_json(vol : StoredVolume) -> json::JsonValue {
   ])
 }
 
-fn ensure_volume(w : World, endpoint : Endpoint, state : DevState, name : String, owner : String) -> Result[StoredVolume, String] {
+fn ensure_volume(w : World, endpoint : Endpoint, state : DevState, scope_id : String, name : String, owner : String) -> Result[StoredVolume, String] {
   for v in state.volumes {
-    if v.name == name {
+    if v.name == name && v.scope_id == scope_id {
       if owner == "mcp" && v.owner != "mcp" {
         return Err("Volume '" + name + "' is not owned by MCP")
       }
@@ -684,7 +821,7 @@ fn ensure_volume(w : World, endpoint : Endpoint, state : DevState, name : String
   }
   let vol = StoredVolume::{
     name,
-    scope_id: DEFAULT_SCOPE_ID,
+    scope_id,
     quota_bytes: DEFAULT_VOLUME_QUOTA,
     owner_uid: 0,
     owner_gid: 0,
@@ -714,6 +851,25 @@ fn collect_all_host_shares(state : DevState, extra : Array[HostShareSpec]) -> Ar
     }
   }
   out
+}
+
+fn dev_scope_json(scope_id : String, scope_generation : Int64, internet : Bool) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(scope_id)),
+    json::field("origin", json::JsonValue::JStr("Local")),
+    json::field("generation", json::JsonValue::JInt(scope_generation)),
+    json::field("revision", json::JsonValue::JInt(1L)),
+    json::field("limits", json::JsonValue::JObj([
+      json::field("pids_max", json::JsonValue::JInt(512L)),
+      json::field("disk_quota_bytes", json::JsonValue::JInt(DEFAULT_DISK_QUOTA)),
+      json::field("vcpus", json::JsonValue::JInt(2L)),
+      json::field("boot_ram_mb", json::JsonValue::JInt(512L)),
+      json::field("max_ram_mb", json::JsonValue::JInt(2048L)),
+    ])),
+    json::field("egress_mode", json::JsonValue::JStr(if internet { "PublicInternet" } else { "DenyAll" })),
+    json::field("host_socket_rules", json::JsonValue::JArr([])),
+    json::field("state", json::JsonValue::JStr("Active")),
+  ])
 }
 
 fn build_start_payload(
@@ -775,22 +931,7 @@ fn build_start_payload(
     json::field("log_limit_bytes", json::JsonValue::JInt(DEFAULT_LOG_LIMIT)),
     json::field("env", json::JsonValue::JObj(env_fields)),
   ])
-  let scope_json = json::JsonValue::JObj([
-    json::field("id", json::JsonValue::JStr(inst.scope_id)),
-    json::field("origin", json::JsonValue::JStr("Local")),
-    json::field("generation", json::JsonValue::JInt(1L)),
-    json::field("revision", json::JsonValue::JInt(1L)),
-    json::field("limits", json::JsonValue::JObj([
-      json::field("pids_max", json::JsonValue::JInt(512L)),
-      json::field("disk_quota_bytes", json::JsonValue::JInt(DEFAULT_DISK_QUOTA)),
-      json::field("vcpus", json::JsonValue::JInt(2L)),
-      json::field("boot_ram_mb", json::JsonValue::JInt(512L)),
-      json::field("max_ram_mb", json::JsonValue::JInt(2048L)),
-    ])),
-    json::field("egress_mode", json::JsonValue::JStr(if inst.internet { "PublicInternet" } else { "DenyAll" })),
-    json::field("host_socket_rules", json::JsonValue::JArr([])),
-    json::field("state", json::JsonValue::JStr("Active")),
-  ])
+  let scope_json = dev_scope_json(inst.scope_id, inst.scope_generation, inst.internet)
   let image_json = json::JsonValue::JObj([
     json::field("manifest_digest", int_array_to_json(digest_ints)),
     json::field("extent_id", json::JsonValue::JStr(inst.extent_id)),
@@ -812,7 +953,7 @@ fn remove_instance_by_id(state : DevState, id : String) -> DevState {
   for inst in state.instances {
     if inst.id != id { remaining.push(inst) }
   }
-  DevState::{ images: state.images, volumes: state.volumes, instances: remaining }
+  DevState::{ images: state.images, volumes: state.volumes, instances: remaining, scopes: state.scopes }
 }
 
 pub fn create_and_run_instance(
@@ -824,9 +965,20 @@ pub fn create_and_run_instance(
   if spec.kind != "container" && spec.kind != "machine" {
     return Err("Invalid kind: expected 'container' or 'machine'")
   }
-  // Resolve/pull/stage image outside the global state lock.
   let img = resolve_image_unlocked(w, endpoint, state_dir, spec.image, spec.offline_pull, spec.registry_override)?
+  create_scoped_instance(w, endpoint, state_dir, DEFAULT_SCOPE_ID, 1L, spec, img, None)
+}
 
+fn create_scoped_instance(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  scope_id : String,
+  scope_generation : Int64,
+  spec : RunSpec,
+  img : CachedImage,
+  compose : Option[ComposeInstance],
+) -> Result[InstanceRecord, String] {
   with_state_lock(w, state_dir, fn() {
     let state = load_state(w, state_dir)?
     if spec.name != "" && find_instance_index(state, spec.name).is_some() {
@@ -840,11 +992,11 @@ pub fn create_and_run_instance(
 
     let bound_vols : Array[StoredVolume] = []
     for m in spec.mounts {
-      bound_vols.push(ensure_volume(w, endpoint, state, m.volume_id, spec.owner)?)
+      bound_vols.push(ensure_volume(w, endpoint, state, scope_id, m.volume_id, spec.owner)?)
     }
 
     let key_json = json::JsonValue::JObj([
-      json::field("scope_id", json::JsonValue::JStr(DEFAULT_SCOPE_ID)),
+      json::field("scope_id", json::JsonValue::JStr(scope_id)),
       json::field("sandbox_id", json::JsonValue::JStr(id)),
       json::field("generation_id", json::JsonValue::JStr(generation_id)),
     ])
@@ -868,7 +1020,7 @@ pub fn create_and_run_instance(
 
     let token = io(rand::random_bytes(w, 32))?
     let boot = BootIdentity::{
-      scope_id: DEFAULT_SCOPE_ID,
+      scope_id,
       sandbox_id: id,
       generation_id,
       instance_id: "inst-" + io(rand::random_hex(w, 6))?,
@@ -882,6 +1034,7 @@ pub fn create_and_run_instance(
     }
 
     let inst = InstanceRecord::{
+      compose,
       id,
       name,
       kind: spec.kind,
@@ -889,7 +1042,8 @@ pub fn create_and_run_instance(
       manifest_digest_hex: img.digest_hex,
       extent_id: img.extent_id,
       physical_bytes: img.physical_bytes,
-      scope_id: DEFAULT_SCOPE_ID,
+      scope_id,
+      scope_generation,
       generation_id,
       overlay_extent,
       internet: spec.internet,
@@ -998,7 +1152,7 @@ fn start_instance_locked(
 
   let bound_vols : Array[StoredVolume] = []
   for m in inst.mounts {
-    bound_vols.push(ensure_volume(w, endpoint, state, m.volume_id, inst.owner)?)
+    bound_vols.push(ensure_volume(w, endpoint, state, inst.scope_id, m.volume_id, inst.owner)?)
   }
   if inst.host_shares.length() > 0 {
     set_host_shares(w, endpoint, collect_all_host_shares(state, []))?
@@ -1264,7 +1418,7 @@ pub fn remove_existing_volume_checked(
       }
     }
     discard_volume(w, endpoint, vol.scope_id, vol.name)?
-    let new_state = DevState::{ images: state.images, volumes: remaining, instances: state.instances }
+    let new_state = DevState::{ images: state.images, volumes: remaining, instances: state.instances, scopes: state.scopes }
     save_state(w, state_dir, new_state)?
     Ok(vol.name)
   })

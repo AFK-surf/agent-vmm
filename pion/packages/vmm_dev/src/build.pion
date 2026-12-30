@@ -1,0 +1,183 @@
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+import "rand"
+
+fn exec_options(command : ExecCommand, stdin : Bool, timeout_ms : Int64, max_output_bytes : Int64) -> ExecOptions {
+  ExecOptions::{ command, stdin, tty_rows: 0, tty_cols: 0, use_tty: false, timeout_ms, max_output_bytes }
+}
+
+fn build_exec(
+  w : World, endpoint : Endpoint, boot : BootIdentity, argv : Array[String], env : Array[String],
+  stdin : Option[String], output : (Bytes) -> Result[Unit, String], max_output_bytes : Int64,
+) -> Result[Unit, String] {
+  let command = ExecCommand::{ argv, env, workdir: Some("/workspace"), user: Some("1000:1000") }
+  let opts = exec_options(command, stdin.is_some(), 1800000L, max_output_bytes)
+  let r = stream_exec_input(w, endpoint, boot, opts, Bytes::new(0), stdin, false, ExecSink::Callback(output, fn(bytes) {
+    io(os::stderr_write(w, bytes))
+  }))?
+  if r.exit.code != 0 || r.exit.signal.is_some() || r.timed_out || r.stdout_truncated {
+    return Err("build guest command failed (" + argv[0] + ", exit " + r.exit.code.to_string() + ")")
+  }
+  Ok(())
+}
+
+fn run_guest_build(
+  w : World, endpoint : Endpoint, boot : BootIdentity, temp : String,
+  dockerfile : String, image : String, no_cache : Bool,
+) -> Result[Unit, String] {
+  let diagnostic = fn(bytes : Bytes) { io(os::stderr_write(w, bytes)) }
+  let setup = "umask 077; mkdir -p context home runtime tmp state state-no-cache && tar -xf - -C context"
+  build_exec(w, endpoint, boot, ["/bin/sh", "-ec", setup], [], Some(temp + "/context.tar"), diagnostic, 1048576L)?
+  let state = if no_cache { "/workspace/state-no-cache" } else { "/workspace/state" }
+  let env = [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME=/workspace/home", "USER=user", "XDG_RUNTIME_DIR=/workspace/runtime", "TMPDIR=/workspace/tmp",
+    "BUILDKIT_HOST=unix:///workspace/runtime/buildkit/buildkitd.sock",
+    "BUILDCTL_CONNECT_RETRIES_MAX=50", "ROOTLESSKIT=/usr/bin/rootlesskit --net=host",
+    "BUILDKITD_FLAGS=--root=" + state + " --oci-worker-snapshotter=overlayfs --oci-worker-binary=/usr/bin/buildkit-runc --oci-worker-no-process-sandbox",
+  ]
+  let args = [
+    "/usr/bin/buildctl-daemonless.sh", "build", "--progress=plain", "--frontend", "dockerfile.v0",
+    "--local", "context=/workspace/context", "--local", "dockerfile=/workspace/context", "--opt",
+    "platform=linux/arm64", "--opt", "filename=" + dockerfile, "--output",
+    "type=oci,dest=/workspace/image.tar,name=" + image,
+  ]
+  if no_cache { args.push("--no-cache") }
+  build_exec(w, endpoint, boot, args, env, None, diagnostic, 16777216L)?
+  let outfile = temp + "/image.tar"
+  let options = fs::OpenOptions::{ ..fs::open_options(), create_new: true, write: true, mode: 0x180 }
+  let file = io(fs::open(w, outfile, options))?
+  let result = build_exec(w, endpoint, boot, ["/bin/cat", "/workspace/image.tar"], [], None, fn(bytes) {
+    io(fs::write_all(w, file, bytes))
+  }, 4294967296L)
+  let closed = io(fs::close(w, file))
+  result?
+  closed
+}
+
+fn oci_archive_entry(w : World, archive : String, name : String) -> Result[Bytes, String] {
+  let result = io(proc::output(w, ["tar", "-xOf", archive, name], proc::spawn_options(),
+    proc::OutputOptions::{ ..proc::output_options(), max_bytes: 8388608 }))?
+  if !result.status.success() { return Err("invalid OCI archive: missing " + name) }
+  Ok(result.stdout)
+}
+
+fn read_oci_blob(w : World, archive : String, digest : String) -> Result[(Bytes, String), String] {
+  if !digest.starts_with("sha256:") || digest.length() != 71 { return Err("invalid OCI blob digest") }
+  let hex = str_slice(digest, 7, 71)
+  let _ = hex_to_bytes(hex)?
+  let data = oci_archive_entry(w, archive, "blobs/sha256/" + hex)?
+  let _ = verify_sha256_digest(digest, data, "built image blob")?
+  Ok((data, hex))
+}
+
+fn cache_built_image(w : World, endpoint : Endpoint, state_dir : String, archive : String, tag : String) -> Result[CachedImage, String] {
+  let index = json::parse(oci_archive_entry(w, archive, "index.json")?.to_string())?
+  let manifests = required(json::as_arr(json_field(index, "manifests")?), "invalid OCI index manifests")?
+  let digest = match select_arm64_manifest(manifests) {
+    Ok((d, _)) => d
+    Err(_) if manifests.length() == 1 => json_text(manifests[0], "digest")?
+    Err(e) => return Err(e)
+  }
+  let (manifest, hex) = read_oci_blob(w, archive, digest)?
+  let descriptor = json_field(json::parse(manifest.to_string())?, "config")?
+  let (config, _) = read_oci_blob(w, archive, json_text(descriptor, "digest")?)?
+  let defaults = parse_config_defaults(config)
+  let digest_ints = digest_hex_to_ints(hex)?
+  let artifact = if image_installed(w, endpoint, digest_ints)? {
+    install_image(w, endpoint, digest_ints, "", 0L)?
+  } else {
+    let size = io(fs::stat(w, archive))?.size
+    stage_and_install_oci_tar_file(w, endpoint, digest_ints, archive, size)?
+  }
+  let cached = CachedImage::{
+    canonical: parse_image_ref(tag)?.canonical, reference: tag, digest_hex: hex,
+    extent_id: artifact.extent_id, physical_bytes: artifact.physical_bytes,
+    exposed_tcp: defaults.exposed_tcp, entrypoint: defaults.entrypoint, cmd: defaults.cmd, env: defaults.env,
+    workdir: defaults.workdir, user: defaults.user,
+  }
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    upsert_cached_image(state, cached)
+    save_state(w, state_dir, state)?
+    Ok(cached)
+  })
+}
+
+fn build_scope_id(w : World, state_dir : String, context : String) -> Result[String, String] {
+  ensure_state_dir(w, state_dir)?
+  let canonical = io(fs::canonicalize_existing(w, state_dir))?
+  Ok("build-" + str_slice(sha256_hex((canonical + "\u{0}" + context).to_bytes()), 0, 24))
+}
+
+fn build_archived_context(
+  w : World, endpoint : Endpoint, state_dir : String, scope_id : String, scope_generation : Int64,
+  temp : String, dockerfile : String, tag : String, no_cache : Bool, offline : Bool,
+) -> Result[CachedImage, String] {
+  if offline {
+    return Err("offline mode rejects image builds that require PublicInternet access; omit --offline or use a pre-cached image")
+  }
+  let reference = parse_image_ref(tag)?
+  let scope_json = dev_scope_json(scope_id, scope_generation, !offline)
+  let id = io(rand::random_hex(w, 16))?
+  with_build_guest(w, endpoint, scope_json, !offline, id, fn(boot) {
+    run_guest_build(w, endpoint, boot, temp, dockerfile, reference.canonical, no_cache)
+  })?
+  cache_built_image(w, endpoint, state_dir, temp + "/image.tar", tag)
+}
+
+fn with_build_context[T](w : World, build : ComposeBuild, action : (String, String) -> Result[T, String]) -> Result[T, String] {
+  let temp = io(fs::create_temp_dir(w, fs::temp_dir(w), "vmm-build-"))?
+  let result = match archive_context(w, build, temp) {
+    Ok(dockerfile) => action(temp, dockerfile)
+    Err(e) => Err(e)
+  }
+  cleanup_pull_dir(w, temp)
+  result
+}
+
+fn cmd_build(w : World, endpoint : Endpoint, state_dir : String, args : Array[String]) -> Result[Int, String] {
+  let mut path : Option[String] = None
+  let mut dockerfile : Option[String] = None
+  let mut tag = "vmm-build:latest"
+  let mut no_cache = false
+  let mut offline = false
+  let mut i = 0
+  while i < args.length() {
+    let arg = args[i]
+    match arg {
+      "-f" if i + 1 < args.length() => { i = i + 1; dockerfile = Some(args[i]) }
+      "-t" if i + 1 < args.length() => { i = i + 1; tag = args[i] }
+      "--no-cache" => no_cache = true
+      "--offline" => offline = true
+      _ if !arg.starts_with("-") && path.is_none() => path = Some(arg)
+      _ => return Err("Usage: vmm build [PATH] [-f Dockerfile] [-t tag] [--no-cache] [--offline]")
+    }
+    i = i + 1
+  }
+  let cwd = io(os::cwd(w))?
+  let context = resolve_build_context(w, cwd, path.unwrap_or("."))?
+  let scope_id = build_scope_id(w, state_dir, context)?
+  let name = match dockerfile {
+    None => "Dockerfile"
+    Some(value) => {
+      if value.starts_with("/") || value.starts_with("~/") { value } else {
+        let candidate = cwd + "/" + value
+        match fs::lstat(w, candidate) {
+          Ok(_) => candidate
+          Err(e) if ioerr::is_not_found(e) => value
+          Err(e) => return Err(e.to_string())
+        }
+      }
+    }
+  }
+  let request = ComposeBuild::{ path: context, dockerfile: resolve_build_dockerfile(w, context, name)? }
+  let built = with_build_context(w, request, fn(temp, relative) {
+    build_archived_context(w, endpoint, state_dir, scope_id, 1L, temp, relative, tag, no_cache, offline)
+  })?
+  io_println(w, built.reference + " sha256:" + built.digest_hex)
+  Ok(0)
+}

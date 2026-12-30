@@ -1,0 +1,526 @@
+import "fs"
+
+import "os"
+import "yaml"
+
+pub struct ComposeIssue {
+  pub file : String
+  pub line : Int
+  pub reason : String
+}
+
+pub struct ComposeExternalMount {
+  pub file : String
+  pub line : Int
+  pub host_path : String
+  pub read_only : Bool
+}
+
+pub struct ComposeDependency {
+  pub service : String
+  pub healthy : Bool
+}
+
+pub struct ComposeHealthcheck {
+  pub argv : Array[String]
+  pub interval_ms : Int
+  pub timeout_ms : Int64
+  pub retries : Int
+  pub start_period_ms : Int
+}
+
+pub struct ComposeService {
+  pub name : String
+  pub line : Int
+  pub image : String
+  pub build : Option[ComposeBuild]
+  pub command : Option[Array[String]]
+  pub entrypoint : Option[Array[String]]
+  pub workdir : Option[String]
+  pub environment : Array[(String, String)]
+  pub ports : Array[PortForward]
+  pub route_port : Option[Int]
+  pub mounts : Array[VolumeMountSpec]
+  pub host_shares : Array[HostShareSpec]
+  pub dependencies : Array[ComposeDependency]
+  pub healthcheck : Option[ComposeHealthcheck]
+  pub restart : String
+  pub configuration : String
+}
+
+pub struct ComposeValidation {
+  pub file : String
+  pub directory : String
+  pub hard_errors : Array[ComposeIssue]
+  pub external_mounts : Array[ComposeExternalMount]
+  pub services : Array[ComposeService]
+  pub volumes : Array[String]
+}
+
+fn compose_environment(w : World, value : yaml::YamlValue) -> Result[Array[(String, String)], String] {
+  let environment : Array[(String, String)] = []
+  match value {
+    yaml::YamlValue::Map(_) => {
+      for pair in yaml_fields(value)? { let (key, entry_value) = pair;
+        match entry_value {
+          yaml::YamlValue::Null => match env_lookup(w, key) {
+            Some(v) => environment.push((key, v))
+            None => ()
+          }
+          _ => environment.push((key, yaml_scalar(entry_value)?))
+        }
+      }
+    }
+    _ => {
+      for item in yaml_items(value)? {
+        match parse_env_flag(w, yaml_scalar(item)?)? {
+          Some(pair) => environment.push(pair)
+          None => ()
+        }
+      }
+    }
+  }
+  Ok(environment)
+}
+
+fn compose_dependencies(value : yaml::YamlValue) -> Result[Array[ComposeDependency], String] {
+  let dependencies : Array[ComposeDependency] = []
+  match value {
+    yaml::YamlValue::Map(_) => { for pair in yaml_fields(value)? { let (service, settings) = pair;
+      for pair in yaml_fields(settings)? { let (key, _) = pair;
+        if key != "condition" { return Err("unsupported depends_on setting '" + key + "'") }
+      }
+      let condition = yaml_optional_string(yaml_get(settings, "condition"))?.unwrap_or("service_started")
+      if condition != "service_started" && condition != "service_healthy" {
+        return Err("unsupported depends_on condition '" + condition + "'")
+      }
+      dependencies.push(ComposeDependency::{ service, healthy: condition == "service_healthy" })
+    } }
+    _ => { for item in yaml_items(value)? {
+      dependencies.push(ComposeDependency::{ service: yaml_scalar(item)?, healthy: false })
+    } }
+  }
+  Ok(dependencies)
+}
+
+fn compose_duration(value : yaml::YamlValue, fallback : Int) -> Result[Int, String] {
+  let opt = yaml_optional_string(value)?
+  match opt {
+    None => Ok(fallback)
+    Some(text) => {
+      let data = text.to_bytes()
+      let mut cursor = 0
+      let mut total = 0L
+      while cursor < data.length() {
+        let start = cursor
+        while cursor < data.length() && data[cursor].to_int() >= 48 && data[cursor].to_int() <= 57 {
+          cursor = cursor + 1
+        }
+        if cursor == start || cursor - start > 8 { return Err("invalid duration '" + text + "'") }
+        let count = parse_int_strict(str_slice(text, start, cursor))?.to_int64()
+        let tail = str_slice(text, cursor, data.length())
+        if tail.starts_with("ms") {
+          cursor = cursor + 2
+          total = total + count
+        } else if tail.starts_with("s") {
+          cursor = cursor + 1
+          total = total + count * 1000L
+        } else if tail.starts_with("m") {
+          cursor = cursor + 1
+          total = total + count * 60000L
+        } else if tail.starts_with("h") {
+          cursor = cursor + 1
+          total = total + count * 3600000L
+        } else {
+          return Err("unsupported duration '" + text + "'")
+        }
+      }
+      if total > 2147483647L { return Err("duration is out of range") }
+      Ok(total.to_int())
+    }
+  }
+}
+
+fn compose_healthcheck(value : yaml::YamlValue) -> Result[Option[ComposeHealthcheck], String] {
+  match value {
+    yaml::YamlValue::Null => return Ok(None)
+    _ => ()
+  }
+  for pair in yaml_fields(value)? { let (key, _) = pair;
+    match key {
+      "test" | "interval" | "timeout" | "retries" | "start_period" | "disable" => ()
+      _ => return Err("unsupported healthcheck setting '" + key + "'")
+    }
+  }
+  match yaml_get(value, "disable") {
+    yaml::YamlValue::Bool(true) => return Ok(None)
+    _ => ()
+  }
+  let argv = match yaml_get(value, "test") {
+    yaml::YamlValue::Str(s) => ["/bin/sh", "-c", s]
+    yaml::YamlValue::Seq(items) => {
+      let args : Array[String] = []
+      for item in items { args.push(yaml_scalar(item)?) }
+      if args.length() == 1 && args[0] == "NONE" { return Ok(None) }
+      if args.length() == 2 && args[0] == "CMD-SHELL" {
+        ["/bin/sh", "-c", args[1]]
+      } else if args.length() > 1 && args[0] == "CMD" {
+        slice_args(args, 1)
+      } else {
+        return Err("healthcheck.test expects CMD, CMD-SHELL, or NONE")
+      }
+    }
+    _ => return Err("healthcheck.test is required")
+  }
+  let retries = match yaml_get(value, "retries") {
+    yaml::YamlValue::Null => 3
+    yaml::YamlValue::Int(n) if n > 0L && n <= 2147483647L => n.to_int()
+    _ => return Err("healthcheck.retries must be a positive integer")
+  }
+  let interval_ms = compose_duration(yaml_get(value, "interval"), 30000)?
+  let timeout = compose_duration(yaml_get(value, "timeout"), 30000)?
+  let start_period_ms = compose_duration(yaml_get(value, "start_period"), 0)?
+  if interval_ms <= 0 || timeout <= 0 { return Err("healthcheck interval and timeout must be positive") }
+  Ok(Some(ComposeHealthcheck::{ argv, interval_ms, timeout_ms: timeout.to_int64(), retries, start_period_ms }))
+}
+
+fn compose_label(name : String) -> Bool {
+  let bytes = name.to_bytes()
+  if bytes.length() == 0 || bytes.length() > 63 { return false }
+  for i in 0..<bytes.length() {
+    let c = bytes[i].to_int()
+    if !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57) && !(c == 45 && i > 0 && i + 1 < bytes.length()) {
+      return false
+    }
+  }
+  true
+}
+
+fn compose_build(
+  w : World, source : ComposeSource, node : yaml::YamlValue, start : Int, end : Int,
+  external : Array[ComposeExternalMount],
+) -> Result[Option[ComposeBuild], ComposeIssue] {
+  let value = yaml_get(node, "build")
+  let build_line = source_line(source, "build", start, end)
+  let last = if build_line == start { end } else { service_source_end(source, build_line) }
+  let context_line = source_line(source, "context", build_line, last)
+  let dockerfile_line = source_line(source, "dockerfile", build_line, last)
+  let build = match value {
+    yaml::YamlValue::Null => return Ok(None)
+    yaml::YamlValue::Str(path) => ComposeBuild::{ path, dockerfile: "Dockerfile" }
+    _ => match parse_build_settings(value) {
+      Ok(settings) => settings
+      Err(e) => return Err(compose_error(source, build_line, e))
+    }
+  }
+  let context = match resolve_build_context(w, source.directory, build.path) {
+    Ok(path) => path
+    Err(e) => return Err(compose_error(source, context_line, e))
+  }
+  let dockerfile = match resolve_build_dockerfile(w, context, build.dockerfile) {
+    Ok(path) => path
+    Err(e) => return Err(compose_error(source, dockerfile_line, e))
+  }
+  if !within_project(source.directory, context) {
+    external.push(ComposeExternalMount::{ file: source.file, line: context_line, host_path: context, read_only: true })
+  }
+  Ok(Some(ComposeBuild::{ path: context, dockerfile }))
+}
+
+fn parse_build_settings(value : yaml::YamlValue) -> Result[ComposeBuild, String] {
+  for pair in yaml_fields(value)? {
+    let (key, _) = pair
+    if key != "context" && key != "dockerfile" { return Err("unsupported build setting '" + key + "'") }
+  }
+  Ok(ComposeBuild::{
+    path: yaml_optional_string(yaml_get(value, "context"))?.unwrap_or("."),
+    dockerfile: yaml_optional_string(yaml_get(value, "dockerfile"))?.unwrap_or("Dockerfile"),
+  })
+}
+
+fn compose_port(value : yaml::YamlValue) -> Result[Int, String] {
+  let text = yaml_scalar(value)?
+  let number = if text.ends_with("/tcp") { str_slice(text, 0, text.length() - 4) } else { text }
+  if number.length() > 5 { return Err("invalid TCP port '" + text + "'") }
+  let port = parse_int_strict(number)?
+  if port < 1 || port > 65535 { return Err("port is out of range") }
+  Ok(port)
+}
+
+fn compose_ports(
+  source : ComposeSource,
+  service : yaml::YamlValue,
+  start : Int,
+  end : Int,
+) -> Result[(Array[PortForward], Option[Int]), ComposeIssue] {
+  let ports : Array[PortForward] = []
+  let mut guest_port : Option[Int] = None
+  let expose_line = source_line(source, "expose", start, end)
+  let expose_items = match yaml_items(yaml_get(service, "expose")) {
+    Ok(items) => items
+    Err(e) => return Err(compose_error(source, expose_line, e))
+  }
+  for item in expose_items {
+    let port = match compose_port(item) {
+      Ok(p) => p
+      Err(e) => return Err(compose_error(source, expose_line, e))
+    }
+    match guest_port {
+      None => guest_port = Some(port)
+      Some(existing) if existing == port => ()
+      Some(existing) => return Err(compose_error(
+        source,
+        expose_line,
+        "multiple internal ports (" + existing.to_string() + ", " + port.to_string() + ") are not supported; declare a single internal port",
+      ))
+    }
+  }
+  let ports_line = source_line(source, "ports", start, end)
+  let port_items = match yaml_items(yaml_get(service, "ports")) {
+    Ok(items) => items
+    Err(e) => return Err(compose_error(source, ports_line, e))
+  }
+  for item in port_items {
+    let mut text = match yaml_scalar(item) {
+      Ok(t) => t
+      Err(e) => return Err(compose_error(source, ports_line, e))
+    }
+    if text.ends_with("/tcp") { text = str_slice(text, 0, text.length() - 4) }
+    if !text.contains(":") { text = "127.0.0.1:0:" + text }
+    let port = match parse_port_mapping(text) {
+      Ok(p) => p
+      Err(e) => return Err(compose_error(source, ports_line, e))
+    }
+    match guest_port {
+      None => guest_port = Some(port.guest_port)
+      Some(existing) if existing == port.guest_port => ()
+      Some(existing) => return Err(compose_error(
+        source,
+        ports_line,
+        "multiple internal ports (" + existing.to_string() + ", " + port.guest_port.to_string() + ") are not supported; declare a single internal port",
+      ))
+    }
+    ports.push(port)
+  }
+  Ok((ports, guest_port))
+}
+
+fn service_config(
+  w : World,
+  source : ComposeSource,
+  name : String,
+  node : yaml::YamlValue,
+  line : Int,
+  end : Int,
+  build : Option[ComposeBuild],
+  mounts : Array[VolumeMountSpec],
+  host_shares : Array[HostShareSpec],
+) -> Result[ComposeService, ComposeIssue] {
+  if !compose_label(name) { return Err(compose_error(source, line, "service names must be lowercase DNS labels")) }
+  let image = match yaml_optional_string(yaml_get(node, "image")) {
+    Ok(v) => v.unwrap_or("")
+    Err(e) => return Err(compose_error(source, line, e))
+  }
+  if image == "" && build.is_none() { return Err(compose_error(source, line, "service requires image or build")) }
+  let restart = match yaml_optional_string(yaml_get(node, "restart")) {
+    Ok(v) => v.unwrap_or("no")
+    Err(e) => return Err(compose_error(source, line, e))
+  }
+  if restart != "no" && restart != "always" && restart != "on-failure" && restart != "unless-stopped" {
+    return Err(compose_error(source, line, "unsupported restart policy '" + restart + "'"))
+  }
+  let (ports, route_port) = compose_ports(source, node, line, end)?
+  let command = match yaml_command(yaml_get(node, "command")) {
+    Ok(v) => v
+    Err(e) => return Err(compose_error(source, line, e))
+  }
+  let entrypoint = match yaml_command(yaml_get(node, "entrypoint")) {
+    Ok(v) => v
+    Err(e) => return Err(compose_error(source, line, e))
+  }
+  let workdir = match yaml_optional_string(yaml_get(node, "working_dir")) {
+    Ok(v) => v
+    Err(e) => return Err(compose_error(source, line, e))
+  }
+  let environment = match compose_environment(w, yaml_get(node, "environment")) {
+    Ok(v) => v
+    Err(e) => return Err(compose_error(source, line, e))
+  }
+  let dependencies = match compose_dependencies(yaml_get(node, "depends_on")) {
+    Ok(v) => v
+    Err(e) => return Err(compose_error(source, line, e))
+  }
+  let healthcheck = match compose_healthcheck(yaml_get(node, "healthcheck")) {
+    Ok(v) => v
+    Err(e) => return Err(compose_error(source, line, e))
+  }
+  Ok(ComposeService::{
+    name, line, image, build, ports, route_port, mounts, host_shares, restart,
+    command, entrypoint, workdir, environment, dependencies, healthcheck,
+    configuration: yaml::to_canonical_json(node),
+  })
+}
+
+fn check_service_options(
+  source : ComposeSource, node : yaml::YamlValue, line : Int, end : Int, issues : Array[ComposeIssue],
+) -> Unit {
+  match yaml_fields(node) {
+    Ok(fields) => { for pair in fields { let (key, value) = pair;
+      let reason = match key {
+        "image" | "build" | "command" | "entrypoint" | "environment" | "ports" | "expose" |
+        "volumes" | "working_dir" | "depends_on" | "healthcheck" | "restart" => ""
+        "privileged" => match value {
+          yaml::YamlValue::Bool(false) => ""
+          _ => "privileged containers are forbidden"
+        }
+        "network_mode" => "network_mode is unsupported, including host networking"
+        _ => if key.starts_with("x-") { "" } else { "unsupported service option '" + key + "'" }
+      }
+      if reason != "" { issues.push(compose_error(source, source_line(source, key, line, end), reason)) }
+    } }
+    Err(e) => issues.push(compose_error(source, line, e))
+  }
+}
+
+fn compose_order(
+  source : ComposeSource,
+  services : Array[ComposeService],
+  issues : Array[ComposeIssue],
+) -> Array[ComposeService] {
+  let by_name : Map[String, ComposeService] = Map::new()
+  for service in services { by_name.set(service.name, service) }
+  for service in services {
+    for dependency in service.dependencies {
+      let reason = match by_name.get(dependency.service) {
+        None => "undefined dependency '" + dependency.service + "'"
+        Some(target) if dependency.healthy && target.healthcheck.is_none() => "service_healthy requires a healthcheck on '" + dependency.service + "'"
+        _ => ""
+      }
+      if reason != "" { issues.push(compose_error(source, service.line, reason)) }
+    }
+  }
+  if issues.length() > 0 { return [] }
+  let result : Array[ComposeService] = []
+  let emitted : Map[String, Bool] = Map::new()
+  while result.length() < services.length() {
+    let before = result.length()
+    for service in services {
+      if emitted.get(service.name).is_some() { continue }
+      let mut ready = true
+      for dependency in service.dependencies {
+        if emitted.get(dependency.service).is_none() { ready = false }
+      }
+      if ready {
+        result.push(service)
+        emitted.set(service.name, true)
+      }
+    }
+    if before == result.length() {
+      for service in services {
+        if emitted.get(service.name).is_none() {
+          issues.push(compose_error(source, service.line, "depends_on cycle prevents starting '" + service.name + "'"))
+          break
+        }
+      }
+      return []
+    }
+  }
+  result
+}
+
+fn compose_directory(w : World, file : String) -> Result[String, String] {
+  let slash = rfind_char(file, "/")
+  let parent = if slash < 0 { "." } else if slash == 0 { "/" } else { str_slice(file, 0, slash) }
+  io(fs::canonicalize_existing(w, parent))
+}
+
+pub fn validate_compose(w : World, file : String) -> Result[ComposeValidation, String] {
+  let directory = compose_directory(w, file)?
+  let text = io(fs::read_to_string(w, file))?
+  let source = ComposeSource::{ file, directory, lines: text.split("\n") }
+  let hard_errors : Array[ComposeIssue] = []
+  let external_mounts : Array[ComposeExternalMount] = []
+  let volumes : Array[String] = []
+  let mut result = ComposeValidation::{ file, directory, hard_errors, external_mounts, volumes, services: [] }
+  let root = match yaml::parse(text) {
+    Ok(node) => node
+    Err(error) => {
+      hard_errors.push(compose_error(source, if error.line > 0 { error.line } else { 1 }, error.message))
+      return Ok(result)
+    }
+  }
+  let root_fields = match yaml_fields(root) {
+    Ok(fields) => fields
+    Err(error) => {
+      hard_errors.push(compose_error(source, 1, error))
+      return Ok(result)
+    }
+  }
+  for pair in root_fields { let (key, _) = pair;
+    if key != "services" && key != "volumes" && key != "version" && key != "name" && !key.starts_with("x-") {
+      hard_errors.push(compose_error(source, source_line(source, key, 1, source.lines.length()), "unsupported Compose option '" + key + "'"))
+    }
+  }
+  let volume_start = source_line(source, "volumes", 1, source.lines.length())
+  let volume_end = service_source_end(source, volume_start)
+  match yaml_get(root, "volumes") {
+    yaml::YamlValue::Null => ()
+    value => match yaml_fields(value) {
+      Ok(fields) => { for pair in fields { let (name, settings) = pair;
+        let line = service_declaration_line(source, name, volume_start, volume_end)
+        if !valid_compose_volume(name) {
+          hard_errors.push(compose_error(source, line, "invalid named volume '" + name + "'"))
+          continue
+        }
+        match settings {
+          yaml::YamlValue::Null => volumes.push(name)
+          yaml::YamlValue::Map(entries) if entries.length() == 0 => volumes.push(name)
+          _ => hard_errors.push(compose_error(source, line, "only project-owned named volumes are supported"))
+        }
+      } }
+      Err(e) => hard_errors.push(compose_error(source, 1, e))
+    }
+  }
+  let services : Array[ComposeService] = []
+  let first_line = source_line(source, "services", 1, source.lines.length())
+  let services_end = service_source_end(source, first_line)
+  let declarations = match yaml_fields(yaml_get(root, "services")) {
+    Ok(fields) => fields
+    Err(_) => {
+      hard_errors.push(compose_error(source, first_line, "services must be a mapping"))
+      return Ok(result)
+    }
+  }
+  if declarations.length() == 0 { hard_errors.push(compose_error(source, first_line, "services must contain at least one service")) }
+  for pair in declarations { let (name, node) = pair;
+    let line = service_declaration_line(source, name, first_line, services_end)
+    let end = if line == first_line { services_end } else { service_source_end(source, line) }
+    check_service_options(source, node, line, end, hard_errors)
+    let mounts : Array[VolumeMountSpec] = []
+    let host_shares : Array[HostShareSpec] = []
+    let mut mount_line = source_line(source, "volumes", line, end)
+    match yaml_items(yaml_get(node, "volumes")) {
+      Ok(items) => { for item in items {
+        match yaml_scalar(item) {
+          Ok(text) => mount_line = matching_mount_line(source, text, mount_line, end)
+          Err(_) => ()
+        }
+        match parse_compose_mount(w, source, item, volumes, mounts, host_shares, external_mounts, mount_line) {
+          Ok(_) => ()
+          Err(e) => hard_errors.push(e)
+        }
+      } }
+      Err(e) => hard_errors.push(compose_error(source, line, e))
+    }
+    let build = match compose_build(w, source, node, line, end, external_mounts) {
+      Ok(build) => build
+      Err(e) => { hard_errors.push(e); continue }
+    }
+    match service_config(w, source, name, node, line, end, build, mounts, host_shares) {
+      Ok(service) => services.push(service)
+      Err(e) => hard_errors.push(e)
+    }
+  }
+  result = ComposeValidation::{ ..result, services: compose_order(source, services, hard_errors) }
+  Ok(result)
+}

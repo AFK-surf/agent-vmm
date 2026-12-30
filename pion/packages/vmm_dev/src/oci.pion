@@ -11,6 +11,7 @@ pub struct ImageRef {
 }
 
 pub struct ImageConfigDefaults {
+  pub exposed_tcp : Array[String]
   pub entrypoint : Array[String]
   pub cmd : Array[String]
   pub env : Array[String]
@@ -317,7 +318,7 @@ fn json_str_list(obj : json::JsonValue, key : String) -> Array[String] {
 }
 
 fn parse_config_defaults(config_bytes : Bytes) -> ImageConfigDefaults {
-  let empty = ImageConfigDefaults::{ entrypoint: [], cmd: [], env: [], workdir: "", user: "" }
+  let empty = ImageConfigDefaults::{ exposed_tcp: [], entrypoint: [], cmd: [], env: [], workdir: "", user: "" }
   let parsed = match json::parse(config_bytes.to_string()) {
     Ok(v) => v
     Err(_) => return empty
@@ -326,7 +327,15 @@ fn parse_config_defaults(config_bytes : Bytes) -> ImageConfigDefaults {
     Some(v) => v
     None => return empty
   }
+  let exposed_tcp : Array[String] = []
+  match json::obj_get(cfg, "ExposedPorts") {
+    Some(json::JsonValue::JObj(fields)) => { for field in fields {
+      if field.key.ends_with("/tcp") { exposed_tcp.push(field.key) }
+    } }
+    _ => ()
+  }
   ImageConfigDefaults::{
+    exposed_tcp,
     entrypoint: json_str_list(cfg, "Entrypoint"),
     cmd: json_str_list(cfg, "Cmd"),
     env: json_str_list(cfg, "Env"),

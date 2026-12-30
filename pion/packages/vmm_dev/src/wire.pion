@@ -22,6 +22,7 @@ pub fn is_dom0_precreate_rejection(err : String) -> Bool {
 pub enum ExecSink {
   Stdio
   Collect(Array[Bytes], Array[Bytes])
+  Callback((Bytes) -> Result[Unit, String], (Bytes) -> Result[Unit, String])
 }
 
 fn fd_write_all(fd : Int, data : Bytes) -> Result[Unit, String] {
@@ -894,6 +895,19 @@ pub fn stream_exec(
   interactive : Bool,
   sink : ExecSink,
 ) -> Result[ExecResult, String] {
+  stream_exec_input(w, endpoint, boot, opts, stdin_data, None, interactive, sink)
+}
+
+fn stream_exec_input(
+  w : World,
+  endpoint : Endpoint,
+  boot : BootIdentity,
+  opts : ExecOptions,
+  stdin_data : Bytes,
+  stdin_path : Option[String],
+  interactive : Bool,
+  sink : ExecSink,
+) -> Result[ExecResult, String] {
   let tty_json = if opts.use_tty {
     json::JsonValue::JObj([
       json::field("rows", json::JsonValue::JInt(opts.tty_rows.to_int64())),
@@ -924,7 +938,7 @@ pub fn stream_exec(
 
   let handshake_ms = if opts.timeout_ms > 0L && opts.timeout_ms < 30000L { opts.timeout_ms } else { 30000L }
   let fd = open_dom0_fd(w, endpoint, handshake_ms)?
-  let res = run_stream_exec(w, fd, req, opts, stdin_data, interactive, sink, handshake_ms)
+  let res = run_stream_exec(w, fd, req, opts, stdin_data, stdin_path, interactive, sink, handshake_ms)
   unsafe { vmm_dial_local_close(fd.to_int64()) }
   res
 }
@@ -935,6 +949,7 @@ fn run_stream_exec(
   req : String,
   opts : ExecOptions,
   stdin_data : Bytes,
+  stdin_path : Option[String],
   interactive : Bool,
   sink : ExecSink,
   handshake_ms : Int64,
@@ -969,7 +984,7 @@ fn run_stream_exec(
       Err(_) => ()
     }
   }
-  let result = run_exec_pump(w, fd, opts, stdin_data, interactive, sink)
+  let result = run_exec_pump(w, fd, opts, stdin_data, stdin_path, interactive, sink)
   if raw_active { let _ = term::restore(w, 0) }
   result
 }
@@ -982,6 +997,7 @@ fn exec_writer_loop(
   init_rows : Int,
   init_cols : Int,
   stdin_imm : ImmBytes,
+  stdin_path : Option[String],
   interactive : Bool,
   stop_flag : AtomicInt,
   kill_flag : AtomicInt,
@@ -1036,6 +1052,15 @@ fn exec_writer_loop(
     return Ok(())
   }
 
+  match stdin_path {
+    Some(path) => {
+      let file = io(fs::open_read_nofollow(w, path))?
+      let result = exec_file_input(w, fd, file, stop_flag, kill_flag, kill_sent)
+      let _ = fs::close(w, file)
+      return result
+    }
+    None => ()
+  }
   let stdin_data = stdin_imm.to_bytes()
   let mut off = 0
   while off < stdin_data.length() {
@@ -1060,11 +1085,80 @@ fn exec_writer_loop(
   Ok(())
 }
 
+fn exec_file_input(
+  w : World, fd : Int, file : fs::File, stop_flag : AtomicInt, kill_flag : AtomicInt, kill_sent : AtomicInt,
+) -> Result[Unit, String] {
+  while stop_flag.load() == 0 {
+    if kill_flag.load() != 0 {
+      kill_sent.store(1)
+      let _ = fd_write_len_frame(fd, encode_client_signal(GuestSignal::Kill), MAX_GUEST_FRAME)
+      return Ok(())
+    }
+    match io(fs::read(w, file, MAX_GUEST_CHUNK))? {
+      fs::ReadChunk::Data(chunk) => fd_write_len_frame(fd, encode_client_data(chunk)?, MAX_GUEST_FRAME)?,
+      fs::ReadChunk::Eof => return fd_write_len_frame(fd, encode_client_end(), MAX_GUEST_FRAME),
+    }
+  }
+  Ok(())
+}
+
+fn settle_build(w : World, endpoint : Endpoint, id : String) -> Result[Unit, String] {
+  let request = json::JsonValue::JObj([json::field("SettleBuild", json::JsonValue::JStr(id))])
+  let _ = dom0_call_timeout(w, endpoint, json::stringify(request), 120000L)?
+  Ok(())
+}
+
+fn with_build_guest[T](
+  w : World, endpoint : Endpoint, scope_json : json::JsonValue, internet : Bool, id : String, operation : (BootIdentity) -> Result[T, String],
+) -> Result[T, String] {
+  if !internet {
+    return Err("offline mode rejects BuildKit build because building requires PublicInternet egress")
+  }
+  let conn = open_dom0_conn(w, endpoint)?
+  let egress = if internet { "PublicInternet" } else { "DenyAll" }
+  let fields = [
+    scope_json, json::JsonValue::JStr(egress),
+    json::JsonValue::JInt(DEFAULT_DISK_QUOTA), json::JsonValue::JStr(id),
+  ]
+  let request = json::JsonValue::JObj([json::field("AcquireBuild", json::JsonValue::JArr(fields))])
+  let acquired = dom0_call_on(w, conn, json::stringify(request), 120000L)
+  let (output, closed) = match acquired {
+    Ok(value) => {
+      let output = match parse_boot(value) {
+        Ok(boot) => operation(boot)
+        Err(e) => Err(e)
+      }
+      let close_byte = Bytes::new(1)
+      close_byte[0] = 1.to_byte()
+      let release = io(dial::local_write_all(w, conn, close_byte))
+      let closed = match release {
+        Ok(_) => match read_json_frame(w, conn, DOM0_FRAME_LIMIT, 120000L) {
+          Ok(reply) => match unwrap_dom0_reply(reply) {
+            Ok(json::JsonValue::JNull) => Ok(())
+            Ok(_) => Err("Invalid build lease close response")
+            Err(e) => Err(e)
+          }
+          Err(e) => Err(e)
+        }
+        Err(e) => Err(e)
+      }
+      (output, closed)
+    }
+    Err(e) => (Err(e), Err(e))
+  }
+  dial::local_close(w, conn)
+  if closed.is_err() { let _ = settle_build(w, endpoint, id) }
+  let value = output?
+  closed?
+  Ok(value)
+}
+
 fn run_exec_pump(
   w : World,
   fd : Int,
   opts : ExecOptions,
   stdin_data : Bytes,
+  stdin_path : Option[String],
   interactive : Bool,
   sink : ExecSink,
 ) -> Result[ExecResult, String] {
@@ -1086,6 +1180,7 @@ fn run_exec_pump(
   let use_stdio = match sink {
     ExecSink::Stdio => true
     ExecSink::Collect(_, _) => false
+    ExecSink::Callback(_, _) => false
   }
 
   // Dedicated stdio writer uses POLLOUT + <=4096B writes so it never hangs on an unread pipe.
@@ -1115,7 +1210,7 @@ fn run_exec_pump(
   }
 
   let writer = match thread::start(fn() {
-    match exec_writer_loop(w, fd, use_stdin, use_tty, init_rows, init_cols, stdin_imm, interactive, stop_flag, kill_flag, kill_sent) {
+    match exec_writer_loop(w, fd, use_stdin, use_tty, init_rows, init_cols, stdin_imm, stdin_path, interactive, stop_flag, kill_flag, kill_sent) {
       Ok(_) => ()
       Err(e) => {
         if stop_flag.load() == 0 {
@@ -1236,6 +1331,12 @@ fn run_exec_pump(
                 }
               }
               ExecSink::Collect(out_arr, _) => out_arr.push(b)
+              ExecSink::Callback(on_out, _) => {
+                match on_out(b) {
+                  Ok(_) => ()
+                  Err(e) => { outcome = Err(e); break }
+                }
+              }
             }
           }
           Ok(ServerFrame::Stderr(b)) => {
@@ -1247,6 +1348,12 @@ fn run_exec_pump(
                 }
               }
               ExecSink::Collect(_, err_arr) => err_arr.push(b)
+              ExecSink::Callback(_, on_err) => {
+                match on_err(b) {
+                  Ok(_) => ()
+                  Err(e) => { outcome = Err(e); break }
+                }
+              }
             }
           }
           Ok(ServerFrame::Data(b)) => {
@@ -1258,6 +1365,12 @@ fn run_exec_pump(
                 }
               }
               ExecSink::Collect(out_arr, _) => out_arr.push(b)
+              ExecSink::Callback(on_out, _) => {
+                match on_out(b) {
+                  Ok(_) => ()
+                  Err(e) => { outcome = Err(e); break }
+                }
+              }
             }
           }
           Ok(ServerFrame::Keepalive) | Ok(ServerFrame::Log(_)) => ()
@@ -1403,4 +1516,30 @@ fn run_stream_logs(
     }
   }
   Ok(LogsEnd::{ next_cursor: 0UL, ended: false })
+}
+
+fn project_service_fields(scope_id : String, scope_generation : Int64, name : String) -> Array[json::JsonField] {
+  [
+    json::field("project_scope", json::JsonValue::JStr(scope_id)),
+    json::field("scope_generation", json::JsonValue::JInt(scope_generation)),
+    json::field("service_name", json::JsonValue::JStr(name)),
+  ]
+}
+
+fn set_project_service(w : World, endpoint : Endpoint, boot : BootIdentity, scope_generation : Int64, name : String, port : Int) -> Result[String, String] {
+  let fields = project_service_fields(boot.scope_id, scope_generation, name)
+  fields.push(json::field("sandbox_id", json::JsonValue::JStr(boot.sandbox_id)))
+  fields.push(json::field("guest_port", json::JsonValue::JInt(port.to_int64())))
+  let request = json::JsonValue::JObj([json::field("SetProjectService", json::JsonValue::JObj(fields))])
+  let response = dom0_call(w, endpoint, json::stringify(request))?
+  required(json::as_str(response), "Invalid SetProjectService response")
+}
+
+fn remove_project_service(w : World, endpoint : Endpoint, scope_id : String, scope_generation : Int64, name : String) -> Result[Unit, String] {
+  let fields = project_service_fields(scope_id, scope_generation, name)
+  let request = json::JsonValue::JObj([json::field("RemoveProjectService", json::JsonValue::JObj(fields))])
+  match dom0_call(w, endpoint, json::stringify(request))? {
+    json::JsonValue::JNull => Ok(())
+    _ => Err("Invalid RemoveProjectService response")
+  }
 }

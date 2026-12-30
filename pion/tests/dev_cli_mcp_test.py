@@ -310,6 +310,19 @@ class MockDom0(socketserver.ThreadingUnixStreamServer):
         self.exec_truncated = False
         self.log_dropped = 0
         self.cp_files = {}
+        self.project_routes = {}
+        self.project_route_updates = []
+        self.project_route_removals = []
+        self.build_acquires = []
+        self.build_closes = []
+        self.build_settles = []
+        self.drop_build_acquire_reply = False
+        self.drop_build_close_reply = False
+        self.check_build_project_lock = None
+        self.build_contexts = []
+        self.build_archive = None
+        self.health_attempts = []
+        self.events = []
         self.error = None
         self.lock = None
         if carrier:
@@ -401,6 +414,65 @@ class MockDom0Handler(socketserver.BaseRequestHandler):
                 return
 
             if isinstance(req, dict):
+                if "SetProjectService" in req:
+                    service = req["SetProjectService"]
+                    assert set(service) == {
+                        "project_scope", "scope_generation", "service_name", "sandbox_id", "guest_port"
+                    }
+                    assert any(
+                        e["boot"]["sandbox"]["scope_id"] == service["project_scope"]
+                        and e["boot"]["sandbox"]["sandbox_id"] == service["sandbox_id"]
+                        for e in srv.live
+                    )
+                    route = (service["project_scope"], service["service_name"])
+                    vip = srv.project_routes.get(route)
+                    if vip is None:
+                        vip = f"100.127.253.{len(srv.project_routes) + 1}"
+                        srv.project_routes[route] = vip
+                    srv.project_route_updates.append((service, vip))
+                    send_json_frame(conn, {"Ok": vip})
+                    return
+
+                if "RemoveProjectService" in req:
+                    service = req["RemoveProjectService"]
+                    assert set(service) == {"project_scope", "scope_generation", "service_name"}
+                    srv.project_route_removals.append(service)
+                    srv.project_routes.pop((service["project_scope"], service["service_name"]), None)
+                    send_json_frame(conn, {"Ok": None})
+                    return
+
+                if "AcquireBuild" in req:
+                    scope, network, quota, lease = req["AcquireBuild"]
+                    assert network == "PublicInternet" and quota == scope["limits"]["disk_quota_bytes"]
+                    assert len(lease) == 32
+                    srv.build_acquires.append((scope, lease))
+                    if srv.check_build_project_lock is not None:
+                        for path in srv.check_build_project_lock.glob("*/dev-state.lock"):
+                            with path.open("rb") as lock:
+                                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if srv.drop_build_acquire_reply:
+                        return
+                    boot = {
+                        "sandbox": {
+                            "scope_id": scope["id"], "sandbox_id": "builder", "generation_id": "gen-1"
+                        },
+                        "instance_id": lease,
+                        "boot_token_hash": [0] * 32,
+                    }
+                    send_json_frame(conn, {"Ok": boot})
+                    assert read_exact(conn, 1) == b"\x01"
+                    srv.build_closes.append(lease)
+                    if not srv.drop_build_close_reply:
+                        send_json_frame(conn, {"Ok": None})
+                    return
+
+                if "SettleBuild" in req:
+                    lease = req["SettleBuild"]
+                    assert lease in {item[1] for item in srv.build_acquires}
+                    srv.build_settles.append(lease)
+                    send_json_frame(conn, {"Ok": None})
+                    return
+
                 if "InspectExit" in req:
                     if srv.fail_inspect_exit:
                         send_json_frame(conn, {"Err": "Interrupted"})
@@ -524,6 +596,7 @@ class MockDom0Handler(socketserver.BaseRequestHandler):
                         return
                     srv.starts.append(start)
                     srv.known_boots.add(start["boot"]["instance_id"])
+                    srv.events.append(("start", start["definition"]["key"]["sandbox_id"]))
                     vm_id = f"l4h-{len(srv.starts)}"
                     srv.live.append(
                         {"boot": start["boot"], "l4h_vm_id": vm_id, "quiesced": False, "state": "verified"}
@@ -657,6 +730,24 @@ class MockDom0Handler(socketserver.BaseRequestHandler):
                         send_len_bytes(conn, pc_done_exec(0))
                         return
 
+                    if argv[0] == "check-db":
+                        srv.events.append(("health", req["StreamExec"]["boot"]["sandbox"]["sandbox_id"]))
+                        srv.health_attempts.append(argv)
+                        send_len_bytes(conn, pc_done_exec(1 if len(srv.health_attempts) == 1 else 0))
+                        return
+
+                    if req["StreamExec"]["boot"]["sandbox"]["sandbox_id"] == "builder":
+                        if argv[:2] == ["/bin/sh", "-ec"]:
+                            srv.build_contexts.append(bytes(stdin_buf))
+                        elif argv == ["/bin/cat", "/workspace/image.tar"]:
+                            assert srv.build_archive is not None
+                            send_len_bytes(conn, pc_stdout(srv.build_archive))
+                        else:
+                            assert argv[:2] == ["/usr/bin/buildctl-daemonless.sh", "build"]
+                            assert "context=/workspace/context" in argv
+                        send_len_bytes(conn, pc_done_exec(0))
+                        return
+
                     if argv[:3] == ["/bin/sh", "-c", 'cat > "$1"']:
                         srv.cp_files[argv[4]] = bytes(stdin_buf)
                         send_len_bytes(conn, pc_done_exec(0))
@@ -693,7 +784,7 @@ class DevCliMcpTest(unittest.TestCase):
         self.state_dir = self.root / "state"
         self.state_dir.mkdir()
 
-    def run_vmm(self, *args, dom0: MockDom0, registry: MockOciRegistry = None, env_extra=None, stdin_text=None, succeeds=True):
+    def run_vmm(self, *args, dom0: MockDom0, registry: MockOciRegistry = None, env_extra=None, stdin_text=None, succeeds=True, cwd=None):
         cmd = [VMM_BIN, "--state-dir", str(self.state_dir)]
         if dom0.carrier:
             cmd += ["--carrier-sock", str(dom0.sock_path), "--carrier-lock", str(self.root / "carrier.lock")]
@@ -712,11 +803,419 @@ class DevCliMcpTest(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            cwd=cwd,
             timeout=15,
         )
         if succeeds is not None:
             self.assertEqual(res.returncode == 0, succeeds, f"stdout={res.stdout}\nstderr={res.stderr}")
         return res
+
+    def test_compose_validation_hard_errors_and_cycle(self):
+        dom0 = MockDom0(self.root)
+        self.addCleanup(dom0.close)
+        file = self.root / "compose.yaml"
+        for spec, reason in [
+            ("privileged: true", "privileged containers"),
+            ("network_mode: host", "host networking"),
+            ("volumes: [/var/run/docker.sock:/run/docker.sock]", "mounting docker.sock"),
+        ]:
+            with self.subTest(spec=spec):
+                file.write_text(f"services:\n  app:\n    image: alpine\n    {spec}\n")
+                result = self.run_vmm("up", "-f", str(file), "--allow-external-paths", "-d", dom0=dom0, succeeds=False)
+                self.assertIn(f"{file}:4:", result.stderr)
+                self.assertIn(reason, result.stderr)
+        file.write_text(
+            "services:\n  app: {image: alpine, depends_on: [db]}\n"
+            "  db: {image: alpine, depends_on: [app]}\n"
+        )
+        self.assertIn("depends_on cycle", self.run_vmm("up", "-f", str(file), "-d", dom0=dom0, succeeds=False).stderr)
+        self.assertEqual(dom0.starts, [])
+
+    def test_compose_mounts_health_idempotence_and_down(self):
+        dom0 = MockDom0(self.root, carrier=True)
+        registry = MockOciRegistry()
+        self.addCleanup(dom0.close)
+        self.addCleanup(registry.close)
+        directory = self.root / "project"
+        directory.mkdir()
+        (directory / "src").mkdir()
+        (self.root / "shared").mkdir()
+        (directory / "external").symlink_to(self.root / "shared")
+        file = directory / "compose.yaml"
+        config = """services:
+  app:
+    image: postgres:17
+    command: [serve]
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./src:/src
+  db:
+    image: postgres:17
+    expose: [5432]
+    volumes:
+      - db-data:/data
+      - ./external:/shared:ro
+    healthcheck:
+      test: [CMD, check-db]
+      interval: 1ms
+volumes:
+  db-data:
+"""
+        file.write_text(config)
+        opts = ("-f", str(file), "-p", "test")
+        run = lambda *args, **kw: self.run_vmm(*args, dom0=dom0, registry=registry, **kw)
+        denied = run("up", *opts, "-d", succeeds=False)
+        self.assertIn(f"{file}:15:", denied.stderr)
+        self.assertIn(str(self.root / "shared"), denied.stderr)
+        self.assertIn("read-only", denied.stderr)
+        self.assertIn("--allow-external-paths", denied.stderr)
+        self.assertEqual(dom0.starts, [])
+        self.assertEqual(dom0.host_shares, [])
+
+        allowed = ("up", *opts, "--allow-external-paths", "-d")
+        run(*allowed)
+        db, app = dom0.starts
+        self.assertEqual(db["scope"], app["scope"])
+        self.assertEqual([e[0] for e in dom0.events], ["start", "health", "health", "start"])
+        self.assertEqual(db["definition"]["host_shares"][0]["read_only"], True)
+        self.assertEqual(app["definition"]["host_shares"][0]["guest_path"], "/src")
+        self.assertCountEqual(dom0.host_shares[-1].values(), [str(directory / "src"), str(self.root / "shared")])
+        self.assertEqual(dom0.project_route_updates[-1][0]["guest_port"], 5432)
+        self.assertEqual(dom0.project_route_updates[-1][1], "100.127.253.1")
+        run(*allowed)
+        self.assertEqual(len(dom0.starts), 2)
+
+        file.write_text(config.replace("    expose: [5432]", "    expose: [5432]\n    command: [postgres]"))
+        run(*allowed)
+        self.assertEqual(len(dom0.starts), 3)
+        self.assertEqual(len(dom0.live), 2)
+        self.assertEqual(dom0.project_route_updates[-1][1], "100.127.253.1")
+        self.assertNotEqual(dom0.project_route_updates[-1][0]["sandbox_id"], db["boot"]["sandbox"]["sandbox_id"])
+
+        run("down", *opts)
+        self.assertEqual(dom0.live, [])
+        self.assertEqual(dom0.project_routes, {})
+        self.assertEqual(dom0.host_shares[-1], {})
+        self.assertEqual(len(dom0.volumes), 1)
+        run("down", *opts, "--volumes")
+        self.assertEqual(dom0.volumes, set())
+        self.assertEqual(dom0.overlays, set())
+
+    def test_compose_project_relative_mount_needs_no_confirmation(self):
+        dom0 = MockDom0(self.root)
+        registry = MockOciRegistry()
+        self.addCleanup(dom0.close)
+        self.addCleanup(registry.close)
+        internal = self.root / "src"
+        internal.mkdir()
+        file = self.root / "compose.yaml"
+        file.write_text(
+            "services:\n  app:\n    image: postgres:17\n"
+            "    volumes: [./src:/src:ro]\n"
+        )
+        opts = ("-f", str(file), "-p", "project-relative")
+        result = self.run_vmm("up", *opts, "-d", dom0=dom0, registry=registry)
+        self.assertNotIn("external paths", result.stderr)
+        self.assertEqual(list(dom0.host_shares[-1].values()), [str(internal)])
+        self.assertTrue(dom0.starts[0]["definition"]["host_shares"][0]["read_only"])
+        self.run_vmm("down", *opts, dom0=dom0)
+
+    def test_compose_external_build_context_approval_and_context_symlinks(self):
+        dom0 = MockDom0(self.root)
+        registry = MockOciRegistry()
+        self.addCleanup(dom0.close)
+        self.addCleanup(registry.close)
+        self.run_vmm("run", "postgres:17", dom0=dom0, registry=registry)
+        dom0.build_archive = dom0.staged_tars[0]
+        dom0.check_build_project_lock = self.state_dir / "projects"
+        project = self.root / "project"
+        project.mkdir()
+        context = self.root / "context"
+        context.mkdir()
+        (context / "Dockerfile").write_text("FROM scratch\n")
+        (project / "linked").symlink_to(context)
+        file = project / "compose.yaml"
+        opts = ("-f", str(file), "-p", "build-context")
+        cli = lambda *args, **kwargs: self.run_vmm(
+            *args, dom0=dom0, env_extra={"HOME": str(self.root)}, **kwargs
+        )
+
+        variants = [
+            (f"    build: {context}\n", 3),
+            ("    build: ~/context\n", 3),
+            ("    build:\n      context: ./linked\n", 4),
+        ]
+        for setting, line in variants:
+            with self.subTest(setting=setting):
+                file.write_text("services:\n  app:\n" + setting)
+                denied = cli("up", *opts, "-d", succeeds=False)
+                self.assertIn(f"{file}:{line}:", denied.stderr)
+                self.assertIn(str(context), denied.stderr)
+                self.assertIn("read-only", denied.stderr)
+                self.assertIn("--allow-external-paths", denied.stderr)
+        self.assertEqual(dom0.build_acquires, [])
+        cli("up", *opts, "--allow-external-paths", "-d")
+        self.assertEqual(len(dom0.build_acquires), 1)
+        cli("down", *opts)
+
+        outside = self.root / "outside"
+        outside.write_text("FROM scratch\n")
+        file.write_text("services:\n  app:\n    build:\n      context: ../context\n"
+                        "      dockerfile: ../outside\n")
+        rejected = cli("up", *opts, "--allow-external-paths", "-d", succeeds=False)
+        self.assertIn(f"{file}:5: Dockerfile must be inside", rejected.stderr)
+        for target in [outside, Path("../outside")]:
+            with self.subTest(target=target):
+                file.write_text("services:\n  app:\n    build: ../context\n")
+                link = context / "bad-link"
+                link.symlink_to(target)
+                result = cli("up", *opts, "--allow-external-paths", "-d", succeeds=False)
+                self.assertIn("symlink 'bad-link' points outside the context", result.stderr)
+                link.unlink()
+        self.assertEqual(len(dom0.build_acquires), 1)
+
+    def test_build_settles_unconfirmed_acquire_and_close(self):
+        dom0 = MockDom0(self.root)
+        registry = MockOciRegistry()
+        self.addCleanup(dom0.close)
+        self.addCleanup(registry.close)
+        self.run_vmm("run", "postgres:17", dom0=dom0, registry=registry)
+        dom0.build_archive = dom0.staged_tars[0]
+        context = self.root / "context"
+        context.mkdir()
+        (context / "Dockerfile").write_text("FROM scratch\n")
+        for flag in ("drop_build_acquire_reply", "drop_build_close_reply"):
+            with self.subTest(flag=flag):
+                setattr(dom0, flag, True)
+                self.run_vmm("build", "context", "-f", "context/Dockerfile", dom0=dom0,
+                             cwd=self.root, succeeds=False)
+                setattr(dom0, flag, False)
+                self.assertEqual(dom0.build_settles[-1], dom0.build_acquires[-1][1])
+        self.assertEqual(len(dom0.build_settles), 2)
+        self.assertEqual(len(dom0.build_closes), 1)
+        self.assertEqual(len(dom0.staged_tars), 1)
+
+    def test_compose_failed_replacement_and_down_remove_routes(self):
+        dom0 = MockDom0(self.root)
+        registry = MockOciRegistry()
+        self.addCleanup(dom0.close)
+        self.addCleanup(registry.close)
+        file = self.root / "compose.yaml"
+        content = "services:\n  db:\n    image: postgres:17\n    expose: [5432]\n"
+        file.write_text(content)
+        opts = ("-f", str(file), "-p", "replace-db")
+        self.run_vmm("up", *opts, "-d", dom0=dom0, registry=registry)
+        key, vip = next(iter(dom0.project_routes.items()))
+        file.write_text(content + "    command: [postgres, -c, log_connections=on]\n")
+        dom0.fail_start_before_register = True
+        failed = self.run_vmm("up", *opts, "-d", dom0=dom0, registry=registry, succeeds=False)
+        self.assertIn("Conflict", failed.stderr)
+        self.assertEqual(dom0.project_routes, {})
+        self.run_vmm("down", *opts, dom0=dom0)
+        dom0.project_routes[key] = vip
+        self.run_vmm("down", *opts, dom0=dom0)
+        self.assertEqual(dom0.project_routes, {})
+
+    def test_compose_port_defaults_loopback_and_rejects_wildcard(self):
+        dom0 = MockDom0(self.root, carrier=True)
+        registry = MockOciRegistry()
+        self.addCleanup(dom0.close)
+        self.addCleanup(registry.close)
+        file = self.root / "compose.yaml"
+        file.write_text("services:\n  db:\n    image: postgres:17\n"
+                        "    ports: ['5432:5432', '127.0.0.1:6543:5432']\n")
+        opts = ("-f", str(file), "-p", "bind-address")
+        result = self.run_vmm("up", *opts, "-d", dom0=dom0, registry=registry)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(dom0.port_forwards[-1], [
+            {"listen": "127.0.0.1:5432", "guest_port": 5432},
+            {"listen": "127.0.0.1:6543", "guest_port": 5432},
+        ])
+        self.run_vmm("down", *opts, dom0=dom0)
+
+        file.write_text("services:\n  db:\n    image: postgres:17\n"
+                        "    ports: ['0.0.0.0:6543:5432']\n")
+        rejected = self.run_vmm("up", *opts, "-d", dom0=dom0, registry=registry, succeeds=False)
+        self.assertIn(f"{file}:4:", rejected.stderr)
+        self.assertIn("127.0.0.1", rejected.stderr)
+
+    def test_compose_scope_generation_persists_and_increments_across_down_up(self):
+        dom0 = MockDom0(self.root)
+        registry = MockOciRegistry()
+        self.addCleanup(dom0.close)
+        self.addCleanup(registry.close)
+        file = self.root / "compose.yaml"
+        base = "services:\n  db:\n    image: postgres:17\n    expose: [5432]\n"
+        file.write_text(base)
+        opts = ("-f", str(file), "-p", "gen-project")
+
+        # Initial up -> generation 1
+        self.run_vmm("up", *opts, "-d", dom0=dom0, registry=registry)
+        self.assertEqual(dom0.starts[-1]["scope"]["generation"], 1)
+        self.assertEqual(dom0.project_route_updates[-1][0]["scope_generation"], 1)
+
+        # Normal reconfigure -> stays on generation 1
+        file.write_text(base + "    environment:\n      MODE: reconfigured\n")
+        self.run_vmm("up", *opts, "-d", dom0=dom0, registry=registry)
+        self.assertEqual(dom0.starts[-1]["scope"]["generation"], 1)
+        self.assertEqual(dom0.project_route_updates[-1][0]["scope_generation"], 1)
+
+        # Down -> removes generation 1 routes
+        self.run_vmm("down", *opts, dom0=dom0)
+        self.assertEqual(dom0.project_route_removals[-1]["scope_generation"], 1)
+
+        # Fresh up after full down -> increments to generation 2
+        self.run_vmm("up", *opts, "-d", dom0=dom0, registry=registry)
+        self.assertEqual(dom0.starts[-1]["scope"]["generation"], 2)
+        self.assertEqual(dom0.project_route_updates[-1][0]["scope_generation"], 2)
+
+        # Down -> removes generation 2 routes
+        self.run_vmm("down", *opts, dom0=dom0)
+        self.assertEqual(dom0.project_route_removals[-1]["scope_generation"], 2)
+
+    def test_build_scope_isolation_and_offline_rejection(self):
+        dom0 = MockDom0(self.root)
+        registry = MockOciRegistry()
+        self.addCleanup(dom0.close)
+        self.addCleanup(registry.close)
+        self.run_vmm("run", "postgres:17", dom0=dom0, registry=registry)
+        dom0.build_archive = dom0.staged_tars[0]
+
+        ctx_a = self.root / "ctx-a"
+        ctx_b = self.root / "ctx-b"
+        ctx_a.mkdir()
+        ctx_b.mkdir()
+        (ctx_a / "Dockerfile").write_text("FROM scratch\n")
+        (ctx_b / "Dockerfile").write_text("FROM scratch\n")
+
+        # Offline standalone build is explicitly rejected with 0 AcquireBuild calls
+        offline_build = self.run_vmm("build", str(ctx_a), "--offline", dom0=dom0, succeeds=False)
+        self.assertIn("offline", offline_build.stderr.lower())
+        self.assertEqual(dom0.build_acquires, [])
+
+        # Standalone builds use real context-scoped IDs (never dev-local) and isolate different contexts
+        self.run_vmm("build", str(ctx_a), "-t", "local/a:1", dom0=dom0)
+        self.run_vmm("build", str(ctx_b), "-t", "local/b:1", dom0=dom0)
+        scope_a = dom0.build_acquires[0][0]["id"]
+        scope_b = dom0.build_acquires[1][0]["id"]
+        self.assertTrue(scope_a.startswith("build-"))
+        self.assertTrue(scope_b.startswith("build-"))
+        self.assertNotEqual(scope_a, "dev-local")
+        self.assertNotEqual(scope_a, scope_b)
+
+        # Compose offline up rejects unbuilt build service without calling AcquireBuild
+        compose_dir = self.root / "proj"
+        compose_dir.mkdir()
+        (compose_dir / "Dockerfile").write_text("FROM scratch\n")
+        compose_file = compose_dir / "compose.yaml"
+        compose_file.write_text("services:\n  app:\n    build: .\n    expose: [8080]\n")
+        opts = ("-f", str(compose_file), "-p", "build-scope-proj")
+        acquires_before = len(dom0.build_acquires)
+        offline_up = self.run_vmm("up", *opts, "--offline", "-d", dom0=dom0, succeeds=False)
+        self.assertIn("offline", offline_up.stderr.lower())
+        self.assertEqual(len(dom0.build_acquires), acquires_before)
+
+        # Online Compose build uses the real compose project scope_id (not dev-local) and matching generation
+        self.run_vmm("up", *opts, "-d", dom0=dom0)
+        build_scope = dom0.build_acquires[-1][0]
+        start_scope = dom0.starts[-1]["scope"]
+        self.assertTrue(build_scope["id"].startswith("compose-"))
+        self.assertNotEqual(build_scope["id"], "dev-local")
+        self.assertEqual(build_scope["id"], start_scope["id"])
+        self.assertEqual(build_scope["generation"], start_scope["generation"])
+        self.run_vmm("down", *opts, dom0=dom0)
+
+        # Offline Compose up with pre-cached image succeeds with DenyAll egress and 0 registry calls
+        cached_file = self.root / "offline-compose.yaml"
+        cached_file.write_text("services:\n  db:\n    image: postgres:17\n    expose: [5432]\n")
+        reg_before = len(registry.requests)
+        self.run_vmm("up", "-f", str(cached_file), "-p", "offline-img", "--offline", "-d", dom0=dom0, registry=registry)
+        self.assertEqual(len(registry.requests), reg_before)
+        self.assertEqual(dom0.starts[-1]["scope"]["egress_mode"], "DenyAll")
+        self.run_vmm("down", "-f", str(cached_file), "-p", "offline-img", dom0=dom0)
+
+    def test_compose_rejects_multiple_internal_ports(self):
+        dom0 = MockDom0(self.root)
+        registry = MockOciRegistry()
+        self.addCleanup(dom0.close)
+        self.addCleanup(registry.close)
+        file = self.root / "compose.yaml"
+        prefix = "services:\n  app:\n    image: postgres:17\n"
+        for body, line in [
+            ("    expose: [8080, 9090]\n", 4),
+            ("    ports: ['8080:8080', '9090:9090']\n", 4),
+            ("    expose: [8080]\n    ports: ['9090:9090']\n", 5),
+        ]:
+            with self.subTest(body=body):
+                file.write_text(prefix + body)
+                rejected = self.run_vmm("up", "-f", str(file), "-p", "multi-port", "-d", dom0=dom0, registry=registry, succeeds=False)
+                self.assertIn(f"{file}:{line}:", rejected.stderr)
+                self.assertIn("multiple internal ports", rejected.stderr)
+        self.assertEqual(dom0.starts, [])
+
+        # Single unique internal port with multiple host forwards still succeeds
+        file.write_text(prefix + "    expose: [8080]\n    ports: ['8080:8080', '127.0.0.1:8081:8080']\n")
+        self.run_vmm("up", "-f", str(file), "-p", "single-port", "-d", dom0=dom0, registry=registry)
+        self.assertEqual(dom0.project_route_updates[-1][0]["guest_port"], 8080)
+        self.run_vmm("down", "-f", str(file), "-p", "single-port", dom0=dom0)
+
+    def test_compose_rejects_invalid_volume_names_and_mount_targets(self):
+        dom0 = MockDom0(self.root)
+        self.addCleanup(dom0.close)
+        file = self.root / "compose.yaml"
+        prefix = "services:\n  db:\n    image: postgres:17\n"
+        for text, line, reason in [
+            ("volumes:\n  bad/name:\n", 5, "invalid named volume"),
+            (f"volumes:\n  {'v' * 96}:\n", 5, "invalid named volume"),
+            ("    volumes:\n      - ./foo:/sys/../proc/child\n", 5, "reserved mount point"),
+            ("    volumes:\n      - db:/var/lib/db\n      - db:/var/lib/db\nvolumes:\n  db:\n",
+             6, "duplicate mount point"),
+        ]:
+            with self.subTest(text=text):
+                file.write_text(prefix + text)
+                result = self.run_vmm("up", "-f", str(file), "-d", dom0=dom0, succeeds=False)
+                self.assertIn(f"{file}:{line}: {reason}", result.stderr)
+        self.assertEqual(dom0.starts, [])
+
+    def test_build_lease_ignore_install_cached_tag_and_no_cache(self):
+        dom0 = MockDom0(self.root)
+        registry = MockOciRegistry()
+        self.addCleanup(dom0.close)
+        self.addCleanup(registry.close)
+        self.run_vmm("run", "postgres:17", dom0=dom0, registry=registry)
+        dom0.build_archive = dom0.staged_tars[0]
+        dom0.installed_images.clear()
+        directory = self.root / "context"
+        directory.mkdir()
+        (directory / "Dockerfile").write_text("FROM scratch\n")
+        (directory / "public.txt").write_text("copied")
+        (directory / "secret.txt").write_text("ignored")
+        (directory / "nested").mkdir()
+        (directory / "nested" / "ignored.log").write_text("ignored")
+        (directory / "nested" / "keep.log").write_text("copied")
+        (directory / ".dockerignore").write_text("secret.txt\n**/*.log\n!nested/keep.log\n")
+
+        for flags in [(), ("--no-cache",)]:
+            result = self.run_vmm("build", str(directory), "-t", "local/build:test", *flags, dom0=dom0)
+            self.assertIn("local/build:test sha256:", result.stdout)
+            with tarfile.open(fileobj=BytesIO(dom0.build_contexts[-1]), mode="r:*") as archive:
+                names = {n.removeprefix("./") for n in archive.getnames()}
+            self.assertTrue({"Dockerfile", "public.txt", "nested/keep.log"}.issubset(names))
+            self.assertTrue({"secret.txt", "nested/ignored.log"}.isdisjoint(names))
+
+        self.assertEqual(dom0.build_acquires[0][0], dom0.build_acquires[1][0])
+        self.assertEqual(dom0.build_closes, [lease for _, lease in dom0.build_acquires])
+        builds = [r["command"] for r in dom0.exec_requests if r["command"]["argv"][0] == "/usr/bin/buildctl-daemonless.sh"]
+        self.assertNotIn("--no-cache", builds[0]["argv"])
+        self.assertIn("--root=/workspace/state ", " ".join(builds[0]["env"]))
+        self.assertIn("--no-cache", builds[1]["argv"])
+        self.assertIn("--root=/workspace/state-no-cache ", " ".join(builds[1]["env"]))
+
+        self.run_vmm("run", "local/build:test", dom0=dom0)
+        self.assertEqual(len(dom0.staged_tars), 2)
+        self.assertEqual(dom0.starts[-1]["image"]["manifest_digest"], dom0.starts[0]["image"]["manifest_digest"])
 
     def test_oci_pull_run_params_reconcile_and_real_restart(self):
         dom0 = MockDom0(self.root)
