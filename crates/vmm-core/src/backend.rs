@@ -40,9 +40,7 @@ pub trait Dom0Backend: Send + Sync {
     async fn shutdown_vm(&self, boot: &BootIdentity) -> Result<()>;
     async fn destroy_vm(&self, boot: &BootIdentity) -> Result<()>;
     async fn list_live_vms(&self) -> Result<Vec<LiveVm>>;
-    async fn inspect_live_vms(&self) -> Result<Vec<LiveVm>> {
-        Err(Error::Invalid("VM inspection unavailable"))
-    }
+    async fn inspect_live_vms(&self) -> Result<Vec<InspectedVm>>;
     async fn set_network_policy(&self, boot: &BootIdentity, scope: &Scope) -> Result<()>;
     async fn bind_route(&self, route: &ServiceRoute) -> Result<()>;
     async fn revoke_route(&self, route: &str, expected_revision: i64) -> Result<()>;
@@ -56,4 +54,20 @@ pub trait Dom0Backend: Send + Sync {
 pub struct LiveVm {
     pub incarnation: VMIncarnation,
     pub quiesced: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InspectedVm {
+    pub boot: Option<BootIdentity>,
+    pub l4h_vm_id: String,
+    pub state: InspectionState,
+    pub quiesced: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectionState {
+    Verified,
+    Retiring,
+    Unverified,
 }

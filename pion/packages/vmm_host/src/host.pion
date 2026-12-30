@@ -27,25 +27,33 @@ import "json"
 pub struct Host {
   db : Database
   lock : fs::File
+  mut reconciled : Bool
 }
 
 fn initialize(db : Database) -> Result[Unit, String] {
+  let _ = query(db, "PRAGMA busy_timeout=5000")?
   let app = query(db, "PRAGMA application_id")?[0][0]
   let version = query(db, "PRAGMA user_version")?[0][0]
-  if app != "1447906610" || version != "1" {
+  if app == "1447906610" && version == "1" {
+    transaction(db, fn() {
+      let _ = query(db, "ALTER TABLE pool DROP COLUMN reconcile_epoch")?
+      let _ = query(db, "PRAGMA user_version=2")?
+      Ok(())
+    })?
+  } else if app != "1447906610" || version != "2" {
     if app != "0" || version != "0" || query(db, "SELECT name FROM sqlite_schema")?.length() != 0 {
       return Err("Unsupported VMM database")
     }
     transaction(db, fn() {
-      let _ = query(db, "CREATE TABLE pool (id INTEGER PRIMARY KEY CHECK(id=1), reconcile_epoch INTEGER NOT NULL, endpoint TEXT)")?
-      let _ = query(db, "INSERT INTO pool VALUES (1,0,NULL)")?
+      let _ = query(db, "CREATE TABLE pool (id INTEGER PRIMARY KEY CHECK(id=1), endpoint TEXT)")?
+      let _ = query(db, "INSERT INTO pool VALUES (1,NULL)")?
       let _ = query(db, "CREATE TABLE registrations (id TEXT PRIMARY KEY NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('active','retiring','retired')))")?
       let _ = query(db, "CREATE TABLE scopes (id TEXT PRIMARY KEY NOT NULL, registration TEXT NOT NULL REFERENCES registrations(id))")?
       let _ = query(db, "CREATE TABLE requests (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL)")?
       let _ = query(db, "CREATE TABLE boots (scope TEXT NOT NULL REFERENCES scopes(id), sandbox TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(scope,sandbox))")?
       let _ = query(db, "CREATE TABLE observations (scope TEXT NOT NULL, sandbox TEXT NOT NULL, vm_id TEXT, phase TEXT NOT NULL CHECK(phase IN ('running','quiesced','absent','unverified')), PRIMARY KEY(scope,sandbox), FOREIGN KEY(scope,sandbox) REFERENCES boots(scope,sandbox) ON DELETE CASCADE)")?
       let _ = query(db, "PRAGMA application_id=1447906610")?
-      let _ = query(db, "PRAGMA user_version=1")?
+      let _ = query(db, "PRAGMA user_version=2")?
       Ok(())
     })?
   }
@@ -72,7 +80,7 @@ pub fn open(w : World, root : String) -> Result[Host, String] {
       Err(e)
     }
     Ok(db) => {
-      let host = Host::{ db, lock }
+      let host = Host::{ db, lock, reconciled: false }
       match initialize(db) {
         Ok(_) => Ok(host)
         Err(e) => { close(w, host); Err(e) }
@@ -128,20 +136,23 @@ pub fn begin_retirement(host : Host, request_id : String, id : String) -> Result
 }
 
 pub fn record_boot(host : Host, request_id : String, id : String, boot_json : String) -> Result[String, String] {
-  record_boot_if_ready(host, request_id, id, boot_json, true)
-}
-
-fn record_boot_if_ready(host : Host, request_id : String, id : String, boot_json : String, ready : Bool) -> Result[String, String] {
   let boot = parse_boot(json::parse(boot_json)?)?
   let identity = encode_boot(boot)
   change(host, request_id, payload("boot", [id, identity]), fn() {
-    if !ready { return Err("Dom0 reconciliation is pending") }
+    if !host.reconciled { return Err("Dom0 reconciliation is pending") }
     let rows = query(host.db, "SELECT phase FROM registrations WHERE id=?", [id])?
     if rows.length() == 0 || rows[0][0] != "active" { return Err("Registration does not admit boots") }
     let _ = query(host.db, "INSERT INTO scopes VALUES (?,?) ON CONFLICT(id) DO NOTHING", [boot.scope_id, id])?
     let owner = query(host.db, "SELECT registration FROM scopes WHERE id=?", [boot.scope_id])?
     if owner[0][0] != id { return Err("Scope belongs to another registration") }
-    let _ = query(host.db, "INSERT INTO boots VALUES (?,?,?)", [boot.scope_id, boot.sandbox, identity])?
+    let active = query(host.db, "SELECT b.identity,COALESCE(o.phase,'pending') FROM boots b LEFT JOIN observations o USING(scope,sandbox) WHERE b.scope=? AND b.sandbox=?", [boot.scope_id, boot.sandbox])?
+    if active.length() == 0 {
+      let _ = query(host.db, "INSERT INTO boots VALUES (?,?,?)", [boot.scope_id, boot.sandbox, identity])?
+    } else {
+      if active[0][1] != "absent" || active[0][0] == identity { return Err("Previous boot has not yielded to a new identity") }
+      let _ = query(host.db, "UPDATE boots SET identity=? WHERE scope=? AND sandbox=?", [identity, boot.scope_id, boot.sandbox])?
+      let _ = query(host.db, "DELETE FROM observations WHERE scope=? AND sandbox=?", [boot.scope_id, boot.sandbox])?
+    }
     Ok("recorded")
   })
 }

@@ -10,5 +10,5 @@ json = { std = true }
 os = { std = true }
 proc = { std = true }
 
-[link]
+[link.test]
 libs = ["sqlite3"]

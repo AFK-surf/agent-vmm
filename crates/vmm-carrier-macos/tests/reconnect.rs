@@ -7,7 +7,11 @@ use tokio::{
 use vmm_carrier_macos::{
     client::CarrierClient, mock::MockCarrierHypervisor, protocol::*, server::serve,
 };
-use vmm_core::{fake::FakeDom0Backend, *};
+use vmm_core::{
+    backend::{Dom0Backend, InspectionState},
+    fake::FakeDom0Backend,
+    *,
+};
 use vmm_dom0::remote::serve_connection;
 
 #[tokio::test]
@@ -137,6 +141,10 @@ async fn replacement_host_adopts_running_workload_and_reconnects_guest() -> Resu
         core.reconcile_after_restart().await?.adopted,
         vec![workload.clone()]
     );
+    let observations = client.dom0().inspect_live_vms().await?;
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].boot.as_ref(), Some(&workload.boot));
+    assert_eq!(observations[0].state, InspectionState::Verified);
     let ip = workload.slot_ip;
     let guest_service = tokio::spawn(async move {
         let (mut s, _) = guest.accept().await?;

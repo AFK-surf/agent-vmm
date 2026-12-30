@@ -8,18 +8,31 @@ import "proc"
 let CONTROL_LIMIT : Int = 65536
 
 pub fn control(host : Host, args : Array[String]) -> Result[String, String] {
-  control_if_ready(host, args, true)
-}
-
-fn control_if_ready(host : Host, args : Array[String], ready : Bool) -> Result[String, String] {
   if args.length() == 0 { return Err("A control command is required") }
   match args[0] {
     "register" if args.length() == 3 => register(host, args[1], args[2])
     "retire" if args.length() == 3 => begin_retirement(host, args[1], args[2])
-    "record-boot" if args.length() == 4 => record_boot_if_ready(host, args[1], args[2], args[3], ready)
+    "record-boot" if args.length() == 4 => record_boot(host, args[1], args[2], args[3])
     "phase" if args.length() == 2 => registration_phase(host, args[1])
-    _ => Err("Expected register, retire, record-boot, or phase")
+    "observations" if args.length() == 2 => observation_json(host, args[1])
+    _ => Err("Expected register, retire, record-boot, phase, or observations")
   }
+}
+
+fn observation_json(host : Host, registration_id : String) -> Result[String, String] {
+  let values : Array[json::JsonValue] = []
+  for observation in observations(host, registration_id)? {
+    let vm_id = match observation.vm_id {
+      Some(id) => json::JsonValue::JStr(id)
+      None => json::JsonValue::JNull
+    }
+    values.push(json::JsonValue::JObj([
+      json::field("boot", json::parse(observation.boot_json)?),
+      json::field("l4h_vm_id", vm_id),
+      json::field("phase", json::JsonValue::JStr(observation.phase)),
+    ]))
+  }
+  Ok(json::stringify(json::JsonValue::JArr(values)))
 }
 
 pub fn call_service(w : World, root : String, args : Array[String]) -> Result[String, String] {
@@ -35,20 +48,35 @@ pub fn call_service(w : World, root : String, args : Array[String]) -> Result[St
   }
 }
 
-fn handle_control(w : World, host : Host, conn : dial::LocalConn, ready : Bool) -> Unit {
-  let request = fn() -> Result[String, String] {
-    let values = required(json::as_arr(read_frame(w, conn, CONTROL_LIMIT, 2000L)?), "Invalid control command")?
-    let args : Array[String] = []
-    for value in values { args.push(required(json::as_str(value), "Invalid control argument")?) }
-    control_if_ready(host, args, ready)
+fn decode_request(w : World, conn : dial::LocalConn) -> Result[Array[String], String] {
+  let values = required(json::as_arr(read_frame(w, conn, CONTROL_LIMIT, 2000L)?), "Invalid control command")?
+  let args : Array[String] = []
+  for value in values { args.push(required(json::as_str(value), "Invalid control argument")?) }
+  Ok(args)
+}
+
+fn handle_control(w : World, host : Host, conn : dial::LocalConn) -> Bool {
+  let mut schedule = false
+  let request = match decode_request(w, conn) {
+    Ok(args) if args.length() == 1 && args[0] == "reconcile" => {
+      schedule = true
+      Ok("scheduled")
+    }
+    Ok(args) => {
+      let result = control(host, args)
+      schedule = args.length() == 3 && args[0] == "retire" && result.is_ok()
+      result
+    }
+    Err(error) => Err(error)
   }
-  let (key, result) = match request() {
+  let (key, result) = match request {
     Ok(value) => ("ok", value)
     Err(error) => ("error", error)
   }
   let response = json::JsonValue::JObj([json::field(key, json::JsonValue::JStr(result))])
   let _ = write_frame(w, conn, json::stringify(response), CONTROL_LIMIT)
   dial::local_close(w, conn)
+  schedule
 }
 
 pub fn serve(w : World, root : String, endpoint : Endpoint) -> Result[Unit, String] {
@@ -79,20 +107,25 @@ fn serve_pool(w : World, host : Host, path : String, endpoint : Endpoint) -> Res
 
 fn run_service(w : World, host : Host, listener : dial::LocalListener, endpoint : Endpoint) -> Result[Unit, String] {
   let mut next = 0L
-  let mut ready = false
   while os::terminated_signal(w) == 0 {
-    if proc::monotonic_ms(w) >= next {
-      ready = match reconcile_after_restart(w, host, endpoint) {
-        Ok(_) => true
+    if next >= 0L && proc::monotonic_ms(w) >= next {
+      let retry = match reconcile_after_restart(w, host, endpoint) {
+        Ok(report) => {
+          for blocked in report.blocked {
+            let (id, error) = blocked
+            io_println(w, "Retirement pending for " + id + ": " + error)
+          }
+          report.blocked.length() > 0
+        }
         Err(error) => {
           io_println(w, error)
-          false
+          true
         }
       }
-      next = proc::monotonic_ms(w) + 5000L
+      next = if retry { proc::monotonic_ms(w) + 5000L } else { -1L }
     }
     match dial::local_accept(w, listener, 250) {
-      Ok(conn) => handle_control(w, host, conn, ready)
+      Ok(conn) => if handle_control(w, host, conn) { next = 0L }
       Err(e) => {
         if !ioerr::is_kind(e, ioerr::ErrorKind::TimedOut) && os::terminated_signal(w) == 0 {
           return Err(e.to_string())
