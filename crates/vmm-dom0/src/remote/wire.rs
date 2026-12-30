@@ -33,6 +33,7 @@ pub(super) enum Request {
     Shutdown(BootIdentity),
     Destroy(BootIdentity),
     List,
+    Inspect,
     Policy(BootIdentity, Scope),
     Bind(ServiceRoute),
     Revoke(String, i64),
@@ -164,6 +165,14 @@ pub(super) async fn dispatch(backend: &dyn Dom0Backend, r: Request) -> Result<se
         Request::List => to_value(
             backend
                 .list_live_vms()
+                .await?
+                .into_iter()
+                .map(|v| (v.incarnation, v.quiesced))
+                .collect::<Vec<_>>(),
+        ),
+        Request::Inspect => to_value(
+            backend
+                .inspect_live_vms()
                 .await?
                 .into_iter()
                 .map(|v| (v.incarnation, v.quiesced))

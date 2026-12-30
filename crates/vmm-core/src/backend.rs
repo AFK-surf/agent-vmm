@@ -40,6 +40,9 @@ pub trait Dom0Backend: Send + Sync {
     async fn shutdown_vm(&self, boot: &BootIdentity) -> Result<()>;
     async fn destroy_vm(&self, boot: &BootIdentity) -> Result<()>;
     async fn list_live_vms(&self) -> Result<Vec<LiveVm>>;
+    async fn inspect_live_vms(&self) -> Result<Vec<LiveVm>> {
+        Err(Error::Invalid("VM inspection unavailable"))
+    }
     async fn set_network_policy(&self, boot: &BootIdentity, scope: &Scope) -> Result<()>;
     async fn bind_route(&self, route: &ServiceRoute) -> Result<()>;
     async fn revoke_route(&self, route: &str, expected_revision: i64) -> Result<()>;

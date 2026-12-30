@@ -1,0 +1,14 @@
+[package]
+name = "vmm_host"
+version = "0.1.0"
+
+[dependencies]
+ioerr = { std = true }
+fs = { std = true }
+dial = { std = true }
+json = { std = true }
+os = { std = true }
+proc = { std = true }
+
+[link]
+libs = ["sqlite3"]

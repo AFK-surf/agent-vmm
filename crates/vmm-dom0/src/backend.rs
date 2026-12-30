@@ -342,7 +342,11 @@ impl Dom0Backend for LocalDom0Backend {
     }
     async fn list_live_vms(&self) -> Result<Vec<LiveVm>> {
         let _lock = self.effects.lock().await;
-        self.live().await
+        self.live(true).await
+    }
+    async fn inspect_live_vms(&self) -> Result<Vec<LiveVm>> {
+        let _lock = self.effects.lock().await;
+        self.live(false).await
     }
     async fn shutdown_vm(&self, b: &BootIdentity) -> Result<()> {
         let _lock = self.effects.lock().await;

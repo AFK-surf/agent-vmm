@@ -1,0 +1,6 @@
+[package]
+name = "vmm_cli"
+version = "0.1.0"
+
+[dependencies]
+vmm_host = { path = "../vmm_host" }
