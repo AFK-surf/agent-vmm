@@ -26,6 +26,15 @@ done
 for binary in rootlesskit buildkit-runc buildkitd buildctl; do
   test -x "$builder/usr/bin/$binary"
 done
+# Agent VMM runs arm64-only rootless BuildKit (--oci-worker-no-process-sandbox),
+# so foreign-arch QEMU emulators and CNI plugins are unused. Strip DWARF debug
+# sections from the BuildKit Go binaries (keeping .go.buildinfo and .gopclntab).
+rm -f "$builder"/usr/bin/buildkit-qemu-* "$builder"/usr/bin/buildkit-cni-*
+strip --strip-debug \
+  "$builder/usr/bin/buildkitd" \
+  "$builder/usr/bin/buildctl" \
+  "$builder/usr/bin/rootlesskit" \
+  "$builder/usr/bin/buildkit-runc"
 # The layer reader accepts files, directories, and links.
 find "$builder" \( -type b -o -type c -o -type p -o -type s \) -delete
 mkdir -p "$builder/sys/fs/cgroup" "$builder/workspace" "$builder/output" "$builder/run/secrets" \
