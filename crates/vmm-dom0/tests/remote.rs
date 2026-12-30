@@ -2,8 +2,8 @@ mod support;
 use std::sync::Arc;
 use tokio::net::UnixListener;
 use vmm_core::{
-    backend::{Dom0Backend, WorkspaceRequest},
-    fake::FakeDom0Backend,
+    backend::{Dom0Backend, InspectionState, WorkspaceRequest},
+    fake::{FakeDom0Backend, Fault},
     *,
 };
 use vmm_dom0::remote::{RemoteDom0Client, serve_connection};
@@ -13,11 +13,14 @@ async fn core_lifecycle_over_daemon_socket() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("dom0.sock");
     let listener = UnixListener::bind(&path)?;
+    let backend = Arc::new(FakeDom0Backend::default());
+    let daemon_backend = backend.clone();
     let daemon = tokio::spawn(async move {
-        let backend = FakeDom0Backend::default();
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            serve_connection(stream, &backend).await.unwrap();
+            serve_connection(stream, daemon_backend.as_ref())
+                .await
+                .unwrap();
         }
     });
     let client = Arc::new(RemoteDom0Client::unix(path));
@@ -41,6 +44,13 @@ async fn core_lifecycle_over_daemon_socket() -> Result<()> {
     core.define_sandbox(&def).await?;
     let vm = core.start(&def.key).await?;
     assert_eq!(client.list_live_vms().await?[0].incarnation, vm);
+    let report = client.inspect_live_vms().await?;
+    assert_eq!(report[0].state, InspectionState::Verified);
+    assert_eq!(report[0].boot.as_ref(), Some(&vm.boot));
+    backend.inject(Fault::HandshakeMismatch)?;
+    let report = client.inspect_live_vms().await?;
+    assert_eq!(report[0].state, InspectionState::Unverified);
+    assert_eq!(report[0].boot.as_ref(), Some(&vm.boot));
     assert!(matches!(
         client.open_guest_runtime(&vm.boot).await,
         Err(Error::Fenced)

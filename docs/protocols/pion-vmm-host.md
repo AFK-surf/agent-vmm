@@ -4,31 +4,31 @@ The `vmm_host` package owns a pool's registrations, boot identities, and request
 
 ## Embed the package
 
-Add `pion/packages/vmm_host` as a Pion dependency. Link against one SQLite implementation with WAL and `SQLITE_OPEN_NOFOLLOW` support. An embedded process can supply SQLite from its static archive.
+Add `pion/packages/vmm_host` as a Pion dependency. Link against one SQLite implementation with WAL and `SQLITE_OPEN_NOFOLLOW` support. The library leaves SQLite linking to the caller. An embedded process can link its own static archive.
 
-Create a pool directory with mode `0700`. Call `open(world, pool_dir)` before accepting requests. Serialize calls on the returned `Host` on one thread. Call `close(world, host)` at shutdown. The Host resolves parent directory aliases. It refuses a symbolic link at the database path. Keep the directory and its lock file under the pool owner's control.
+Create a pool directory with mode `0700`. Call `open(world, pool_dir)` and then `reconcile_after_restart` before recording new boots. Serialize calls on the returned `Host` on one thread. Call `close(world, host)` at shutdown. The Host resolves parent directory aliases. It refuses a symbolic link at the database path. Keep the directory and its lock file under the pool owner's control.
 
-The Host holds `vmm.lock` until close or process exit. The six SQLite tables store pool state, registrations, scopes, boot identities, observations, and request receipts. The database uses WAL, full synchronization, and foreign keys. An unknown schema version or application ID fails at open. Create a new pool for the prototype. Migration from Rust Host databases requires a separate cutover.
+The Host holds `vmm.lock` until close or process exit. The six SQLite tables store pool state, registrations, scopes, boot identities, observations, and request receipts. The database uses WAL, full synchronization, and foreign keys. An unknown schema version or application ID fails at open. The connection waits up to five seconds for a SQLite lock. Create a new pool for the prototype. Migration from Rust Host databases requires a separate cutover.
 
 | Call | Result |
 | --- | --- |
 | `register(host, request_id, registration_id)` | Creates an active registration. |
 | `registration_phase(host, registration_id)` | Returns `active`, `retiring`, or `retired`. |
-| `record_boot(host, request_id, registration_id, boot_json)` | Records a dom0 `BootIdentity` before an external launch. Binds the scope to the registration. |
+| `record_boot(host, request_id, registration_id, boot_json)` | Records a dom0 `BootIdentity` before an external launch. Binds the scope to the registration. Replace its current boot identity only after reconciliation marks that boot absent. |
 | `begin_retirement(host, request_id, registration_id)` | Commits the admission fence and returns the accepted phase. |
-| `reconcile_after_restart(world, host, endpoint)` | Resumes retirement and reports adopted, absent, unverified, unowned, and retired counts. |
+| `reconcile_after_restart(world, host, endpoint)` | Resumes retirement and reports adopted, absent, unverified, unowned, and retired counts plus blocked registration IDs and errors. |
 | `observations(host, registration_id)` | Returns observed phases and boot identities. Only adopted entries return an l4h VM ID. |
 | `convert_oci(world, helper, archive, manifest_hex, output)` | Runs the Rust OCI converter and returns artifact metadata as JSON. |
 
 Use a unique request ID per authorized mutation. The mutation and result commit together. After a lost response, retry with the same ID and payload. A replay returns the original result even if the registration changes phase. The caller authorizes requests and controls VM launch.
 
-Retirement commits the `retiring` state before sending a dom0 request. The Host retries cleanup of the recorded boots and verifies their absence before it commits a `retired` tombstone. The tombstone rejects registration ID reuse. An unexpected boot in an owned scope blocks retirement.
+Retirement commits the `retiring` state before sending a dom0 request. The Host retries cleanup of the recorded boots and verifies their absence before it commits a `retired` tombstone. The tombstone rejects registration ID reuse. An unexpected or unverified boot in an owned scope blocks its retirement. Other registrations continue. The caller serializes boot recording, external launches, and reconciliation.
 
 ## Connect to dom0
 
 Use `Endpoint::Linux(socket)` for the private Linux dom0 Unix socket. Use `Endpoint::Carrier(lock, socket)` for macOS. In carrier mode the Host checks `carrier.lock` and opens dom0 port 8180 through `carrier.sock`.
 
-Use the dom0 build from this revision. The version 1 `Inspect` request authenticates running VMs, with no implicit VM destruction. The Host compares the scope, sandbox, generation, instance, boot token hash, and any known l4h VM ID before adoption. Missing or mismatched observations preserve the saved identity. Carrier lifetime is independent of the Host connection.
+Use the dom0 build from this revision. The version 1 `Inspect` response reports each VM as `verified`, `retiring`, or `unverified`. Only verified VMs can be adopted. A health failure affects only that entry. The Host compares the scope, sandbox, generation, instance, boot token hash, and any known l4h VM ID before adoption. An absent observation clears the numeric VM ID. The boot identity stays in the database until replacement or retirement. Carrier lifetime is independent of the Host connection.
 
 The Host records the canonical endpoint path after its first successful inventory. Keep that endpoint wired to the same dom0 pool across restarts. The path binds configuration, so operators must preserve the endpoint's backing pool.
 
@@ -42,14 +42,16 @@ Use the Pion compiler, QBE, and runtime from one toolchain.
 ./vmm-cli POOL reconcile linux DOM0_SOCKET
 ./vmm-cli POOL serve linux DOM0_SOCKET
 ./vmm-cli POOL call phase REGISTRATION
+./vmm-cli POOL call observations REGISTRATION
+./vmm-cli POOL call reconcile
 ```
 
-On macOS pass `carrier CARRIER_LOCK CARRIER_SOCKET` after `serve` or `reconcile`. A process supervisor can run `serve` in the foreground under the pool owner. The service holds the writer lock and accepts commands over the private `vmm.sock` socket. It retries dom0 failures and fences new boot records while reconciliation is pending. Use `call` for registration, phase, boot, and retirement commands while the service owns the pool. Send SIGTERM to close the service.
+On macOS pass `carrier CARRIER_LOCK CARRIER_SOCKET` after `serve` or `reconcile`. A process supervisor can run `serve` in the foreground under the pool owner. The service holds the writer lock and accepts commands over the private `vmm.sock` socket. The service reconciles at startup, after retirement requests, and on explicit requests. It retries failed reconciliation and unfinished retirements. It fences new boot records until it obtains a valid inventory. Use `call` while the service owns the pool. For a one-shot boot record, append `linux DOM0_SOCKET` or `carrier CARRIER_LOCK CARRIER_SOCKET` to the command. Send SIGTERM to close the service.
 
 Build the OCI adapter on the Host system.
 
 ```sh
-cargo build --locked -p vmm-dom0 --example oci-to-erofs
+cargo build --locked -p vmm-dom0 --bin oci-to-erofs
 ./vmm-cli POOL convert-oci HELPER ARCHIVE MANIFEST_HEX OUTPUT
 ```
 
@@ -64,3 +66,5 @@ python3 pion/tests/host_test.py ./vmm-cli -v
 ```
 
 The integration tests use SQLite and Unix sockets with framed carrier and dom0 fixtures. Live hypervisor validation requires an independent VM test environment.
+
+The Linux CI job runs these checks when `AGENT_VMM_PION_TOOLCHAIN` points to a Pion installation on its runner. The runner also needs the SQLite development library.

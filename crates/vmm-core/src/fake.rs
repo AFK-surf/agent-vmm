@@ -305,6 +305,28 @@ impl Dom0Backend for FakeDom0Backend {
         }
         Ok(inventory)
     }
+    async fn inspect_live_vms(&self) -> Result<Vec<InspectedVm>> {
+        let mut state = self.state()?;
+        let fail = state.consume(Fault::HandshakeMismatch);
+        Ok(state
+            .guests
+            .values()
+            .enumerate()
+            .map(|(index, guest)| {
+                let live = &guest.live;
+                InspectedVm {
+                    boot: Some(live.incarnation.boot.clone()),
+                    l4h_vm_id: live.incarnation.l4h_vm_id.clone(),
+                    state: if fail && index == 0 {
+                        InspectionState::Unverified
+                    } else {
+                        InspectionState::Verified
+                    },
+                    quiesced: live.quiesced && !(fail && index == 0),
+                }
+            })
+            .collect())
+    }
     async fn set_network_policy(&self, boot: &BootIdentity, scope: &Scope) -> Result<()> {
         self.state()?.guest(boot)?.policy = scope.clone();
         Ok(())

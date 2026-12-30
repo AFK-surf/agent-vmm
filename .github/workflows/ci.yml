@@ -33,6 +33,22 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
         run: make fmt-check test-rust lint-rust
+      - name: Test the Pion VMM Host
+        env:
+          PION_TOOLCHAIN: ${{ vars.AGENT_VMM_PION_TOOLCHAIN }}
+        run: |
+          if [ -z "$PION_TOOLCHAIN" ]; then
+            echo "::notice::Set AGENT_VMM_PION_TOOLCHAIN on a runner with Pion and the SQLite development library to enable these checks."
+            exit 0
+          fi
+          export PIONC="$PION_TOOLCHAIN/bin/pionc"
+          export PION_QBE="$PION_TOOLCHAIN/bin/qbe"
+          export PION_RT_LIB="$PION_TOOLCHAIN/lib/libpionrt.a"
+          "$PIONC" fmt --check pion/packages
+          "$PIONC" check --workspace --include-tests pion
+          "$PIONC" test --package vmm_host pion
+          "$PIONC" build --package vmm_cli -o "$RUNNER_TEMP/vmm-cli" pion
+          python3 pion/tests/host_test.py "$RUNNER_TEMP/vmm-cli" -v
 
   linux-arm64:
     name: Protocol and workflows / Linux arm64

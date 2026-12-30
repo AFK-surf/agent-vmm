@@ -59,6 +59,66 @@ fn options(dir: &Path) -> Options {
     Options::new(vec![].into(), dir.join("staging"))
 }
 
+#[tokio::test]
+async fn inspect_keeps_retiring_and_unauthenticated_vms_visible() -> Result<()> {
+    use vmm_core::backend::InspectionState;
+
+    let (dir, pool, ctl) = setup()?;
+    let backend = open(&pool, &ctl, options(dir.path()))?;
+    for (slot, (name, retiring)) in [("unreachable", false), ("retiring", true)]
+        .into_iter()
+        .enumerate()
+    {
+        let def = support::definition("scope", name, AccessMode::ReadWrite);
+        backend.catalog().save(&SavedBoot {
+            identity: BootIdentity {
+                sandbox: def.key.clone(),
+                instance_id: name.into(),
+                boot_token_hash: [1; 32],
+            },
+            name: name.into(),
+            slot: slot as u32,
+            vm: None,
+            scope: support::scope("scope"),
+            definition: def,
+            encrypted_token: vec![],
+            disks: vec![],
+            writers: vec![],
+            retiring,
+            retired: false,
+            helper: false,
+            share_ports: Default::default(),
+        })?;
+        ctl.lock()
+            .unwrap()
+            .create_vm(&VmSpec {
+                name,
+                memory_bytes: 128 << 20,
+                vcpus: 1,
+                initrd: &[],
+                cmdline: "",
+                volumes: &[],
+            })
+            .unwrap();
+    }
+    let before = backend.inventory()?.len();
+    let report = backend.inspect_live_vms().await?;
+    for (name, state) in [
+        ("unreachable", InspectionState::Unverified),
+        ("retiring", InspectionState::Retiring),
+    ] {
+        assert!(report.iter().any(|vm| {
+            vm.state == state
+                && vm
+                    .boot
+                    .as_ref()
+                    .is_some_and(|boot| boot.instance_id == name)
+        }));
+    }
+    assert_eq!(backend.inventory()?.len(), before);
+    Ok(())
+}
+
 #[test]
 fn disk_accounting_measures_extents_and_only_token_named_stage_files() -> Result<()> {
     use crate::extent::BLOCK_BYTES;

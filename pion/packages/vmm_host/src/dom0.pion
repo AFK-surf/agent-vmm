@@ -17,9 +17,10 @@ struct Boot {
 }
 
 struct LiveVm {
-  boot : Boot
+  boot : Option[Boot]
   vm_id : String
   quiesced : Bool
+  state : String
 }
 
 fn field(value : json::JsonValue, name : String) -> Result[json::JsonValue, String] {
@@ -103,7 +104,12 @@ fn exchange(w : World, conn : dial::LocalConn, request : String, limit : Int) ->
 fn carrier_alive(w : World, lock_path : String) -> Result[Unit, String] {
   let lock = io(fs::open_read_nofollow(w, lock_path))?
   let held = fs::try_lock_whole(w, lock)
+  let unlocked = match held {
+    Ok(true) => fs::unlock(w, lock)
+    _ => Ok(())
+  }
   let _ = fs::close(w, lock)
+  io(unlocked)?
   match held {
     Ok(false) => Ok(())
     Ok(true) => Err("Carrier does not hold its lock")
@@ -141,15 +147,22 @@ fn list_live(w : World, endpoint : Endpoint) -> Result[Array[LiveVm], String] {
   let live : Array[LiveVm] = []
   let vm_ids : Map[String, Bool] = Map::new()
   for entry in entries {
-    let pair = required(json::as_arr(entry), "Invalid VM inventory entry")?
-    if pair.length() != 2 { return Err("Invalid VM inventory entry") }
-    let vm_id = text_field(pair[0], "l4h_vm_id")?
+    let vm_id = text_field(entry, "l4h_vm_id")?
     if vm_ids.get(vm_id).unwrap_or(false) { return Err("Duplicate VM ID in inventory") }
     vm_ids.set(vm_id, true)
+    let status = text_field(entry, "state")?
+    let boot = match field(entry, "boot")? {
+      json::JsonValue::JNull if status == "unverified" => None
+      value => Some(parse_boot(value)?)
+    }
+    if status != "verified" && status != "retiring" && status != "unverified" {
+      return Err("Invalid VM inspection state")
+    }
     live.push(LiveVm::{
-      boot: parse_boot(field(pair[0], "boot")?)?,
+      boot,
       vm_id,
-      quiesced: required(json::as_bool(pair[1]), "Invalid VM quiesce status")?,
+      state: status,
+      quiesced: required(json::as_bool(field(entry, "quiesced")?), "Invalid VM quiesce status")?,
     })
   }
   Ok(live)

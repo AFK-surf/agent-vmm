@@ -81,6 +81,9 @@ impl Dom0Backend for CarrierDom0Backend {
     async fn list_live_vms(&self) -> Result<Vec<LiveVm>> {
         self.remote.list_live_vms().await
     }
+    async fn inspect_live_vms(&self) -> Result<Vec<InspectedVm>> {
+        self.remote.inspect_live_vms().await
+    }
     async fn set_network_policy(&self, boot: &BootIdentity, scope: &Scope) -> Result<()> {
         self.remote.set_network_policy(boot, scope).await
     }
