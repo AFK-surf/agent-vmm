@@ -1,4 +1,5 @@
 mod build;
+pub(crate) mod guest_stream;
 pub use build::RemoteBuild;
 mod image;
 pub use image::RemoteImageStage;
@@ -60,7 +61,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     backend: &dyn Dom0Backend,
 ) -> Result<()> {
-    serve(stream, backend, None).await
+    serve(stream, backend, None, false, None).await
 }
 
 /// Serve a connection accepted from VMADDR_CID_HOST on the carrier control listener.
@@ -68,13 +69,42 @@ pub async fn serve_host_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     backend: &Arc<crate::backend::LocalDom0Backend>,
 ) -> Result<()> {
-    serve(stream, backend.as_ref(), Some(backend)).await
+    serve(stream, backend.as_ref(), Some(backend), false, None).await
+}
+
+pub enum DaemonAccess {
+    Remote,
+    TrustedUnix,
+    Carrier,
+}
+
+/// Serve one daemon request, exchanging the admission slot after an upgrade.
+pub async fn serve_daemon_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    backend: &Arc<crate::backend::LocalDom0Backend>,
+    access: DaemonAccess,
+    control: tokio::sync::OwnedSemaphorePermit,
+    streams: Arc<tokio::sync::Semaphore>,
+) -> Result<()> {
+    serve(
+        stream,
+        backend.as_ref(),
+        (!matches!(access, DaemonAccess::Remote)).then_some(backend),
+        matches!(access, DaemonAccess::TrustedUnix),
+        Some((control, streams)),
+    )
+    .await
 }
 
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     backend: &dyn Dom0Backend,
     host: Option<&Arc<crate::backend::LocalDom0Backend>>,
+    trusted_unix: bool,
+    admission: Option<(
+        tokio::sync::OwnedSemaphorePermit,
+        Arc<tokio::sync::Semaphore>,
+    )>,
 ) -> Result<()> {
     let (version, r): (u32, Request) =
         tokio::time::timeout(Duration::from_secs(30), read(&mut stream))
@@ -82,6 +112,118 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             .map_err(|_| Error::Interrupted)??;
     if version != 1 {
         return Err(Error::Invalid("dom0 protocol version"));
+    }
+    let _permit = match admission {
+        Some((control, streams))
+            if matches!(
+                &r,
+                Request::StreamExec { .. }
+                    | Request::StreamLogs { .. }
+                    | Request::AcquireBuild(..)
+                    | Request::AcquireWorkspace(..)
+                    | Request::StageImage(..)
+                    | Request::StageErofs { .. }
+            ) =>
+        {
+            drop(control);
+            match streams.try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => return write(&mut stream, &Err::<(), _>(Fault::Interrupted)).await,
+            }
+        }
+        Some((control, _)) => Some(control),
+        None => None,
+    };
+    use vmm_guest_proto::rpc::Call;
+    let (boot, call) = match r {
+        Request::StreamExec { boot, request } => (boot, Call::Exec(request)),
+        Request::StreamLogs { boot, request } => (boot, Call::ReadLogs(request)),
+        Request::InspectExit(boot) => {
+            let result = host
+                .ok_or(Fault::Fenced)
+                .and_then(|local| local.exit_code(&boot).map_err(Fault::from));
+            return write(&mut stream, &result).await;
+        }
+        Request::Start(ref start) if start.kind.is_some() => {
+            let result = match host {
+                Some(local) => local
+                    .start_workload(
+                        Launch {
+                            definition: &start.definition,
+                            scope: &start.scope,
+                            image: &start.image,
+                            volumes: &start.volumes,
+                            boot: &start.boot,
+                            boot_token: &start.token,
+                        },
+                        start.kind,
+                    )
+                    .await
+                    .map_err(Fault::from),
+                None => Err(Fault::Fenced),
+            };
+            return write(&mut stream, &result).await;
+        }
+        r => return serve_request(stream, backend, host, trusted_unix, r).await,
+    };
+    guest_stream::serve(stream, host, &boot, call).await
+}
+
+async fn serve_request<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    backend: &dyn Dom0Backend,
+    host: Option<&Arc<crate::backend::LocalDom0Backend>>,
+    trusted_unix: bool,
+    r: Request,
+) -> Result<()> {
+    if let Request::SetProjectService(service) = r {
+        let result = match host {
+            Some(local) => local
+                .set_project_service(service)
+                .await
+                .map_err(Fault::from),
+            None => Err(Fault::Fenced),
+        };
+        return write(&mut stream, &result).await;
+    }
+    if let Request::RemoveProjectService {
+        project_scope,
+        scope_generation,
+        service_name,
+    } = r
+    {
+        let result = match host {
+            Some(local) => local
+                .remove_project_service(&project_scope, scope_generation, &service_name)
+                .await
+                .map_err(Fault::from),
+            None => Err(Fault::Fenced),
+        };
+        return write(&mut stream, &result).await;
+    }
+    if let Request::ClearBuildkitCache = r {
+        let result = match host {
+            Some(local) => local.clear_buildkit_cache().await.map_err(Fault::from),
+            None => Err(Fault::Fenced),
+        };
+        return write(&mut stream, &result).await;
+    }
+    if let Request::SetHostShares { shares } = r {
+        let result = match host.filter(|_| trusted_unix) {
+            Some(local) => local.set_host_shares(shares).await.map_err(Fault::from),
+            None => Err(Fault::Fenced),
+        };
+        return write(&mut stream, &result).await;
+    }
+    if let Request::SetPortForwards { boot, forwards } = r {
+        let result = match host.filter(|_| trusted_unix) {
+            Some(local) => local
+                .set_port_forwards(&boot, forwards)
+                .await
+                .map_err(Fault::from),
+            None => Err(Fault::Fenced),
+        };
+        return write(&mut stream, &result).await;
     }
     if let Request::AcquireBuild(scope, network, quota, id) = r {
         return build::serve(stream, host, *scope, network, quota, &id).await;
@@ -226,6 +368,7 @@ impl Dom0Backend for RemoteDom0Client {
     }
     async fn start_vm(&self, l: Launch<'_>) -> Result<VMIncarnation> {
         self.rpc(Request::Start(Box::new(Start {
+            kind: None,
             definition: l.definition.clone(),
             scope: l.scope.clone(),
             image: l.image.clone(),

@@ -35,17 +35,33 @@ pub struct CarrierStatus {
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Status,
-    EnsureStarted { operation_id: String },
-    Stop { force: bool },
-    SetHostShares { shares: Shares },
-    PunchPoolRange { offset: u64, len: u64 },
-    OpenVsock { port: u32 },
+    EnsureStarted {
+        operation_id: String,
+    },
+    Stop {
+        force: bool,
+    },
+    SetHostShares {
+        shares: Shares,
+    },
+    SetPortForwards {
+        boot: vmm_core::BootIdentity,
+        forwards: Vec<vmm_dom0::port_forward::PortForward>,
+    },
+    PunchPoolRange {
+        offset: u64,
+        len: u64,
+    },
+    OpenVsock {
+        port: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
     Status(CarrierStatus),
     Stream,
+    PortForwards(Vec<vmm_dom0::port_forward::PortForward>),
     Error(String),
 }
 

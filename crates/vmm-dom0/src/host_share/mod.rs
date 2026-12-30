@@ -32,6 +32,7 @@ pub trait RemoteShareDialer: Send + Sync {
 pub(crate) struct Shares(Mutex<BTreeMap<(String, String), Export>>);
 struct Export {
     port: u16,
+    root: Option<watch::Sender<Option<Arc<File>>>>,
     end: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -41,7 +42,7 @@ impl Shares {
         &self,
         instance: &str,
         name: &str,
-        root: &Path,
+        root: Option<&Path>,
         read_only: bool,
         source: Ipv4Addr,
         gateway: SocketAddrV4,
@@ -51,10 +52,8 @@ impl Shares {
         if let Some(export) = map.get(&key) {
             return Ok(export.port);
         }
-        let root = Arc::new(File::open(root)?);
-        if !root.metadata()?.is_dir() {
-            return Err(Error::Invalid("share directory"));
-        }
+        let root = root.map(open_root).transpose()?;
+        let (root, mut current_root) = watch::channel(root);
         let listener = TcpListener::bind(gateway).await?;
         let port = listener.local_addr()?.port();
         let (end, mut stopped) = watch::channel(false);
@@ -64,11 +63,12 @@ impl Shares {
             loop {
                 tokio::select! {biased;
                     _=stopped.changed()=>break,
+                    _=current_root.changed()=>conns.shutdown().await,
                     Some(_)=conns.join_next(), if !conns.is_empty()=>{},
                     accepted=listener.accept(), if conns.len()<64=>{
                         let Ok((s,peer))=accepted else{break;};
-                        if peer.ip()==source{
-                            conns.spawn(serve_stream(s,root.clone(),name.clone(),read_only,stopped.clone()));
+                        if peer.ip() == source && let Some(root) = current_root.borrow().clone() {
+                            conns.spawn(serve_stream(s,root,name.clone(),read_only,stopped.clone()));
                         }
                     }
                 }
@@ -76,7 +76,15 @@ impl Shares {
             drop(listener);
             while conns.join_next().await.is_some() {}
         });
-        map.insert(key, Export { port, end, task });
+        map.insert(
+            key,
+            Export {
+                port,
+                root: Some(root),
+                end,
+                task,
+            },
+        );
         Ok(port)
     }
 
@@ -123,10 +131,36 @@ impl Shares {
             drop(listener);
             while conns.join_next().await.is_some() {}
         });
-        map.insert(key, Export { port, end, task });
+        map.insert(
+            key,
+            Export {
+                port,
+                root: None,
+                end,
+                task,
+            },
+        );
         Ok(port)
     }
 
+    pub async fn replace_roots(
+        &self,
+        previous: &BTreeMap<String, std::path::PathBuf>,
+        next: &BTreeMap<String, std::path::PathBuf>,
+    ) -> Result<()> {
+        let roots = next
+            .iter()
+            .map(|(id, path)| Ok((id, open_root(path)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        for ((_, id), export) in self.0.lock().await.iter() {
+            if let Some(root) = &export.root
+                && previous.get(id) != next.get(id)
+            {
+                root.send_replace(roots.get(id).cloned());
+            }
+        }
+        Ok(())
+    }
     pub async fn revoke(&self, instance: &str) {
         let mut map = self.0.lock().await;
         let keys = map
@@ -140,6 +174,37 @@ impl Shares {
                 let _ = export.task.await;
             }
         }
+    }
+}
+
+fn open_root(path: &Path) -> Result<Arc<File>> {
+    let root = Arc::new(File::open(path)?);
+    if !root.metadata()?.is_dir() {
+        return Err(Error::Invalid("share directory"));
+    }
+    Ok(root)
+}
+
+impl crate::backend::LocalDom0Backend {
+    pub(crate) async fn set_host_shares(
+        &self,
+        shares: BTreeMap<String, std::path::PathBuf>,
+    ) -> Result<()> {
+        if shares
+            .iter()
+            .any(|(id, path)| id.is_empty() || !path.is_absolute())
+        {
+            return Err(Error::Invalid("host share name or path"));
+        }
+        let _effects = self.effects.lock().await;
+        let previous = self
+            .host_shares
+            .read()
+            .map_err(|_| Error::Interrupted)?
+            .clone();
+        self.shares.replace_roots(&previous, &shares).await?;
+        *self.host_shares.write().map_err(|_| Error::Interrupted)? = shares;
+        Ok(())
     }
 }
 

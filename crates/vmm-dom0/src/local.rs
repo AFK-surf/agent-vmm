@@ -42,6 +42,8 @@ pub struct Dom0Config {
     #[serde(default)]
     builder_archive: Option<PathBuf>,
     #[serde(default)]
+    buildkit_cache_bytes: Option<u64>,
+    #[serde(default)]
     builder_digest: Option<String>,
     #[serde(default)]
     emergency_bytes: Option<u64>,
@@ -77,6 +79,7 @@ impl LocalDom0Handle {
         let mut listeners = JoinSet::new();
         listeners.spawn(async move { boot.serve(boot_listener).await });
         listeners.spawn(dns.serve(backend.clone()));
+        listeners.spawn(crate::main_exit::watch(backend.clone()));
         Self { backend, listeners }
     }
     /// Wait for either guest listener to stop, then stop the other listener.
@@ -170,6 +173,7 @@ impl Dom0Config {
         options.helper_image = Some(digest);
         options.builder_image = builder.as_ref().map(|(_, d)| *d);
         options.host_shares = self.host_shares;
+        options.buildkit_cache_bytes = self.buildkit_cache_bytes;
 
         let boot_address = (options.gateway, options.boot_port);
         let fw = NftablesDriver::new(self.interface.clone())?;

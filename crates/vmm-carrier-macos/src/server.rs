@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use crate::protocol::*;
+use crate::{client::CarrierClient, protocol::*};
 use std::{io, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -7,6 +7,7 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+use vmm_dom0::port_forward::PortForwards;
 
 pub struct GuestStream {
     pub stream: UnixStream,
@@ -52,11 +53,16 @@ async fn connection<H: CarrierHypervisor>(
     machine: Arc<Mutex<H>>,
     control_permit: OwnedSemaphorePermit,
     streams: Arc<Semaphore>,
+    forwards: Arc<Mutex<PortForwards>>,
+    carrier: CarrierClient,
 ) -> io::Result<()> {
     let (version, req): (u8, Request) =
         timeout(Duration::from_secs(10), read(&mut socket)).await??;
     // After a data upgrade, a long-lived copy occupies only a data-stream slot.
-    let _permit = if matches!(req, Request::OpenVsock { port } if port != CONTROL_PORT) {
+    let _permit = if matches!(req, Request::OpenVsock { port } if port != CONTROL_PORT)
+        || matches!(req, Request::SetPortForwards { .. })
+    {
+        drop(control_permit);
         let Ok(permit) = streams.try_acquire_owned() else {
             return write(
                 &mut socket,
@@ -64,7 +70,6 @@ async fn connection<H: CarrierHypervisor>(
             )
             .await;
         };
-        drop(control_permit);
         permit
     } else {
         control_permit
@@ -72,6 +77,47 @@ async fn connection<H: CarrierHypervisor>(
     let result: io::Result<_> = async {
         if version != 1 {
             return Err(io::Error::other("unsupported carrier protocol"));
+        }
+        if let Request::SetPortForwards {
+            boot,
+            forwards: requested,
+        } = req
+        {
+            let dom0 = carrier.dom0();
+            let endpoint = dom0.guest_address(&boot).await.map_err(io::Error::other)?;
+            if requested.iter().any(|f| {
+                (*f.listen.ip() != std::net::Ipv4Addr::LOCALHOST && !f.listen.ip().is_unspecified())
+                    || f.guest_port == endpoint.port()
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid carrier port forward",
+                ));
+            }
+            let owner = boot.clone();
+            let bound = forwards
+                .lock()
+                .await
+                .replace(&boot, requested, move |mut tcp, port| {
+                    let carrier = carrier.clone();
+                    let boot = owner.clone();
+                    async move {
+                        let dom0 = carrier.dom0();
+                        let before = dom0.guest_address(&boot).await.map_err(io::Error::other)?;
+                        let mut guest = carrier.connect_guest_rpc(*before.ip(), port).await?;
+                        let after = dom0.guest_address(&boot).await.map_err(io::Error::other)?;
+                        if before != after {
+                            return Err(io::Error::other("guest boot changed"));
+                        }
+                        tokio::io::copy_bidirectional(&mut tcp, &mut guest).await?;
+                        Ok(())
+                    }
+                })
+                .await?;
+            return Ok((Reply::PortForwards(bound), None));
+        }
+        if matches!(req, Request::Stop { .. }) {
+            forwards.lock().await.clear();
         }
         let mut vm = machine.lock().await;
         match req {
@@ -93,6 +139,7 @@ async fn connection<H: CarrierHypervisor>(
                 .await??;
                 return Ok((Reply::Status(status), None));
             }
+            Request::SetPortForwards { .. } => unreachable!(),
             Request::SetHostShares { shares } => vm.set_host_shares(shares).await?,
             Request::PunchPoolRange { offset, len } => vm.punch(offset, len).await?,
             Request::OpenVsock { port } => {
@@ -131,18 +178,45 @@ pub async fn serve<H: CarrierHypervisor + 'static>(
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
     tokio::pin!(stop);
+    let socket_path = socket
+        .local_addr()?
+        .as_pathname()
+        .ok_or_else(|| io::Error::other("carrier socket must have a path"))?
+        .to_owned();
+    let carrier = CarrierClient::new(socket_path);
+    let forwards = Arc::new(Mutex::new(PortForwards::default()));
     let permits = Arc::new(Semaphore::new(256));
     let streams = Arc::new(Semaphore::new(1024));
+    let check_forwards = {
+        let forwards = forwards.clone();
+        let carrier = carrier.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let owners = forwards.lock().await.owners();
+                let dom0 = carrier.dom0();
+                for boot in owners {
+                    if let Ok(Err(vmm_core::Error::Fenced | vmm_core::Error::Missing(_))) =
+                        timeout(Duration::from_secs(5), dom0.guest_address(&boot)).await
+                    {
+                        forwards.lock().await.remove(&boot);
+                    }
+                }
+            }
+        }
+    };
+    tokio::pin!(check_forwards);
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut stop => break,
+            _ = &mut check_forwards => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = socket.accept() => {
                 let (client,_) = accepted?;
                 let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
                 let machine = machine.clone();
-                connections.spawn(connection(client, machine, permit, streams.clone()));
+                connections.spawn(connection(client, machine, permit, streams.clone(), forwards.clone(), carrier.clone()));
             }
         }
     }

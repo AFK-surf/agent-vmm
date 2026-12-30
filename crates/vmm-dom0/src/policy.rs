@@ -14,6 +14,7 @@ use vmm_core::{BootIdentity, Error, Result, Scope, ServiceRoute};
 pub(crate) struct Routes {
     pub sources: BTreeMap<Ipv4Addr, BootIdentity>,
     pub local: BTreeMap<String, ServiceRoute>,
+    pub project: BTreeMap<crate::project_service::RouteKey, Ipv4Addr>,
     pub external: BTreeMap<String, ExternalServiceRoute>,
 }
 impl Routes {
@@ -43,18 +44,27 @@ impl LocalDom0Backend {
                 self.cfg.gateway,
                 b.share_ports.get(&m.share_id).copied().unwrap_or(0),
             );
-            let port = if let Some(path) = self.cfg.host_shares.get(&m.share_id) {
+            let path = self
+                .host_shares
+                .read()
+                .map_err(|_| Error::Interrupted)?
+                .get(&m.share_id)
+                .cloned();
+            let dialer = self.remote_share_dialer();
+            let port = if path.is_some()
+                || (dialer.is_none() && b.share_ports.contains_key(&m.share_id))
+            {
                 self.shares
                     .export(
                         &b.identity.instance_id,
                         &m.share_id,
-                        path,
+                        path.as_deref(),
                         m.read_only,
                         src,
                         listen,
                     )
                     .await?
-            } else if let Some(dialer) = self.remote_share_dialer() {
+            } else if let Some(dialer) = dialer {
                 self.shares
                     .export_remote(
                         &b.identity.instance_id,
@@ -87,7 +97,7 @@ impl LocalDom0Backend {
         let mut routes = self.routes.lock().await;
         self.replace_firewall(&mut routes)
     }
-    fn replace_firewall(&self, routes: &mut Routes) -> Result<()> {
+    pub(crate) fn replace_firewall(&self, routes: &mut Routes) -> Result<()> {
         let mut policies = BTreeMap::new();
         let mut sources = BTreeMap::new();
         for b in self
@@ -108,6 +118,11 @@ impl LocalDom0Backend {
                 local.insert(SocketAddrV4::new(r.vip, r.port));
             }
             let ip = self.slot(&b)?;
+            for &(vip, source) in routes.project.keys() {
+                if source == ip {
+                    local.insert(vip);
+                }
+            }
             if sources.insert(ip, b.identity.clone()).is_some() {
                 return Err(Error::Fenced);
             }
@@ -182,6 +197,7 @@ impl LocalDom0Backend {
         if route.vip.octets()[..3] != [100, 127, 254]
             || route.port == 0
             || route.port == self.cfg.rpc_port
+            || self.project_services()?.iter().any(|r| r.vip == route.vip)
         {
             return Err(Error::Invalid("service route endpoint"));
         }
@@ -302,6 +318,7 @@ impl LocalDom0Backend {
                 .await?;
         }
         self.shares.revoke(&b.identity.instance_id).await;
+        self.refresh_project_services().await?;
         self.apply_firewall().await
     }
 }

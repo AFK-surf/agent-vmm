@@ -3,6 +3,8 @@ use vmm_core::{backend::*, *};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Start {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::launch::WorkloadKind>,
     pub definition: SandboxDefinition,
     pub scope: Scope,
     pub image: ImageArtifact,
@@ -45,6 +47,29 @@ pub(super) enum Request {
     OpenGuestRuntime(BootIdentity),
     AcquireWorkspace(String, Option<String>, AccessMode),
     MemorySummary,
+    ClearBuildkitCache,
+    SetProjectService(crate::project_service::Service),
+    RemoveProjectService {
+        project_scope: String,
+        scope_generation: u64,
+        service_name: String,
+    },
+    InspectExit(BootIdentity),
+    SetHostShares {
+        shares: std::collections::BTreeMap<String, std::path::PathBuf>,
+    },
+    SetPortForwards {
+        boot: BootIdentity,
+        forwards: Vec<crate::port_forward::PortForward>,
+    },
+    StreamExec {
+        boot: BootIdentity,
+        request: vmm_guest_proto::rpc::ExecRequest,
+    },
+    StreamLogs {
+        boot: BootIdentity,
+        request: vmm_guest_proto::rpc::ReadLogsRequest,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,6 +133,14 @@ pub(super) async fn dispatch(backend: &dyn Dom0Backend, r: Request) -> Result<se
         | Request::AcquireWorkspace(..)
         | Request::OpenGuestRuntime(_)
         | Request::GuestAddress(_)
+        | Request::SetPortForwards { .. }
+        | Request::SetHostShares { .. }
+        | Request::InspectExit(_)
+        | Request::StreamExec { .. }
+        | Request::StreamLogs { .. }
+        | Request::SetProjectService(_)
+        | Request::RemoveProjectService { .. }
+        | Request::ClearBuildkitCache
         | Request::MemorySummary => {
             return Err(Error::Fenced);
         }

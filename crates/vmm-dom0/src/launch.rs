@@ -21,6 +21,13 @@ use vmm_guest_proto::{
 };
 use vmm_l4hctl::{DiskVolume, IsolatedNic, VmSpec, VmState};
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkloadKind {
+    Container,
+    Machine,
+}
+
 fn device(n: usize) -> Result<String> {
     // l4h assigns virtio-blk devices in attach order.
     let name = match n {
@@ -64,10 +71,15 @@ fn workload(l: &Launch<'_>, d: Defaults, subid_caps: bool) -> WorkloadSpec {
     }
 }
 impl LocalDom0Backend {
+    pub(crate) fn exit_code(&self, boot: &BootIdentity) -> Result<Option<i32>> {
+        Ok(self.catalog().boot(boot)?.exit_code)
+    }
+
     pub(crate) async fn launch(
         &self,
         l: Launch<'_>,
         helper: Option<(&str, bool)>,
+        kind: Option<WorkloadKind>,
     ) -> Result<VMIncarnation> {
         if l.boot.sandbox != l.definition.key
             || l.scope.id != l.boot.sandbox.scope_id
@@ -88,7 +100,11 @@ impl LocalDom0Backend {
             .iter()
             .find(|b| b.identity.instance_id == l.boot.instance_id)
         {
-            if b.identity != *l.boot || b.retiring || b.retired {
+            if b.identity != *l.boot
+                || b.retiring
+                || b.retired
+                || b.auto_stop != matches!(kind, Some(WorkloadKind::Container))
+            {
                 return Err(Error::Fenced);
             }
             return self.authenticate(b.clone()).await.map(|v| v.incarnation);
@@ -125,6 +141,8 @@ impl LocalDom0Backend {
             retiring: false,
             retired: false,
             helper: helper.is_some(),
+            auto_stop: matches!(kind, Some(WorkloadKind::Container)),
+            exit_code: None,
             share_ports: Default::default(),
         };
         let id = image_id(l.image.manifest_digest);
@@ -172,9 +190,13 @@ impl LocalDom0Backend {
             volumes.push(VolumeMount {
                 name: m.volume_id.clone(),
                 disk: encrypted(
-                    helper
-                        .map(|(object, _)| object.to_owned())
-                        .unwrap_or(volume_id(&v.scope_id, &v.volume_id)?),
+                    match helper {
+                        Some((_, true)) if v.volume_id == "buildkit-cache" => {
+                            crate::build_vm::CACHE_DISK.into()
+                        }
+                        Some((object, _)) => object.into(),
+                        None => volume_id(&v.scope_id, &v.volume_id)?,
+                    },
                     ro,
                 )?,
                 mount_path: m.guest_path.clone(),
@@ -208,6 +230,14 @@ impl LocalDom0Backend {
                 read_only: m.read_only,
             })
             .collect();
+        let mut workload = workload(&l, defaults, helper.is_some_and(|(_, build)| build));
+        if b.auto_stop {
+            workload.keep_alive_idle = false;
+            if workload.entrypoint.is_empty() && workload.cmd.is_empty() {
+                self.stop(&b.identity, true).await?;
+                return Err(Error::Invalid("container main command"));
+            }
+        }
         let cfg = BootConfig {
             version: boot::BOOT_CONFIG_VERSION,
             instance_id: l.boot.instance_id.clone(),
@@ -232,7 +262,7 @@ impl LocalDom0Backend {
             volumes,
             host_shares: shares,
             workspace_path: Some("/workspace".into()),
-            workload: workload(&l, defaults, helper.is_some_and(|(_, build)| build)),
+            workload,
         };
         let pool = self.pool.clone();
         let disks_to_format = b.writers.clone();
@@ -365,6 +395,7 @@ impl LocalDom0Backend {
         b.vm = Some(inc.clone());
         self.catalog().save(&b)?;
         self.catalog().confirm(&b.disks)?;
+        self.refresh_project_services().await?;
         Ok(LiveVm {
             incarnation: inc,
             quiesced,
@@ -455,6 +486,7 @@ impl LocalDom0Backend {
             return Ok(());
         }
         b.retiring = true;
+        self.port_forwards.lock().await.remove(id);
         catalog.save(&b)?;
         let mut clean_unmount = false;
         if let Some(vm) = self.present(&b, &self.inventory()?)? {
@@ -489,6 +521,11 @@ impl LocalDom0Backend {
         let _lock = self.effects.lock().await;
         self.runtime(b)?;
         let ip = self.slot(&self.catalog().boot(b)?)?;
-        Ok(tokio::net::TcpStream::connect(SocketAddrV4::new(ip, port)).await?)
+        Ok(tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect(SocketAddrV4::new(ip, port)),
+        )
+        .await
+        .map_err(|_| Error::Interrupted)??)
     }
 }

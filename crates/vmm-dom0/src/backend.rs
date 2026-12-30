@@ -39,6 +39,7 @@ pub struct Options {
     pub slot_address: fn(u32) -> Option<Ipv4Addr>,
     pub boot_timeout: Duration,
     pub helper_image: Option<Digest>,
+    pub buildkit_cache_bytes: Option<u64>,
     pub builder_image: Option<Digest>,
     pub host_shares: BTreeMap<String, PathBuf>,
     /// The Linux memory report of dom0.
@@ -61,6 +62,7 @@ impl Options {
             slot_address: boot::slot_address,
             boot_timeout: Duration::from_secs(60),
             helper_image: None,
+            buildkit_cache_bytes: None,
             builder_image: None,
             host_shares: BTreeMap::new(),
             meminfo: "/proc/meminfo".into(),
@@ -74,10 +76,12 @@ pub struct LocalDom0Backend {
     pub(crate) sealer: Arc<dyn KeySealer>,
     pub(crate) firewall: Arc<dyn FirewallDriver>,
     pub(crate) proxies: Proxies,
+    pub(crate) port_forwards: Mutex<crate::port_forward::PortForwards>,
     pub(crate) boots: BootServer,
     pub(crate) switch: u64,
     pub(crate) effects: Mutex<()>,
     pub(crate) routes: Mutex<crate::policy::Routes>,
+    pub(crate) host_shares: std::sync::RwLock<BTreeMap<String, PathBuf>>,
     pub(crate) shares: crate::host_share::Shares,
     pub(crate) remote_shares:
         std::sync::RwLock<Option<Arc<dyn crate::host_share::RemoteShareDialer>>>,
@@ -99,7 +103,7 @@ impl LocalDom0Backend {
     pub fn open(
         pool: Arc<Pool>,
         ctl: Control,
-        cfg: Options,
+        mut cfg: Options,
         sealer: Arc<dyn KeySealer>,
         firewall: Arc<dyn FirewallDriver>,
         boots: BootServer,
@@ -144,6 +148,7 @@ impl LocalDom0Backend {
             recovery,
             pool,
             ctl,
+            host_shares: std::sync::RwLock::new(std::mem::take(&mut cfg.host_shares)),
             cfg,
             sealer,
             firewall,
@@ -151,6 +156,7 @@ impl LocalDom0Backend {
             boots,
             switch,
             effects: Mutex::new(()),
+            port_forwards: Mutex::default(),
             routes: Mutex::new(crate::policy::Routes {
                 local: routes,
                 ..Default::default()
@@ -317,28 +323,7 @@ impl Dom0Backend for LocalDom0Backend {
         Ok(())
     }
     async fn start_vm(&self, l: Launch<'_>) -> Result<VMIncarnation> {
-        let ids = l
-            .volumes
-            .iter()
-            .map(|v| volume_id(&v.scope_id, &v.volume_id))
-            .collect::<Result<std::collections::BTreeSet<_>>>()?;
-        let mut guards = Vec::new();
-        for id in ids {
-            guards.push(self.mounts.acquire(id).await?);
-        }
-        let _lock = self.effects.lock().await;
-        for m in &l.definition.mounts {
-            if m.access == AccessMode::ReadOnly {
-                let v = l
-                    .volumes
-                    .iter()
-                    .find(|v| v.scope_id == l.scope.id && v.volume_id == m.volume_id)
-                    .ok_or(Error::Missing("volume"))?;
-                self.initialize_for_read(v, &volume_id(&v.scope_id, &v.volume_id)?)
-                    .await?;
-            }
-        }
-        self.launch(l, None).await
+        self.start_workload(l, None).await
     }
     async fn list_live_vms(&self) -> Result<Vec<LiveVm>> {
         let _lock = self.effects.lock().await;
@@ -494,5 +479,36 @@ impl Dom0Backend for LocalDom0Backend {
                 Ok(data)
             })
             .await
+    }
+}
+
+impl LocalDom0Backend {
+    pub(crate) async fn start_workload(
+        &self,
+        l: Launch<'_>,
+        kind: Option<crate::launch::WorkloadKind>,
+    ) -> Result<VMIncarnation> {
+        let ids = l
+            .volumes
+            .iter()
+            .map(|v| volume_id(&v.scope_id, &v.volume_id))
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        let mut guards = Vec::new();
+        for id in ids {
+            guards.push(self.mounts.acquire(id).await?);
+        }
+        let _lock = self.effects.lock().await;
+        for m in &l.definition.mounts {
+            if m.access == AccessMode::ReadOnly {
+                let v = l
+                    .volumes
+                    .iter()
+                    .find(|v| v.scope_id == l.scope.id && v.volume_id == m.volume_id)
+                    .ok_or(Error::Missing("volume"))?;
+                self.initialize_for_read(v, &volume_id(&v.scope_id, &v.volume_id)?)
+                    .await?;
+            }
+        }
+        self.launch(l, None, kind).await
     }
 }

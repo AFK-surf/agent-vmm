@@ -18,7 +18,7 @@ use tokio_rustls::{
 };
 use vmm_dom0::{
     local::{Dom0Config, Result, TlsConfig, private_dir},
-    remote::serve_connection,
+    remote::{DaemonAccess, serve_daemon_connection},
 };
 
 fn acceptor(c: &TlsConfig) -> Result<TlsAcceptor> {
@@ -64,18 +64,41 @@ pub async fn run() -> Result<()> {
         Some(path) => Some(bind_unix(&path).await?),
         None => None,
     };
+    // SAFETY: geteuid reads a process property and takes no arguments.
+    let uid = unsafe { libc::geteuid() };
     let control_server = async {
+        let stream_permits = Arc::new(Semaphore::new(1024));
         let permits = Arc::new(Semaphore::new(128));
         loop {
             let permit = permits.clone().acquire_owned().await?;
             let b = backend.clone();
+            let streams = stream_permits.clone();
             tokio::select! {
-                s=optional(unix.as_ref().map(UnixListener::accept))=>{let (s,_)=s?;tokio::spawn(async move{let _permit=permit;let _=serve_connection(s,b.as_ref()).await;});},
-                s=async{match &tls{Some((tcp,a))=>tcp.accept().await.map(|(s,_)|(s,a.clone())),None=>std::future::pending().await}}=>{
-                    let (s,a)=s?;
-                    tokio::spawn(async move{
-                        let _permit=permit;
-                        if let Ok(Ok(s))=tokio::time::timeout(Duration::from_secs(10),a.accept(s)).await{let _=serve_connection(s,b.as_ref()).await;}
+                accepted = optional(unix.as_ref().map(UnixListener::accept)) => {
+                    let (socket, _) = accepted?;
+                    let access = if socket.peer_cred().is_ok_and(|cred| cred.uid() == uid) {
+                        DaemonAccess::TrustedUnix
+                    } else {
+                        DaemonAccess::Remote
+                    };
+                    tokio::spawn(async move {
+                        let _ = serve_daemon_connection(socket, &b, access, permit, streams).await;
+                    });
+                }
+                accepted = async {
+                    match &tls {
+                        Some((listener, acceptor)) => listener.accept().await
+                            .map(|(socket, _)| (socket, acceptor.clone())),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let (socket, acceptor) = accepted?;
+                    tokio::spawn(async move {
+                        if let Ok(Ok(socket)) = tokio::time::timeout(
+                            Duration::from_secs(10), acceptor.accept(socket)
+                        ).await {
+                            let _ = serve_daemon_connection(socket, &b, DaemonAccess::Remote, permit, streams).await;
+                        }
                     });
                 }
             }

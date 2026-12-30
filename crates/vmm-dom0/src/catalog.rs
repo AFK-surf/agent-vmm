@@ -34,6 +34,10 @@ pub(crate) struct SavedBoot {
     pub retiring: bool,
     pub retired: bool,
     pub helper: bool,
+    #[serde(default)]
+    pub auto_stop: bool,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
     pub share_ports: std::collections::BTreeMap<String, u16>,
 }
 

@@ -40,6 +40,7 @@ impl LocalDom0Backend {
             keep.insert(overlay_id(k, o)?);
         }
         keep.extend(self.catalog().transient_objects()?);
+        keep.insert(crate::build_vm::CACHE_DISK.into());
         for b in self.catalog().boots()?.into_iter().filter(|b| !b.retired) {
             keep.insert(image_id(b.definition.manifest_digest));
             keep.extend(b.disks);

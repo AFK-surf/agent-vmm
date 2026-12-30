@@ -365,6 +365,8 @@ async fn gateway_dns_scopes_aliases_and_upstream_by_live_source_over_udp_and_tcp
         retiring: false,
         retired: false,
         helper: false,
+        auto_stop: false,
+        exit_code: None,
         share_ports: Default::default(),
     };
     ctl.lock()
@@ -522,6 +524,8 @@ async fn dns_registers_resolved_fake_ips_and_blocks_reserved_fake_ips() -> Resul
         retiring: false,
         retired: false,
         helper: false,
+        auto_stop: false,
+        exit_code: None,
         share_ports: Default::default(),
     };
     ctl.lock()
@@ -754,6 +758,8 @@ async fn memory_summary_adds_running_workload_vms_by_environment_for_the_host_on
             retiring: false,
             retired: false,
             helper,
+            auto_stop: false,
+            exit_code: None,
             share_ports: Default::default(),
         })?;
         if name == "lost" {
@@ -1227,5 +1233,186 @@ async fn erofs_bundle_local_and_remote_streaming_short_circuit_and_rejects_adver
         assert_eq!(b.disk_accounting()?.0, 0);
     }
 
+    Ok(())
+}
+
+async fn running_guest_fixture() -> Result<(
+    tempfile::TempDir,
+    Arc<LocalDom0Backend>,
+    TcpListener,
+    BootIdentity,
+)> {
+    let (dir, pool, ctl) = setup()?;
+    let guest = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let mut cfg = options(dir.path());
+    cfg.rpc_port = guest.local_addr()?.port();
+    cfg.slot_address = |_| Some(Ipv4Addr::LOCALHOST);
+    let backend = Arc::new(open(&pool, &ctl, cfg)?);
+    let definition = support::definition("project", "server", AccessMode::ReadWrite);
+    let identity = BootIdentity {
+        sandbox: definition.key.clone(),
+        instance_id: "instance".into(),
+        boot_token_hash: [7; 32],
+    };
+    let id = ctl
+        .lock()
+        .unwrap()
+        .create_vm(&VmSpec {
+            name: "stream-vm",
+            memory_bytes: 128 << 20,
+            vcpus: 1,
+            initrd: &[],
+            cmdline: "",
+            volumes: &[],
+        })
+        .unwrap();
+    backend.catalog().save(&SavedBoot {
+        identity: identity.clone(),
+        name: "stream-vm".into(),
+        slot: 0,
+        vm: Some(VMIncarnation {
+            boot: identity.clone(),
+            l4h_vm_id: id.to_string(),
+            slot_ip: Ipv4Addr::LOCALHOST,
+            started_at: 0,
+        }),
+        encrypted_token: backend
+            .sealer
+            .seal(identity.instance_id.as_bytes(), b"test-token")?,
+        definition,
+        scope: support::scope("project"),
+        disks: vec![],
+        writers: vec![],
+        retiring: false,
+        retired: false,
+        helper: false,
+        share_ports: Default::default(),
+        auto_stop: false,
+        exit_code: None,
+    })?;
+
+    Ok((dir, backend, guest, identity))
+}
+
+#[tokio::test]
+async fn live_guest_stream_keeps_control_slot_available() -> Result<()> {
+    let (_dir, backend, guest_listener, identity) = running_guest_fixture().await?;
+    let control = Arc::new(tokio::sync::Semaphore::new(1));
+    let streams = Arc::new(tokio::sync::Semaphore::new(1));
+    let (mut client, server) = tokio::io::duplex(4096);
+    let task = tokio::spawn({
+        let backend = backend.clone();
+        let permit = control.clone().try_acquire_owned().unwrap();
+        let streams = streams.clone();
+        async move {
+            crate::remote::serve_daemon_connection(
+                server,
+                &backend,
+                crate::remote::DaemonAccess::Carrier,
+                permit,
+                streams,
+            )
+            .await
+        }
+    });
+    let request = serde_json::json!([1, {"StreamLogs": {
+        "boot": identity, "request": {
+            "tail_records": 3, "follow": true, "after_cursor": null, "since_unix_nanos": null
+        }
+    }}]);
+    let request = serde_json::to_vec(&request)?;
+    client.write_u32(request.len() as u32).await?;
+    client.write_all(&request).await?;
+    let (guest, _) = guest_listener.accept().await?;
+    let n = client.read_u32().await?;
+    let mut response = vec![0; n as usize];
+    client.read_exact(&mut response).await?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response)?,
+        serde_json::json!({"Ok":null})
+    );
+    assert_eq!(streams.available_permits(), 0);
+
+    let permit = control.try_acquire_owned().unwrap();
+    let (mut inspect, server) = tokio::io::duplex(4096);
+    let check = async {
+        let request = serde_json::to_vec(&serde_json::json!([1, {"InspectExit": identity}]))?;
+        inspect.write_u32(request.len() as u32).await?;
+        inspect.write_all(&request).await?;
+        let n = inspect.read_u32().await?;
+        let mut response = vec![0; n as usize];
+        inspect.read_exact(&mut response).await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response)?,
+            serde_json::json!({"Ok":null})
+        );
+        Result::Ok(())
+    };
+    let (served, checked) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            crate::remote::serve_daemon_connection(
+                server,
+                &backend,
+                crate::remote::DaemonAccess::Carrier,
+                permit,
+                streams
+            ),
+            check
+        )
+    })
+    .await
+    .unwrap();
+    served?;
+    checked?;
+    drop(client);
+    drop(guest);
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn main_exit_observer_records_exit_and_retires_the_exact_boot() -> Result<()> {
+    use vmm_guest_proto::{
+        frame::{ServerFrame, write_frame},
+        rpc::{ExitStatus, MainState, Reply},
+    };
+    let (_dir, backend, listener, boot) = running_guest_fixture().await?;
+    let mut saved = backend.catalog().boot(&boot)?;
+    saved.auto_stop = true;
+    backend.catalog().save(&saved)?;
+
+    let watcher = tokio::spawn(crate::main_exit::watch(backend.clone()));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut wait, _) = listener.accept().await?;
+        let n = wait.read_u32().await?;
+        wait.read_exact(&mut vec![0; n as usize]).await?;
+        let mut response = Vec::new();
+        write_frame(
+            &mut response,
+            &ServerFrame::Done(Ok(Reply::Main(MainState::Exited {
+                exit: ExitStatus {
+                    code: 23,
+                    signal: None,
+                },
+                exited_unix_nanos: 0,
+            }))),
+        )?;
+        wait.write_all(&response).await?;
+        // Closing the power-off connection exercises forced cleanup.
+        let (power, _) = listener.accept().await?;
+        drop(power);
+        loop {
+            if backend.catalog().boot(&boot)?.retired {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Result::Ok(())
+    })
+    .await
+    .unwrap()?;
+    watcher.abort();
+    assert_eq!(backend.exit_code(&boot)?, Some(23));
+    assert!(backend.inventory()?.is_empty());
     Ok(())
 }
