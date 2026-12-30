@@ -1,0 +1,958 @@
+// Layer 3: GUI Compose review & consent state adapter over `vmm_dev::validate_compose`.
+//
+// Zero duplicate YAML parsing or validation rules: `vmm_dev::validate_compose` is the sole
+// parser/validator shared with the CLI. This module holds only the GUI review model,
+// per-item external host path consent state, JSON transport between Worker and UI, and
+// verified launch-plan construction.
+
+import "json"
+import "vmm_dev"
+
+// ---------------------------------------------------------------------------
+// Shared string utility helpers for `vmm_gui`
+// ---------------------------------------------------------------------------
+
+fn str_sub(s : String, start : Int, end_excl : Int) -> String {
+  let n = s.length()
+  let a = if start < 0 { 0 } else if start > n { n } else { start }
+  let b = if end_excl < a { a } else if end_excl > n { n } else { end_excl }
+  let sb = StringBuilder::new()
+  let mut i = a
+  while i < b {
+    sb.write_byte(s[i].to_byte())
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn trim_ws(s : String) -> String {
+  let n = s.length()
+  let mut a = 0
+  while a < n && (s[a] == 32 || s[a] == 9 || s[a] == 13 || s[a] == 10) {
+    a += 1
+  }
+  let mut b = n
+  while b > a && (s[b - 1] == 32 || s[b - 1] == 9 || s[b - 1] == 13 || s[b - 1] == 10) {
+    b -= 1
+  }
+  str_sub(s, a, b)
+}
+
+fn str_starts_with(s : String, pfx : String) -> Bool {
+  s.length() >= pfx.length() && str_sub(s, 0, pfx.length()) == pfx
+}
+
+fn str_contains(hay : String, needle : String) -> Bool {
+  hay.contains(needle)
+}
+
+fn split_colon(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    if i == n || s[i] == 58 {
+      out.push(str_sub(s, start, i))
+      start = i + 1
+    }
+    i += 1
+  }
+  out
+}
+
+pub struct ComposeHardIssue {
+  line : Int
+  key : String
+  reason : String
+}
+
+pub struct ComposeExternalMount {
+  id : String
+  line : Int
+  service : String
+  host_path : String
+  guest_path : String
+  read_only : Bool
+  is_build_context : Bool
+  approved : Bool
+}
+
+pub struct ComposeRelativeMount {
+  service : String
+  host_path : String
+  guest_path : String
+  read_only : Bool
+}
+
+pub struct ComposeServiceSpec {
+  name : String
+  image : String
+  env : Array[(String, String)]
+  entrypoint : Option[Array[String]]
+  command : Option[Array[String]]
+  ports : Array[vmm_dev::PortForward]
+  workdir : Option[String]
+  mounts : Array[vmm_dev::VolumeMountSpec]
+}
+
+pub struct ComposeReview {
+  req_gen : Int
+  review_id : Int
+  raw_file_path : String
+  file_path : String
+  project_name : String
+  project_scope : String
+  services : Array[ComposeServiceSpec]
+  hard_issues : Array[ComposeHardIssue]
+  external_mounts : Array[ComposeExternalMount]
+  relative_mounts : Array[ComposeRelativeMount]
+  validation : Option[vmm_dev::ComposeValidation]
+}
+
+pub struct ComposeServicePlan {
+  service : String
+  image : String
+  env : Array[(String, String)]
+  entrypoint : Option[Array[String]]
+  command : Option[Array[String]]
+  ports : Array[vmm_dev::PortForward]
+  workdir : Option[String]
+  mounts : Array[vmm_dev::VolumeMountSpec]
+  host_shares : Array[vmm_dev::HostShareSpec]
+  plan_fingerprint : String
+}
+
+pub fn ComposeReview::empty() -> ComposeReview {
+  ComposeReview::{
+    req_gen: 0,
+    review_id: 0,
+    raw_file_path: "",
+    file_path: "",
+    project_name: "",
+    project_scope: "",
+    services: [],
+    hard_issues: [],
+    external_mounts: [],
+    relative_mounts: [],
+    validation: None,
+  }
+}
+
+pub fn ComposeReview::has_hard_issues(self : ComposeReview) -> Bool {
+  self.hard_issues.length() > 0
+}
+
+pub fn ComposeReview::approved_count(self : ComposeReview) -> Int {
+  let mut c = 0
+  for m in self.external_mounts {
+    if m.approved { c += 1 }
+  }
+  c
+}
+
+pub fn ComposeReview::can_launch(self : ComposeReview) -> Bool {
+  if self.has_hard_issues() || self.services.length() == 0 || self.review_id <= 0 {
+    return false
+  }
+  for m in self.external_mounts {
+    if m.is_build_context && !m.approved {
+      return false
+    }
+  }
+  if self.external_mounts.length() == 0 {
+    return true
+  }
+  self.approved_count() > 0
+}
+
+pub fn ComposeReview::toggle_mount(self : ComposeReview, id : String) -> ComposeReview {
+  let next : Array[ComposeExternalMount] = []
+  for m in self.external_mounts {
+    if m.id == id {
+      next.push(ComposeExternalMount::{ ..m, approved: !m.approved })
+    } else {
+      next.push(m)
+    }
+  }
+  ComposeReview::{ ..self, external_mounts: next }
+}
+
+pub fn ComposeReview::set_all_approved(self : ComposeReview, approved : Bool) -> ComposeReview {
+  let next : Array[ComposeExternalMount] = []
+  for m in self.external_mounts {
+    next.push(ComposeExternalMount::{ ..m, approved })
+  }
+  ComposeReview::{ ..self, external_mounts: next }
+}
+
+pub fn ComposeReview::approved_ids_json(self : ComposeReview) -> String {
+  let arr : Array[json::JsonValue] = []
+  for m in self.external_mounts {
+    if m.approved {
+      arr.push(json::JsonValue::JStr(m.id))
+    }
+  }
+  json::stringify(json::JsonValue::JArr(arr))
+}
+
+/// Convert `vmm_dev::ComposeValidation` (the single canonical parser & validator) into a
+/// `ComposeReview` for GUI consent display. Every external mount and external build context
+/// starts unchecked (`approved: false`).
+pub fn compose_review_from_validation(
+  cv : vmm_dev::ComposeValidation,
+  project_name : String,
+  review_id : Int,
+  req_gen~ : Int = 1,
+  raw_file_path~ : String = "",
+  project_scope~ : String = "",
+) -> ComposeReview {
+  let hard : Array[ComposeHardIssue] = []
+  for iss in cv.hard_errors {
+    hard.push(ComposeHardIssue::{ line: iss.line, key: "compose", reason: iss.reason })
+  }
+
+  let services : Array[ComposeServiceSpec] = []
+  let ext : Array[ComposeExternalMount] = []
+  let rel : Array[ComposeRelativeMount] = []
+  let mut ext_seq = 0
+
+  for svc in cv.services {
+    if svc.restart != "no" {
+      hard.push(ComposeHardIssue::{
+        line: svc.line,
+        key: "restart",
+        reason: "GUI 暂不支持自动重启策略 'restart: \{svc.restart}'（请设为 'no' 或改用 CLI `vmm compose up` 启动）",
+      })
+    }
+    services.push(ComposeServiceSpec::{
+      name: svc.name,
+      image: svc.image,
+      env: svc.environment,
+      entrypoint: svc.entrypoint,
+      command: svc.command,
+      ports: svc.ports,
+      workdir: svc.workdir,
+      mounts: svc.mounts,
+    })
+    for sh in svc.host_shares {
+      let mut ext_line = 0
+      for em in cv.external_mounts {
+        if em.host_path == sh.host_path && em.read_only == sh.read_only {
+          ext_line = em.line
+          break
+        }
+      }
+      if ext_line > 0 {
+        ext_seq += 1
+        ext.push(ComposeExternalMount::{
+          id: "ext-\{ext_seq}",
+          line: ext_line,
+          service: svc.name,
+          host_path: sh.host_path,
+          guest_path: sh.guest_path,
+          read_only: sh.read_only,
+          is_build_context: false,
+          approved: false,
+        })
+      } else {
+        rel.push(ComposeRelativeMount::{
+          service: svc.name,
+          host_path: sh.host_path,
+          guest_path: sh.guest_path,
+          read_only: sh.read_only,
+        })
+      }
+    }
+    match svc.build {
+      Some(b) => {
+        let mut ext_line = 0
+        for em in cv.external_mounts {
+          if em.host_path == b.path && em.read_only {
+            ext_line = em.line
+            break
+          }
+        }
+        if ext_line > 0 {
+          ext_seq += 1
+          ext.push(ComposeExternalMount::{
+            id: "ext-\{ext_seq}",
+            line: ext_line,
+            service: svc.name,
+            host_path: b.path,
+            guest_path: "(build context)",
+            read_only: true,
+            is_build_context: true,
+            approved: false,
+          })
+        }
+      }
+      None => ()
+    }
+  }
+
+  let orig_raw = if raw_file_path.length() > 0 { raw_file_path } else { cv.file }
+  ComposeReview::{
+    req_gen,
+    review_id,
+    raw_file_path: orig_raw,
+    file_path: cv.file,
+    project_name,
+    project_scope,
+    services,
+    hard_issues: hard,
+    external_mounts: ext,
+    relative_mounts: rel,
+    validation: Some(cv),
+  }
+}
+
+/// Worker-side entry point: delegates YAML parsing, path canonicalization, and validation
+/// exclusively to `vmm_dev::validate_compose`.
+pub fn review_compose_file(
+  w : World,
+  canon_file_path : String,
+  project_name : String,
+  review_id : Int,
+  req_gen~ : Int = 1,
+  raw_file_path~ : String = "",
+  project_scope~ : String = "",
+) -> Result[ComposeReview, String] {
+  let resolved = expand_compose_file_path(w, canon_file_path)?
+  let cv = vmm_dev::validate_compose(w, resolved)?
+  let orig_raw = if raw_file_path.length() > 0 { raw_file_path } else { canon_file_path }
+  Ok(compose_review_from_validation(
+    cv,
+    project_name,
+    review_id,
+    req_gen=req_gen,
+    raw_file_path=orig_raw,
+    project_scope=project_scope,
+  ))
+}
+
+fn compose_env_equal(a : Array[(String, String)], b : Array[(String, String)]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    let (ak, av) = a[i]
+    let (bk, bv) = b[i]
+    if ak != bk || av != bv { return false }
+  }
+  true
+}
+
+fn compose_ports_equal(a : Array[vmm_dev::PortForward], b : Array[vmm_dev::PortForward]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i].listen != b[i].listen || a[i].guest_port != b[i].guest_port { return false }
+  }
+  true
+}
+
+fn compose_mounts_equal(a : Array[vmm_dev::VolumeMountSpec], b : Array[vmm_dev::VolumeMountSpec]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i].volume_id != b[i].volume_id || a[i].guest_path != b[i].guest_path || a[i].read_only != b[i].read_only {
+      return false
+    }
+  }
+  true
+}
+
+fn compose_shares_equal(a : Array[vmm_dev::HostShareSpec], b : Array[vmm_dev::HostShareSpec]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i].host_path != b[i].host_path || a[i].guest_path != b[i].guest_path || a[i].read_only != b[i].read_only {
+      return false
+    }
+  }
+  true
+}
+
+/// Re-validate `held.raw_file_path`, `held.file_path`, top-level `name:` / `project_scope`,
+/// and full service configuration via `vmm_dev::validate_compose` right before launch.
+pub fn verify_compose_review_unchanged(
+  w : World,
+  held : ComposeReview,
+  state_dir~ : String = "",
+) -> Result[Unit, String] {
+  if held.raw_file_path.length() > 0 {
+    let cur_canon = expand_compose_file_path(w, held.raw_file_path)?
+    if cur_canon != held.file_path {
+      return Err("Compose 文件路径已漂移（审阅时为 \{held.file_path}，当前解析为 \{cur_canon}），请重新审阅后再启动")
+    }
+  }
+  let fresh_project = vmm_dev::compose_project_strict(w, held.file_path)?
+  if held.project_name.length() > 0 && fresh_project != held.project_name {
+    return Err("Compose 顶层项目名已变更（审阅时为 \{held.project_name}，当前为 \{fresh_project}），请重新审阅后再启动")
+  }
+  if state_dir.length() > 0 && held.project_scope.length() > 0 {
+    let fresh_scope = vmm_dev::compose_project_scope(w, state_dir, fresh_project)?
+    if fresh_scope != held.project_scope {
+      return Err("Compose 项目作用域已变更，请重新审阅后再启动")
+    }
+  }
+  let fresh_cv = vmm_dev::validate_compose(w, held.file_path)?
+  if fresh_cv.hard_errors.length() > 0 {
+    let first = fresh_cv.hard_errors[0]
+    return Err("Compose 文件已变更且包含不支持项（L\{first.line}）：\{first.reason}，请重新审阅")
+  }
+  match held.validation {
+    None => return Err("审阅计划缺少权威校验快照，请重新审阅")
+    Some(orig) => {
+      if fresh_cv.directory != orig.directory || fresh_cv.volumes.length() != orig.volumes.length() {
+        return Err("Compose 项目目录或数据卷声明在审阅后发生变更，请重新审阅后再启动")
+      }
+      for i in 0..<orig.volumes.length() {
+        if orig.volumes[i] != fresh_cv.volumes[i] {
+          return Err("Compose 数据卷声明在审阅后发生变更，请重新审阅后再启动")
+        }
+      }
+      if fresh_cv.external_mounts.length() != orig.external_mounts.length() {
+        return Err("Compose 外部路径列表在审阅后发生变更，请重新审阅后再启动")
+      }
+      for i in 0..<orig.external_mounts.length() {
+        let a = orig.external_mounts[i]
+        let b = fresh_cv.external_mounts[i]
+        if a.host_path != b.host_path || a.read_only != b.read_only {
+          return Err("宿主机目录路径已漂移（审阅时为 \{a.host_path}，当前解析为 \{b.host_path}），请重新审阅后再启动")
+        }
+      }
+      if fresh_cv.services.length() != orig.services.length() {
+        return Err("Compose 服务列表在审阅后发生变更，请重新审阅后再启动")
+      }
+      for i in 0..<orig.services.length() {
+        let a = orig.services[i]
+        let b = fresh_cv.services[i]
+        if a.name != b.name ||
+        a.image != b.image ||
+        a.configuration != b.configuration ||
+        a.restart != b.restart ||
+        a.route_port != b.route_port ||
+        !compose_env_equal(a.environment, b.environment) ||
+        !compose_ports_equal(a.ports, b.ports) ||
+        !compose_mounts_equal(a.mounts, b.mounts) ||
+        !compose_shares_equal(a.host_shares, b.host_shares) {
+          return Err("服务 \{a.name} 的配置或路径在审阅后发生变更，请重新审阅后再启动")
+        }
+        match (a.build, b.build) {
+          (None, None) => ()
+          (Some(ba), Some(bb)) => {
+            if ba.path != bb.path || ba.dockerfile != bb.dockerfile {
+              return Err("服务 \{a.name} 的构建上下文路径已漂移，请重新审阅后再启动")
+            }
+          }
+          _ => return Err("服务 \{a.name} 的构建配置在审阅后发生变更，请重新审阅后再启动")
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Serialize `ComposeReview` to JSON for Worker -> UI transfer (zero YAML parsing on UI thread).
+pub fn encode_compose_review_json(rev : ComposeReview) -> String {
+  let svcs : Array[json::JsonValue] = []
+  for s in rev.services {
+    svcs.push(json::JsonValue::JObj([
+      json::field("name", json::JsonValue::JStr(s.name)),
+      json::field("image", json::JsonValue::JStr(s.image)),
+    ]))
+  }
+  let hards : Array[json::JsonValue] = []
+  for h in rev.hard_issues {
+    hards.push(json::JsonValue::JObj([
+      json::field("line", json::JsonValue::JInt(h.line.to_int64())),
+      json::field("key", json::JsonValue::JStr(h.key)),
+      json::field("reason", json::JsonValue::JStr(h.reason)),
+    ]))
+  }
+  let exts : Array[json::JsonValue] = []
+  for m in rev.external_mounts {
+    exts.push(json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(m.id)),
+      json::field("line", json::JsonValue::JInt(m.line.to_int64())),
+      json::field("service", json::JsonValue::JStr(m.service)),
+      json::field("host_path", json::JsonValue::JStr(m.host_path)),
+      json::field("guest_path", json::JsonValue::JStr(m.guest_path)),
+      json::field("read_only", json::JsonValue::JBool(m.read_only)),
+      json::field("is_build_context", json::JsonValue::JBool(m.is_build_context)),
+    ]))
+  }
+  let rels : Array[json::JsonValue] = []
+  for r in rev.relative_mounts {
+    rels.push(json::JsonValue::JObj([
+      json::field("service", json::JsonValue::JStr(r.service)),
+      json::field("host_path", json::JsonValue::JStr(r.host_path)),
+      json::field("guest_path", json::JsonValue::JStr(r.guest_path)),
+      json::field("read_only", json::JsonValue::JBool(r.read_only)),
+    ]))
+  }
+  json::stringify(json::JsonValue::JObj([
+    json::field("req_gen", json::JsonValue::JInt(rev.req_gen.to_int64())),
+    json::field("review_id", json::JsonValue::JInt(rev.review_id.to_int64())),
+    json::field("file_path", json::JsonValue::JStr(rev.file_path)),
+    json::field("project_name", json::JsonValue::JStr(rev.project_name)),
+    json::field("services", json::JsonValue::JArr(svcs)),
+    json::field("hard_issues", json::JsonValue::JArr(hards)),
+    json::field("external_mounts", json::JsonValue::JArr(exts)),
+    json::field("relative_mounts", json::JsonValue::JArr(rels)),
+  ]))
+}
+
+pub fn decode_compose_review_json(raw : String) -> Result[ComposeReview, String] {
+  let root = json::parse(raw)?
+  let req_gen = match json::obj_get(root, "req_gen") {
+    Some(v) => json::as_int(v).unwrap_or(0L).to_int()
+    None => 0
+  }
+  let review_id = match json::obj_get(root, "review_id") {
+    Some(v) => json::as_int(v).unwrap_or(0L).to_int()
+    None => 0
+  }
+  let file_path = vmm_dev::json_text(root, "file_path").unwrap_or("")
+  let project_name = vmm_dev::json_text(root, "project_name").unwrap_or("")
+  let services : Array[ComposeServiceSpec] = []
+  match json::obj_get(root, "services") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          services.push(ComposeServiceSpec::{
+            name: vmm_dev::json_text(item, "name").unwrap_or(""),
+            image: vmm_dev::json_text(item, "image").unwrap_or(""),
+            env: [],
+            entrypoint: None,
+            command: None,
+            ports: [],
+            workdir: None,
+            mounts: [],
+          })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  let hard_issues : Array[ComposeHardIssue] = []
+  match json::obj_get(root, "hard_issues") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          let line = match json::obj_get(item, "line") {
+            Some(lv) => json::as_int(lv).unwrap_or(0L).to_int()
+            None => 0
+          }
+          hard_issues.push(ComposeHardIssue::{
+            line,
+            key: vmm_dev::json_text(item, "key").unwrap_or(""),
+            reason: vmm_dev::json_text(item, "reason").unwrap_or(""),
+          })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  let external_mounts : Array[ComposeExternalMount] = []
+  match json::obj_get(root, "external_mounts") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          let line = match json::obj_get(item, "line") {
+            Some(lv) => json::as_int(lv).unwrap_or(0L).to_int()
+            None => 0
+          }
+          let ro = match json::obj_get(item, "read_only") {
+            Some(rv) => json::as_bool(rv).unwrap_or(false)
+            None => false
+          }
+          let is_bc = match json::obj_get(item, "is_build_context") {
+            Some(bv) => json::as_bool(bv).unwrap_or(false)
+            None => false
+          }
+          external_mounts.push(ComposeExternalMount::{
+            id: vmm_dev::json_text(item, "id").unwrap_or(""),
+            line,
+            service: vmm_dev::json_text(item, "service").unwrap_or(""),
+            host_path: vmm_dev::json_text(item, "host_path").unwrap_or(""),
+            guest_path: vmm_dev::json_text(item, "guest_path").unwrap_or(""),
+            read_only: ro,
+            is_build_context: is_bc,
+            approved: false,
+          })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  let relative_mounts : Array[ComposeRelativeMount] = []
+  match json::obj_get(root, "relative_mounts") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          let ro = match json::obj_get(item, "read_only") {
+            Some(rv) => json::as_bool(rv).unwrap_or(false)
+            None => false
+          }
+          relative_mounts.push(ComposeRelativeMount::{
+            service: vmm_dev::json_text(item, "service").unwrap_or(""),
+            host_path: vmm_dev::json_text(item, "host_path").unwrap_or(""),
+            guest_path: vmm_dev::json_text(item, "guest_path").unwrap_or(""),
+            read_only: ro,
+          })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  Ok(ComposeReview::{
+    req_gen,
+    review_id,
+    raw_file_path: file_path,
+    file_path,
+    project_name,
+    project_scope: "",
+    services,
+    hard_issues,
+    external_mounts,
+    relative_mounts,
+    validation: None,
+  })
+}
+
+/// Build verified `vmm_dev::ComposeService` launch entries strictly from the Worker-held
+/// `ComposeValidation` and submitted `(review_id, approved_ids_json)` for shared project-level
+/// execution via `vmm_dev::compose_up_with_hooks`.
+pub fn build_verified_compose_services(
+  held : ComposeReview,
+  submitted_review_id : Int,
+  approved_ids_json : String,
+) -> Result[(String, Array[(vmm_dev::ComposeService, String)]), String] {
+  if held.review_id <= 0 || held.review_id != submitted_review_id {
+    return Err("Compose 审阅计划已过期，请重新读取文件")
+  }
+  if held.has_hard_issues() {
+    let first = held.hard_issues[0]
+    return Err("存在不支持的配置（L\{first.line}）：\{first.reason}")
+  }
+  let orig = match held.validation {
+    Some(cv) => cv
+    None => return Err("审阅计划缺少权威校验快照，请重新读取文件")
+  }
+  if orig.services.length() == 0 {
+    return Err("Compose 文件中未找到可启动的服务")
+  }
+
+  let raw_arr = match json::as_arr(json::parse(approved_ids_json)?) {
+    Some(a) => a
+    None => return Err("无效的外部目录授权列表")
+  }
+  let approved_set : Map[String, Bool] = Map::new()
+  for item in raw_arr {
+    match json::as_str(item) {
+      Some(id) if id.length() > 0 => {
+        let mut found = false
+        for em in held.external_mounts {
+          if em.id == id {
+            found = true
+            break
+          }
+        }
+        if !found {
+          return Err("无效的外部目录授权项：\{id}")
+        }
+        approved_set.set(id, true)
+      }
+      _ => return Err("无效的外部目录授权项")
+    }
+  }
+  if held.external_mounts.length() > 0 && approved_set.length() == 0 {
+    return Err("请先勾选同意至少一项外部宿主机目录")
+  }
+
+  // Block any service whose external build context was not explicitly approved
+  for em in held.external_mounts {
+    if em.is_build_context && !approved_set.get(em.id).unwrap_or(false) {
+      return Err("服务 \{em.service} 的外部构建上下文（\{em.host_path}）尚未勾选同意，无法启动")
+    }
+  }
+
+  let out : Array[(vmm_dev::ComposeService, String)] = []
+  for svc in orig.services {
+    let filtered_shares : Array[vmm_dev::HostShareSpec] = []
+    let fp_shares : Array[json::JsonValue] = []
+    for sh in svc.host_shares {
+      let mut is_ext = false
+      let mut ext_approved = false
+      for em in held.external_mounts {
+        if !em.is_build_context && em.service == svc.name && em.host_path == sh.host_path && em.guest_path == sh.guest_path && em.read_only == sh.read_only {
+          is_ext = true
+          if approved_set.get(em.id).unwrap_or(false) {
+            ext_approved = true
+          }
+        }
+      }
+      if !is_ext || ext_approved {
+        filtered_shares.push(sh)
+        fp_shares.push(json::JsonValue::JObj([
+          json::field("host_path", json::JsonValue::JStr(sh.host_path)),
+          json::field("guest_path", json::JsonValue::JStr(sh.guest_path)),
+          json::field("read_only", json::JsonValue::JBool(sh.read_only)),
+        ]))
+      }
+    }
+    let merged_env : Array[(String, String)] = []
+    let mut has_proj_env = false
+    for kv in svc.environment {
+      let (k, _) = kv
+      if k == "VMM_COMPOSE_PROJECT" { has_proj_env = true }
+      merged_env.push(kv)
+    }
+    if !has_proj_env {
+      merged_env.push(("VMM_COMPOSE_PROJECT", held.project_name))
+    }
+    let next_svc = vmm_dev::ComposeService::{
+      ..svc,
+      environment: merged_env,
+      host_shares: filtered_shares,
+    }
+    let fp = json::stringify(json::JsonValue::JObj([
+      json::field("service", json::JsonValue::JStr(svc.name)),
+      json::field("image", json::JsonValue::JStr(svc.image)),
+      json::field("configuration", json::JsonValue::JStr(svc.configuration)),
+      json::field("shares", json::JsonValue::JArr(fp_shares)),
+    ]))
+    out.push((next_svc, fp))
+  }
+  Ok((held.project_name, out))
+}
+
+/// Build verified launch plans strictly from the Worker-held `ComposeReview` and the
+/// submitted `(review_id, approved_ids_json)`. Leaves `share_id` empty so `vmm_dev`
+/// allocates globally unique share IDs inside `with_state_lock`.
+pub fn build_verified_compose_plans(
+  held : ComposeReview,
+  submitted_review_id : Int,
+  approved_ids_json : String,
+) -> Result[(String, Array[ComposeServicePlan]), String] {
+  if held.review_id <= 0 || held.review_id != submitted_review_id {
+    return Err("Compose 审阅计划已过期，请重新读取文件")
+  }
+  if held.has_hard_issues() {
+    let first = held.hard_issues[0]
+    return Err("存在不支持的配置（L\{first.line}）：\{first.reason}")
+  }
+  if held.services.length() == 0 {
+    return Err("Compose 文件中未找到可启动的服务")
+  }
+
+  let raw_arr = match json::as_arr(json::parse(approved_ids_json)?) {
+    Some(a) => a
+    None => return Err("无效的外部目录授权列表")
+  }
+  let approved_set : Map[String, Bool] = Map::new()
+  for item in raw_arr {
+    match json::as_str(item) {
+      Some(id) if id.length() > 0 => {
+        let mut found = false
+        for em in held.external_mounts {
+          if em.id == id {
+            found = true
+            break
+          }
+        }
+        if !found {
+          return Err("无效的外部目录授权项：\{id}")
+        }
+        approved_set.set(id, true)
+      }
+      _ => return Err("无效的外部目录授权项")
+    }
+  }
+  if held.external_mounts.length() > 0 && approved_set.length() == 0 {
+    return Err("请先勾选同意至少一项外部宿主机目录")
+  }
+
+  let plans : Array[ComposeServicePlan] = []
+  for svc in held.services {
+    let shares : Array[vmm_dev::HostShareSpec] = []
+    let fp_shares : Array[json::JsonValue] = []
+    for rm in held.relative_mounts {
+      if rm.service == svc.name {
+        shares.push(vmm_dev::HostShareSpec::{
+          share_id: "",
+          host_path: rm.host_path,
+          guest_path: rm.guest_path,
+          read_only: rm.read_only,
+        })
+        fp_shares.push(json::JsonValue::JObj([
+          json::field("host_path", json::JsonValue::JStr(rm.host_path)),
+          json::field("guest_path", json::JsonValue::JStr(rm.guest_path)),
+          json::field("read_only", json::JsonValue::JBool(rm.read_only)),
+        ]))
+      }
+    }
+    for em in held.external_mounts {
+      if em.service == svc.name && approved_set.get(em.id).unwrap_or(false) {
+        shares.push(vmm_dev::HostShareSpec::{
+          share_id: "",
+          host_path: em.host_path,
+          guest_path: em.guest_path,
+          read_only: em.read_only,
+        })
+        fp_shares.push(json::JsonValue::JObj([
+          json::field("host_path", json::JsonValue::JStr(em.host_path)),
+          json::field("guest_path", json::JsonValue::JStr(em.guest_path)),
+          json::field("read_only", json::JsonValue::JBool(em.read_only)),
+        ]))
+      }
+    }
+    let fp = json::stringify(json::JsonValue::JObj([
+      json::field("service", json::JsonValue::JStr(svc.name)),
+      json::field("image", json::JsonValue::JStr(svc.image)),
+      json::field("shares", json::JsonValue::JArr(fp_shares)),
+    ]))
+    plans.push(ComposeServicePlan::{
+      service: svc.name,
+      image: svc.image,
+      env: svc.env,
+      entrypoint: svc.entrypoint,
+      command: svc.command,
+      ports: svc.ports,
+      workdir: svc.workdir,
+      mounts: svc.mounts,
+      host_shares: shares,
+      plan_fingerprint: fp,
+    })
+  }
+  Ok((held.project_name, plans))
+}
+
+/// Derive a clean project name from a compose file path (parent directory name).
+pub fn compose_project_name_from_path(file_path : String) -> String {
+  let n = file_path.length()
+  let mut last_slash = -1
+  for i in 0..<n {
+    if file_path[i] == 47 { last_slash = i }
+  }
+  if last_slash <= 0 {
+    return "compose"
+  }
+  let mut prev_slash = -1
+  for i in 0..<last_slash {
+    if file_path[i] == 47 { prev_slash = i }
+  }
+  let dir = str_sub(file_path, prev_slash + 1, last_slash)
+  if dir.length() > 0 && dir != "." && dir != ".." { dir } else { "compose" }
+}
+
+/// Static sample Compose review strictly for offscreen screenshots and UI tests.
+pub fn sample_compose_external_review() -> ComposeReview {
+  ComposeReview::{
+    req_gen: 1,
+    review_id: 1,
+    raw_file_path: "~/work/checkout/compose.yaml",
+    file_path: "~/work/checkout/compose.yaml",
+    project_name: "checkout",
+    project_scope: "",
+    services: [
+      ComposeServiceSpec::{
+        name: "api-gateway",
+        image: "ghcr.io/example/checkout-api:0.9.4",
+        env: [],
+        entrypoint: None,
+        command: None,
+        ports: [],
+        workdir: None,
+        mounts: [],
+      },
+    ],
+    hard_issues: [],
+    external_mounts: [
+      ComposeExternalMount::{
+        id: "ext-1",
+        line: 6,
+        service: "api-gateway",
+        host_path: "~/.ssh",
+        guest_path: "/keys",
+        read_only: true,
+        is_build_context: false,
+        approved: false,
+      },
+      ComposeExternalMount::{
+        id: "ext-2",
+        line: 7,
+        service: "api-gateway",
+        host_path: "../shared",
+        guest_path: "/data",
+        read_only: false,
+        is_build_context: false,
+        approved: false,
+      },
+      ComposeExternalMount::{
+        id: "ext-3",
+        line: 8,
+        service: "api-gateway",
+        host_path: "/opt/certs",
+        guest_path: "/etc/ssl/custom",
+        read_only: true,
+        is_build_context: false,
+        approved: false,
+      },
+    ],
+    relative_mounts: [
+      ComposeRelativeMount::{
+        service: "api-gateway",
+        host_path: "./config",
+        guest_path: "/app/config",
+        read_only: true,
+      },
+    ],
+    validation: None,
+  }
+}
+
+/// Static sample containing both hard-blocked directives and external paths (tests only).
+pub fn sample_compose_hard_block_review() -> ComposeReview {
+  ComposeReview::{
+    req_gen: 1,
+    review_id: 2,
+    raw_file_path: "~/work/checkout/compose.yaml",
+    file_path: "~/work/checkout/compose.yaml",
+    project_name: "checkout",
+    project_scope: "",
+    services: [
+      ComposeServiceSpec::{
+        name: "api-gateway",
+        image: "ghcr.io/example/checkout-api:0.9.4",
+        env: [],
+        entrypoint: None,
+        command: None,
+        ports: [],
+        workdir: None,
+        mounts: [],
+      },
+    ],
+    hard_issues: [
+      ComposeHardIssue::{ line: 4, key: "privileged: true", reason: "privileged mode is forbidden" },
+      ComposeHardIssue::{ line: 5, key: "network_mode: host", reason: "host networking is forbidden" },
+      ComposeHardIssue::{ line: 7, key: "volumes", reason: "mounting docker.sock is forbidden" },
+    ],
+    external_mounts: [
+      ComposeExternalMount::{
+        id: "ext-1",
+        line: 8,
+        service: "api-gateway",
+        host_path: "~/.ssh",
+        guest_path: "/keys",
+        read_only: true,
+        is_build_context: false,
+        approved: false,
+      },
+    ],
+    relative_mounts: [],
+    validation: None,
+  }
+}

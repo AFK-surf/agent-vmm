@@ -1,0 +1,295 @@
+// Layer 4d: Top-level vmm-gui root composition, worker event binding, toast banner, and shortcuts.
+
+import "json"
+import "ui"
+import "view"
+import "vmm_dev"
+
+fn parse_log_batch_json(raw : String) -> Array[GuiLogEntry] {
+  let out : Array[GuiLogEntry] = []
+  match json::parse(raw) {
+    Ok(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          let ts = vmm_dev::json_text(item, "ts").unwrap_or("")
+          let level = vmm_dev::json_text(item, "level").unwrap_or("INFO")
+          let msg = match json::obj_get(item, "msg") {
+            Some(json::JsonValue::JStr(s)) => s
+            _ => ""
+          }
+          out.push(GuiLogEntry::{ ts, level, msg })
+        }
+      }
+      None => ()
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+pub fn bind_worker_events(app : VmmAppModel, worker : ui::Worker[VmmCmd, VmmEvent]) -> Unit {
+  worker.bind(fn(ev : VmmEvent) {
+    match ev {
+      VmmEvent::StateSnapshot(snapshot_json) => {
+        app.apply_state_snapshot_json(snapshot_json)
+        // Automatically sync PTY / Logs for the active running instance after snapshot/start/restart
+        sync_active_streams(app, worker)
+      }
+      VmmEvent::Toast(msg) => app.show_toast(msg, is_error=false)
+      VmmEvent::Error(msg) => app.show_toast(msg, is_error=true)
+      VmmEvent::PtyOutput(inst_id, boot_id, session_gen, text) => {
+        let (cur_id, cur_boot, cur_gen) = app.pty_stream_key.get()
+        if session_gen > 0 && (cur_id != inst_id || cur_boot != boot_id || cur_gen != session_gen) {
+          return
+        }
+        for inst in app.instances.get() {
+          if inst.id == inst_id {
+            if boot_id.length() == 0 || inst.boot_id == boot_id {
+              inst.term.feed(text)
+            }
+            break
+          }
+        }
+      }
+      VmmEvent::LogBatch(inst_id, boot_id, session_gen, batch_json, next_cursor) => {
+        let (cur_id, cur_boot, cur_gen) = app.log_stream_key.get()
+        if session_gen > 0 && (cur_id != inst_id || cur_boot != boot_id || cur_gen != session_gen) {
+          return
+        }
+        let entries = parse_log_batch_json(batch_json)
+        app.append_logs_batch(inst_id, entries, next_cursor)
+      }
+      VmmEvent::LogStreamEnded(inst_id, boot_id, session_gen) => {
+        let (cur_id, cur_boot, cur_gen) = app.log_stream_key.get()
+        if cur_id == inst_id && cur_boot == boot_id && cur_gen == session_gen {
+          app.log_stream_key.set(("", "", 0))
+        }
+      }
+      VmmEvent::ComposeReviewReady(req_gen, review_json) => {
+        let is_compose_open = match app.active_modal.get() {
+          ActiveModal::ComposeReview => true
+          _ => false
+        }
+        if !is_compose_open || req_gen != app.compose_req_gen.get() {
+          return
+        }
+        match decode_compose_review_json(review_json) {
+          Ok(rev) => {
+            app.compose_submitting.set(false)
+            app.compose_started_services.set([])
+            app.compose_review.set(rev)
+          }
+          Err(e) => {
+            app.compose_submitting.set(false)
+            app.show_toast("解析 Compose 审阅结果失败：\{e}", is_error=true)
+          }
+        }
+      }
+      VmmEvent::ComposeReviewCleared(req_gen) => {
+        if req_gen == app.compose_req_gen.get() {
+          app.compose_submitting.set(false)
+          app.compose_started_services.set([])
+          app.compose_review.set(ComposeReview::empty())
+        }
+      }
+      VmmEvent::ComposePartialProgress(req_gen, review_id, started_json, approved_json) => {
+        if req_gen == app.compose_req_gen.get() && app.compose_review.get().review_id == review_id {
+          let names : Array[String] = []
+          match json::parse(started_json) {
+            Ok(v) => match json::as_arr(v) {
+              Some(arr) => {
+                for item in arr {
+                  match json::as_str(item) {
+                    Some(s) if s.length() > 0 => names.push(s)
+                    _ => ()
+                  }
+                }
+              }
+              None => ()
+            }
+            Err(_) => ()
+          }
+          app.compose_started_services.set(names)
+          // Synchronize frozen services' mount approvals strictly from Worker's executed plan
+          let approved_set : Map[String, Bool] = Map::new()
+          match json::parse(approved_json) {
+            Ok(v) => match json::as_arr(v) {
+              Some(arr) => {
+                for item in arr {
+                  match json::as_str(item) {
+                    Some(id) if id.length() > 0 => approved_set.set(id, true)
+                    _ => ()
+                  }
+                }
+              }
+              None => ()
+            }
+            Err(_) => ()
+          }
+          let cur_rev = app.compose_review.get()
+          let next_mounts : Array[ComposeExternalMount] = []
+          for m in cur_rev.external_mounts {
+            let mut is_started = false
+            for sn in names {
+              if sn == m.service { is_started = true; break }
+            }
+            if is_started {
+              next_mounts.push(ComposeExternalMount::{ ..m, approved: approved_set.get(m.id).unwrap_or(false) })
+            } else {
+              next_mounts.push(m)
+            }
+          }
+          app.compose_review.set(ComposeReview::{ ..cur_rev, external_mounts: next_mounts })
+        }
+      }
+      VmmEvent::PortsUncertain(inst_id, boot_id) => {
+        app.mark_ports_uncertain(inst_id, boot_id)
+      }
+      VmmEvent::PortsConfirmed(inst_id, boot_id) => {
+        app.clear_ports_uncertain(inst_id, boot_id)
+      }
+      VmmEvent::ComposeLaunchSucceeded(req_gen, review_id, project_name, started_count) => {
+        let is_compose_open = match app.active_modal.get() {
+          ActiveModal::ComposeReview => true
+          _ => false
+        }
+        if is_compose_open && req_gen == app.compose_req_gen.get() && app.compose_review.get().review_id == review_id {
+          app.compose_submitting.set(false)
+          app.compose_started_services.set([])
+          app.compose_review.set(ComposeReview::empty())
+          app.close_modal_if(ModalKind::ComposeReview, 0)
+        }
+        app.show_toast("已启动 \{project_name}（\{started_count} 个服务）")
+      }
+      VmmEvent::ComposeLaunchFailed(req_gen, err_msg) => {
+        if req_gen == app.compose_req_gen.get() {
+          app.compose_submitting.set(false)
+        }
+        app.show_toast(err_msg, is_error=true)
+      }
+      VmmEvent::ModalClose(kind, req_seq) => {
+        app.close_modal_if(kind, req_seq)
+      }
+    }
+  })
+}
+
+/// Mount the full two-column vmm-gui desktop workbench into `root`.
+#render_thread
+pub fn vmm_gui_root(
+  root : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  bind_worker_events(app, worker)
+
+  root
+  .ground(fn() { app.theme.get().bg_window })
+  .padding((space_sm, space_sm, space_sm, space_sm))
+  .on_key(fn(k : view::Key) -> Bool {
+    // Esc closes active modal; outside modals, leave Esc unhandled so focused PTY receives it
+    if k.code == ui::key_escape {
+      match app.active_modal.get() {
+        ActiveModal::None => false
+        ActiveModal::ComposeReview => {
+          let g = app.bump_compose_req_gen()
+          let _ = worker.send(VmmCmd::ClearComposeReview(g))
+          app.close_modal_if(ModalKind::ComposeReview, 0)
+          true
+        }
+        _ => {
+          app.active_modal.set(ActiveModal::None)
+          true
+        }
+      }
+    } else if (k.mods & ui::mod_cmd) != 0 && k.code == ui::key_of_char('\\') {
+      match app.active_modal.get() {
+        ActiveModal::None => match app.active_tab.get() {
+          WorkbenchTab::Config => false
+          _ => {
+            app.split_console.set(!app.split_console.get())
+            sync_active_streams(app, worker)
+            true
+          }
+        }
+        _ => false
+      }
+    } else if (k.mods & ui::mod_cmd) != 0 && k.code == ui::key_of_char(',') {
+      let _ = app.open_modal(ActiveModal::Preferences)
+      true
+    } else {
+      false
+    }
+  })
+
+  // Main two-column frame (208px sidebar + 8px gap + fluid workbench)
+  root.box(fn(frame : view::View) {
+    frame.row(true).fill().gap(space_sm)
+
+    sidebar_view(frame, app, worker)
+
+    frame.box(fn(main_slot : view::View) {
+      main_slot.fill()
+      main_slot.pick(
+        fn() {
+          match app.nav_section.get() {
+            NavSection::Instance => 0
+            NavSection::Images => 1
+            NavSection::Volumes => 2
+          }
+        },
+        fn(slot : view::View, sec : Int) {
+          slot.fill()
+          if sec == 0 {
+            workbench_view(slot, app, worker)
+          } else if sec == 1 {
+            images_view(slot, app)
+          } else {
+            volumes_view(slot, app)
+          }
+        },
+        at_once=true,
+      )
+    })
+  })
+
+  // Floating toast / error banner (bottom-right)
+  root.show(
+    fn() { app.toast.get().is_some() },
+    fn(slot : view::View) {
+      let th = app.theme
+      slot
+      .over(true, edges=(None, None, Some(16.0), Some(16.0)))
+      .row(true)
+      .gap(space_sm)
+      .padding((space_md, space_sm, space_sm, space_sm))
+      .lines_up(view::Along::Middle)
+      .radius(radius_md)
+      .ground(fn() {
+        let t = th.get()
+        if app.toast_is_error.get() { t.err_wash } else { t.bg_popup }
+      })
+      .edge(fn() {
+        let t = th.get()
+        if app.toast_is_error.get() { (1.0, t.err) } else { (1.0, t.border_primary) }
+      })
+      .rigid()
+
+      slot.box(fn(txt : view::View) {
+        txt
+        .words(fn() { app.toast.get().unwrap_or("") }, look=type_xs(weight=500), one_line=true)
+        .ink(fn() {
+          let t = th.get()
+          if app.toast_is_error.get() { t.err } else { t.text_primary }
+        })
+      })
+      button(slot, th, fn() { "✕" }, kind=ButtonKind::Ghost, small=true, fn() {
+        app.toast.set(None)
+      })
+    },
+    at_once=true,
+  )
+
+  // Centered modal layer (above workspace)
+  modal_layer(root, app, worker)
+}

@@ -1,0 +1,919 @@
+// Layer 4a: Structural shell components (Sidebar, Workbench Header, 3-Tab Bar) and unified stream sync.
+
+import "signals"
+import "ui"
+import "view"
+
+/// Unified stream attachment manager: ensures the currently selected running instance
+/// attaches PTY and/or Logs whenever selection, boot_id, tab, split mode, or snapshot changes,
+/// and explicitly detaches stale streams when hidden, stopped, or switched away.
+pub fn sync_active_streams(
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  let in_instance = match app.nav_section.get() {
+    NavSection::Instance => true
+    _ => false
+  }
+  let mut want_term_inst : Option[GuiInstance] = None
+  let mut want_logs_inst : Option[GuiInstance] = None
+  if in_instance {
+    match app.current_instance() {
+      Some(inst) => match inst.status {
+        InstanceStatus::Running => {
+          let split = app.split_console.get()
+          let tab = app.active_tab.get()
+          let wt = split || match tab {
+            WorkbenchTab::Terminal => true
+            _ => false
+          }
+          let wl = split || match tab {
+            WorkbenchTab::Logs => true
+            _ => false
+          }
+          if wt { want_term_inst = Some(inst) }
+          if wl { want_logs_inst = Some(inst) }
+        }
+        _ => ()
+      }
+      None => ()
+    }
+  }
+
+  let (cur_pty_id, cur_pty_boot, _cur_pty_gen) = app.pty_stream_key.get()
+  match want_term_inst {
+    Some(inst) => {
+      let (base_cols, base_rows) = app.pty_dims.get()
+      let cols = if base_cols >= 24 { base_cols } else { 24 }
+      let rows = if base_rows >= 8 { base_rows } else { 8 }
+      if cur_pty_id != inst.id || cur_pty_boot != inst.boot_id {
+        let gen = app.next_stream_gen()
+        app.pty_stream_key.set((inst.id, inst.boot_id, gen))
+        let _ = worker.send(VmmCmd::AttachTerminal(inst.id, inst.boot_id, gen, rows, cols))
+      } else {
+        let _ = worker.send(VmmCmd::PtyResize(inst.id, rows, cols))
+      }
+    }
+    None => {
+      if cur_pty_id.length() > 0 {
+        app.pty_stream_key.set(("", "", 0))
+        let _ = worker.send(VmmCmd::DetachTerminal)
+      }
+    }
+  }
+
+  let (cur_log_id, cur_log_boot, _cur_log_gen) = app.log_stream_key.get()
+  match want_logs_inst {
+    Some(inst) => {
+      if cur_log_id != inst.id || cur_log_boot != inst.boot_id {
+        let gen = app.next_stream_gen()
+        app.log_stream_key.set((inst.id, inst.boot_id, gen))
+        let _ = worker.send(VmmCmd::AttachLogs(inst.id, inst.boot_id, gen, inst.log_cursor))
+      }
+    }
+    None => {
+      if cur_log_id.length() > 0 {
+        app.log_stream_key.set(("", "", 0))
+        let _ = worker.send(VmmCmd::DetachLogs)
+      }
+    }
+  }
+}
+
+fn status_color(th : VmmTheme, status : InstanceStatus) -> Int64 {
+  match status {
+    InstanceStatus::Running => th.ok_dot
+    InstanceStatus::Paused => th.warn
+    InstanceStatus::Unknown => th.err_dot
+    InstanceStatus::Stopped => th.text_disabled
+  }
+}
+
+fn instance_row(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+  inst : GuiInstance,
+  indented : Bool,
+) -> Unit {
+  let th = app.theme
+  let inst_id = inst.id
+  let inst_name = inst.name
+  let inst_status = inst.status
+  let left_pad = if indented { 24.0 } else { 10.0 }
+
+  parent.box(fn(row : view::View) {
+    row
+    .row(true)
+    .height(30.0)
+    .padding((left_pad, 0.0, 10.0, 0.0))
+    .gap(space_sm)
+    .lines_up(view::Along::Middle)
+    .radius(radius_sm)
+    .rigid()
+    .ground(fn() {
+      let t = th.get()
+      let active = match app.nav_section.get() {
+        NavSection::Instance => app.selected_id.get() == inst_id
+        _ => false
+      }
+      if active { t.bg_item_active } else { 0L }
+    })
+    .cursor(Some(view::Cursor::Hand))
+    .focusable(true, keys=0)
+    .says(fn() { Some(view::said(view::Role::Button, label=inst_name)) })
+    .on_press(fn() {
+      app.select_instance(inst_id)
+      sync_active_streams(app, worker)
+    })
+
+    status_dot(row, fn() { status_color(th.get(), inst_status) })
+    row.box(fn(lbl : view::View) {
+      lbl
+      .fill()
+      .words(inst_name, look=type_sm(weight=500), one_line=true)
+      .ink(fn() {
+        let t = th.get()
+        match inst_status {
+          InstanceStatus::Running => t.text_primary
+          InstanceStatus::Paused => t.text_secondary
+          InstanceStatus::Unknown => t.err
+          InstanceStatus::Stopped => t.text_tertiary
+        }
+      })
+    })
+  })
+}
+
+/// 208px quiet left sidebar: Machines, Containers (with Compose project collapse groups),
+/// Images, Volumes, and 1-line engine resource summary footer.
+pub fn sidebar_view(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  let th = app.theme
+
+  parent.box(fn(aside : view::View) {
+    aside
+    .width(sidebar_width)
+    .ground(fn() { th.get().bg_panel })
+    .edge(fn() { (1.0, th.get().border_primary) })
+    .radius(radius_xl)
+    .clips(true)
+    .rigid()
+
+    // Scrollable Machines + Containers list
+    ui::scroll_box(aside, fn(scroll : view::View) {
+      scroll.padding((10.0, space_md, 10.0, space_md)).gap(14.0)
+
+      // Machines section
+      scroll.box(fn(sec : view::View) {
+        sec.gap(space_xs)
+        sec.box(fn(head : view::View) {
+          head.row(true).height(24.0).padding((space_sm, 0.0, 2.0, 0.0)).lines_up(view::Along::Middle)
+          head.box(fn(lbl : view::View) {
+            lbl
+            .fill()
+            .words("Machines", look=type_micro(), one_line=true)
+            .ink(fn() { th.get().text_quaternary })
+          })
+          button(head, th, fn() { "+" }, kind=ButtonKind::Ghost, small=true, fn() {
+            app.create_name_field.set("")
+            app.create_image_field.set("ubuntu:24.04")
+            app.create_offline.set(false)
+            let _ = app.open_modal(ActiveModal::CreateInstance(InstanceKind::Machine))
+          })
+        })
+
+        sec.box(fn(list_box : view::View) {
+          list_box.gap(2.0)
+          list_box.each_of(
+            fn() {
+              let out : Array[GuiInstance] = []
+              for inst in app.instances.get() {
+                match inst.kind {
+                  InstanceKind::Machine => out.push(inst)
+                  InstanceKind::Container => ()
+                }
+              }
+              out
+            },
+            fn(slot : view::View, inst : GuiInstance) {
+              instance_row(slot, app, worker, inst, false)
+            },
+            at_once=true,
+          )
+        })
+      })
+
+      // Containers section (Compose project collapsible groups + standalone)
+      scroll.box(fn(sec : view::View) {
+        sec.gap(space_xs)
+        sec.box(fn(head : view::View) {
+          head.row(true).height(24.0).padding((space_sm, 0.0, 2.0, 0.0)).lines_up(view::Along::Middle)
+          head.box(fn(lbl : view::View) {
+            lbl
+            .fill()
+            .words("Containers", look=type_micro(), one_line=true)
+            .ink(fn() { th.get().text_quaternary })
+          })
+          button(head, th, fn() { "Compose" }, kind=ButtonKind::Ghost, small=true, fn() {
+            // Always start a fresh Compose review with a new monotonic req_gen
+            app.compose_path_field.set("")
+            let g = app.bump_compose_req_gen()
+            let _ = worker.send(VmmCmd::ClearComposeReview(g))
+            let _ = app.open_modal(ActiveModal::ComposeReview)
+          })
+          button(head, th, fn() { "+" }, kind=ButtonKind::Ghost, small=true, fn() {
+            app.create_name_field.set("")
+            app.create_image_field.set("alpine:latest")
+            app.create_offline.set(false)
+            let _ = app.open_modal(ActiveModal::CreateInstance(InstanceKind::Container))
+          })
+        })
+
+        // Compose project groups
+        sec.box(fn(groups_box : view::View) {
+          groups_box.gap(2.0)
+          groups_box.each_of(
+            fn() {
+              let projs : Array[String] = []
+              for inst in app.instances.get() {
+                match (inst.kind, inst.project) {
+                  (InstanceKind::Container, Some(p)) => {
+                    let mut exists = false
+                    for ep in projs {
+                      if ep == p { exists = true }
+                    }
+                    if !exists { projs.push(p) }
+                  }
+                  _ => ()
+                }
+              }
+              projs
+            },
+            fn(grp_slot : view::View, proj : String) {
+              grp_slot.gap(2.0)
+              grp_slot.box(fn(hdr : view::View) {
+                hdr
+                .row(true)
+                .height(28.0)
+                .padding((space_sm, 0.0, 10.0, 0.0))
+                .gap(6.0)
+                .lines_up(view::Along::Middle)
+                .radius(radius_sm)
+                .cursor(Some(view::Cursor::Hand))
+                .focusable(true, keys=0)
+                .says(fn() { Some(view::said(view::Role::Button, label="Compose 项目 \{proj}")) })
+                .on_press(fn() { app.toggle_group(proj) })
+
+                hdr.box(fn(chev : view::View) {
+                  chev
+                  .words(
+                    fn() { if app.is_group_collapsed(proj) { "▸" } else { "▾" } },
+                    look=type_xs(weight=500),
+                    one_line=true,
+                  )
+                  .ink(fn() { th.get().text_quaternary })
+                  .rigid()
+                })
+                hdr.box(fn(name : view::View) {
+                  name
+                  .fill()
+                  .words(proj, look=type_xs(weight=500), one_line=true)
+                  .ink(fn() { th.get().text_secondary })
+                })
+                hdr.box(fn(cnt : view::View) {
+                  cnt
+                  .words(
+                    fn() {
+                      let mut n = 0
+                      for inst in app.instances.get() {
+                        match inst.project {
+                          Some(p) if p == proj => n += 1
+                          _ => ()
+                        }
+                      }
+                      "\{n}"
+                    },
+                    look=type_micro(),
+                    one_line=true,
+                  )
+                  .ink(fn() { th.get().text_quaternary })
+                  .rigid()
+                })
+              })
+
+              grp_slot.show(
+                fn() { !app.is_group_collapsed(proj) },
+                fn(members_box : view::View) {
+                  members_box.gap(2.0)
+                  members_box.each_of(
+                    fn() {
+                      let out : Array[GuiInstance] = []
+                      for inst in app.instances.get() {
+                        match inst.project {
+                          Some(p) if p == proj => out.push(inst)
+                          _ => ()
+                        }
+                      }
+                      out
+                    },
+                    fn(mslot : view::View, inst : GuiInstance) {
+                      instance_row(mslot, app, worker, inst, true)
+                    },
+                    at_once=true,
+                  )
+                },
+                at_once=true,
+              )
+            },
+            at_once=true,
+          )
+
+          // Standalone containers
+          groups_box.each_of(
+            fn() {
+              let out : Array[GuiInstance] = []
+              for inst in app.instances.get() {
+                match (inst.kind, inst.project) {
+                  (InstanceKind::Container, None) => out.push(inst)
+                  _ => ()
+                }
+              }
+              out
+            },
+            fn(slot : view::View, inst : GuiInstance) {
+              instance_row(slot, app, worker, inst, false)
+            },
+            at_once=true,
+          )
+        })
+      })
+    })
+
+    // Bottom resources: Images & Volumes
+    h_divider(aside, th)
+    aside.box(fn(res : view::View) {
+      res.padding((10.0, space_sm, 10.0, space_sm)).gap(2.0).rigid()
+
+      res.box(fn(row : view::View) {
+        row
+        .row(true)
+        .height(30.0)
+        .padding((10.0, 0.0, 10.0, 0.0))
+        .lines_up(view::Along::Middle)
+        .radius(radius_sm)
+        .ground(fn() {
+          match app.nav_section.get() {
+            NavSection::Images => th.get().bg_item_active
+            _ => 0L
+          }
+        })
+        .cursor(Some(view::Cursor::Hand))
+        .focusable(true, keys=0)
+        .says(fn() { Some(view::said(view::Role::Button, label="镜像")) })
+        .on_press(fn() {
+          app.nav_section.set(NavSection::Images)
+          sync_active_streams(app, worker)
+        })
+
+        row.box(fn(lbl : view::View) {
+          lbl.fill().words("镜像", look=type_sm(weight=500), one_line=true).ink(fn() { th.get().text_primary })
+        })
+        row.box(fn(meta : view::View) {
+          meta
+          .words(fn() { "\{app.total_image_mb()} MB" }, look=type_micro(), one_line=true)
+          .ink(fn() { th.get().text_quaternary })
+          .rigid()
+        })
+      })
+
+      res.box(fn(row : view::View) {
+        row
+        .row(true)
+        .height(30.0)
+        .padding((10.0, 0.0, 10.0, 0.0))
+        .lines_up(view::Along::Middle)
+        .radius(radius_sm)
+        .ground(fn() {
+          match app.nav_section.get() {
+            NavSection::Volumes => th.get().bg_item_active
+            _ => 0L
+          }
+        })
+        .cursor(Some(view::Cursor::Hand))
+        .focusable(true, keys=0)
+        .says(fn() { Some(view::said(view::Role::Button, label="数据卷")) })
+        .on_press(fn() {
+          app.nav_section.set(NavSection::Volumes)
+          sync_active_streams(app, worker)
+        })
+
+        row.box(fn(lbl : view::View) {
+          lbl.fill().words("数据卷", look=type_sm(weight=500), one_line=true).ink(fn() { th.get().text_primary })
+        })
+        row.box(fn(meta : view::View) {
+          meta
+          .words(fn() { app.total_volume_summary_text() }, look=type_micro(), one_line=true)
+          .ink(fn() { th.get().text_quaternary })
+          .rigid()
+        })
+      })
+    })
+
+    // 1-line compact engine resource summary footer (opens Preferences)
+    h_divider(aside, th)
+    aside.box(fn(footer : view::View) {
+      footer.padding((10.0, space_sm, 10.0, space_sm)).rigid()
+      footer.box(fn(btn : view::View) {
+        btn
+        .row(true)
+        .height(28.0)
+        .padding((space_sm, 0.0, space_sm, 0.0))
+        .gap(7.0)
+        .lines_up(view::Along::Middle)
+        .radius(radius_sm)
+        .cursor(Some(view::Cursor::Hand))
+        .focusable(true, keys=0)
+        .says(fn() { Some(view::said(view::Role::Button, label="偏好设置")) })
+        .on_press(fn() { let _ = app.open_modal(ActiveModal::Preferences) })
+
+        status_dot(btn, fn() {
+          let t = th.get()
+          if app.engine.get().running { t.ok_dot } else { t.err_dot }
+        })
+        btn.box(fn(metrics : view::View) {
+          metrics
+          .fill()
+          .words(
+            fn() {
+              let e = app.engine.get()
+              if !e.running {
+                return "引擎未连接"
+              }
+              match (e.cpu_used, e.cpu_total, e.mem_used_gb, e.mem_total_gb) {
+                (Some(cu), Some(ct), Some(mu), Some(mt)) => {
+                  let mem_s = format_one_decimal(mu)
+                  "\{cu}/\{ct} 核  \{mem_s}/\{mt} GB"
+                }
+                _ => "运行中 \{e.running_instances} 个实例"
+              }
+            },
+            look=type_micro(),
+            one_line=true,
+          )
+          .ink(fn() {
+            let t = th.get()
+            if app.engine.get().running { t.text_tertiary } else { t.err }
+          })
+        })
+        btn.box(fn(gear : view::View) {
+          gear.words("设置", look=type_micro(), one_line=true).ink(fn() { th.get().text_quaternary }).rigid()
+        })
+      })
+    })
+  })
+}
+
+/// Frictionless single-row workbench header.
+/// Online state = 0 security words, 0 icons; offline state = single neutral gray `离线` chip.
+pub fn workbench_header(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  let th = app.theme
+
+  parent.box(fn(hdr : view::View) {
+    hdr
+    .row(true)
+    .height(header_height)
+    .padding((18.0, 0.0, 14.0, 0.0))
+    .gap(space_md)
+    .lines_up(view::Along::Middle)
+    .rigid()
+
+    // Left: title + quiet specs + conditional offline chip
+    hdr.box(fn(left : view::View) {
+      left.row(true).fill().gap(10.0).lines_up(view::Along::Middle)
+
+      left.box(fn(title : view::View) {
+        title
+        .words(
+          fn() {
+            match app.current_instance() {
+              Some(i) => i.name
+              None => "vmm"
+            }
+          },
+          look=type_md(weight=600),
+          one_line=true,
+        )
+        .ink(fn() { th.get().text_primary })
+        .rigid()
+      })
+
+      left.box(fn(specs : view::View) {
+        specs
+        .words(
+          fn() {
+            match app.current_instance() {
+              Some(i) => match (i.cpu, i.memory_gb) {
+                (Some(c), Some(m)) => "\{i.subtitle}   \{c} 核 \{m} GB"
+                _ => i.subtitle
+              }
+              None => ""
+            }
+          },
+          look=type_xs(),
+          one_line=true,
+        )
+        .ink(fn() { th.get().text_tertiary })
+        .rigid()
+      })
+
+      // Quiet neutral gray chip reflecting ACTUAL boot-recorded network state when running
+      left.show(
+        fn() {
+          match app.current_instance() {
+            Some(i) => match i.status {
+              InstanceStatus::Running | InstanceStatus::Paused => match i.runtime_internet {
+                Some(true) => false
+                Some(false) => true
+                None => true
+              }
+              _ => !i.internet_access
+            }
+            None => false
+          }
+        },
+        fn(slot : view::View) {
+          pill_chip(
+            slot,
+            th,
+            fn() {
+              match app.current_instance() {
+                Some(i) => match i.status {
+                  InstanceStatus::Running | InstanceStatus::Paused => match i.runtime_internet {
+                    Some(false) if i.internet_access => "离线（重启后联网）"
+                    Some(false) => "离线"
+                    None => "网络未知"
+                    Some(true) => ""
+                  }
+                  _ => "离线"
+                }
+                None => "离线"
+              }
+            },
+            tone="neutral",
+            mono=false,
+            fn() {
+              app.split_console.set(false)
+              app.active_tab.set(WorkbenchTab::Config)
+              sync_active_streams(app, worker)
+            },
+          )
+        },
+        at_once=true,
+      )
+
+      // Surface paused / unknown status clearly when applicable
+      left.show(
+        fn() {
+          match app.current_instance() {
+            Some(i) => match i.status {
+              InstanceStatus::Paused | InstanceStatus::Unknown => true
+              _ => false
+            }
+            None => false
+          }
+        },
+        fn(slot : view::View) {
+          pill_chip(
+            slot,
+            th,
+            fn() {
+              match app.current_instance() {
+                Some(i) => instance_status_label(i.status)
+                None => ""
+              }
+            },
+            tone="warn",
+            mono=false,
+            fn() { let _ = worker.send(VmmCmd::RefreshState) },
+          )
+        },
+        at_once=true,
+      )
+    })
+
+    // Right: primary port chip (HTTP direct open / TCP copy) + power / restart / delete
+    hdr.box(fn(right : view::View) {
+      right.row(true).gap(space_sm).lines_up(view::Along::Middle).rigid()
+
+      // Warn chip when port forward state is uncertain (blocks stale shortcuts until refreshed)
+      right.show(
+        fn() {
+          match app.current_instance() {
+            Some(i) => app.is_ports_uncertain(i.id)
+            None => false
+          }
+        },
+        fn(uslot : view::View) {
+          pill_chip(
+            uslot,
+            th,
+            fn() { "端口待核对" },
+            tone="warn",
+            mono=false,
+            fn() { let _ = worker.send(VmmCmd::RefreshState) },
+          )
+        },
+        at_once=true,
+      )
+
+      // Primary port shortcut chip when running, has live bound ports, and ports are verified
+      right.show(
+        fn() {
+          match app.current_instance() {
+            Some(i) => match i.status {
+              InstanceStatus::Running => !app.is_ports_uncertain(i.id) && i.active_ports().length() > 0
+              _ => false
+            }
+            None => false
+          }
+        },
+        fn(pslot : view::View) {
+          pslot.row(true).gap(6.0).lines_up(view::Along::Middle)
+          pill_chip(
+            pslot,
+            th,
+            fn() {
+              match app.current_instance() {
+                Some(i) => {
+                  let ports = i.active_ports()
+                  if ports.length() > 0 {
+                    let p = ports[0]
+                    let addr = if p.is_lan { "LAN :\{p.host_port}" } else { "localhost:\{p.host_port}" }
+                    if p.is_http { "\{addr} ↗" } else { "\{addr} ⎘" }
+                  } else {
+                    ""
+                  }
+                }
+                None => ""
+              }
+            },
+            tone="neutral",
+            mono=true,
+            fn() {
+              match app.current_instance() {
+                Some(i) => {
+                  let ports = i.active_ports()
+                  if ports.length() > 0 {
+                    let p = ports[0]
+                    if p.is_http {
+                      let url = "http://localhost:\{p.host_port}"
+                      let opened = ui::open_url(url)
+                      if opened {
+                        app.show_toast("已在浏览器中打开 \{url}")
+                      } else {
+                        ui::clipboard_set(url, label="端口地址")
+                        app.show_toast("已复制地址 \{url}")
+                      }
+                    } else {
+                      let addr = "\{p.bind_host}:\{p.host_port}"
+                      ui::clipboard_set(addr, label="端口地址")
+                      app.show_toast("已复制 \{addr}")
+                    }
+                  }
+                }
+                None => ()
+              }
+            },
+          )
+        },
+        at_once=true,
+      )
+
+      // Restart button when running
+      right.show(
+        fn() {
+          match app.current_instance() {
+            Some(i) => match i.status {
+              InstanceStatus::Running => true
+              _ => false
+            }
+            None => false
+          }
+        },
+        fn(rslot : view::View) {
+          button(rslot, th, fn() { "重启" }, kind=ButtonKind::Ghost, small=true, fn() {
+            match app.current_instance() {
+              Some(i) => { let _ = worker.send(VmmCmd::PowerAction(i.id, "restart")) }
+              None => ()
+            }
+          })
+        },
+        at_once=true,
+      )
+
+      // Start / Stop button (no optimistic flip; waits for real worker result)
+      right.show(
+        fn() { app.current_instance().is_some() },
+        fn(pslot : view::View) {
+          button(
+            pslot,
+            th,
+            fn() {
+              match app.current_instance() {
+                Some(i) => match i.status {
+                  InstanceStatus::Running | InstanceStatus::Paused => "停止"
+                  InstanceStatus::Stopped | InstanceStatus::Unknown => "启动"
+                }
+                None => "启动"
+              }
+            },
+            kind=ButtonKind::Secondary,
+            small=true,
+            fn() {
+              match app.current_instance() {
+                Some(i) => {
+                  let act = match i.status {
+                    InstanceStatus::Running | InstanceStatus::Paused => "stop"
+                    InstanceStatus::Stopped | InstanceStatus::Unknown => "start"
+                  }
+                  let _ = worker.send(VmmCmd::PowerAction(i.id, act))
+                }
+                None => ()
+              }
+            },
+          )
+        },
+        at_once=true,
+      )
+
+      // Delete button when stopped: opens irreversible confirmation dialog
+      right.show(
+        fn() {
+          match app.current_instance() {
+            Some(i) => match i.status {
+              InstanceStatus::Stopped => true
+              _ => false
+            }
+            None => false
+          }
+        },
+        fn(dslot : view::View) {
+          button(dslot, th, fn() { "删除" }, kind=ButtonKind::Ghost, small=true, fn() {
+            match app.current_instance() {
+              Some(i) => { let _ = app.open_modal(ActiveModal::ConfirmDelete(i.id, i.name)) }
+              None => ()
+            }
+          })
+        },
+        at_once=true,
+      )
+    })
+  })
+}
+
+fn tab_button(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+  tab : WorkbenchTab,
+  label : String,
+) -> Unit {
+  let th = app.theme
+  parent.box(fn(btn : view::View) {
+    btn
+    .height(tabbar_height)
+    .padding((10.0, 0.0, 10.0, 0.0))
+    .lines_up(view::Along::Middle)
+    .cursor(Some(view::Cursor::Hand))
+    .focusable(true, keys=0)
+    .rigid()
+    .says(fn() { Some(view::said(view::Role::Tab, label=label)) })
+    .on_press(fn() {
+      app.split_console.set(false)
+      app.active_tab.set(tab)
+      sync_active_streams(app, worker)
+    })
+
+    btn.box(fn(inner : view::View) {
+      inner.fill().lies_along(view::Lies::Middle).lines_up(view::Along::Middle)
+      inner.box(fn(txt : view::View) {
+        txt
+        .words(label, look=type_sm(weight=500), one_line=true)
+        .ink(fn() {
+          let t = th.get()
+          let in_split = app.split_console.get() && match tab {
+            WorkbenchTab::Terminal | WorkbenchTab::Logs => true
+            WorkbenchTab::Config => false
+          }
+          let selected = !app.split_console.get() && match (app.active_tab.get(), tab) {
+            (WorkbenchTab::Terminal, WorkbenchTab::Terminal) => true
+            (WorkbenchTab::Logs, WorkbenchTab::Logs) => true
+            (WorkbenchTab::Config, WorkbenchTab::Config) => true
+            _ => false
+          }
+          if selected || in_split { t.text_primary } else { t.text_tertiary }
+        })
+      })
+    })
+
+    btn.box(fn(bar : view::View) {
+      bar
+      .height(2.0)
+      .fills_across(true)
+      .radius(1.0)
+      .ground(fn() {
+        let t = th.get()
+        let in_split = app.split_console.get() && match tab {
+          WorkbenchTab::Terminal | WorkbenchTab::Logs => true
+          WorkbenchTab::Config => false
+        }
+        let selected = !app.split_console.get() && match (app.active_tab.get(), tab) {
+          (WorkbenchTab::Terminal, WorkbenchTab::Terminal) => true
+          (WorkbenchTab::Logs, WorkbenchTab::Logs) => true
+          (WorkbenchTab::Config, WorkbenchTab::Config) => true
+          _ => false
+        }
+        if selected || in_split { t.brand_solid } else { 0L }
+      })
+      .rigid()
+    })
+  })
+}
+
+/// 3-Tab bar (`终端 | 日志 | 配置`) with `⌘\` split toggle.
+pub fn workbench_tabbar(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  let th = app.theme
+  parent.box(fn(bar : view::View) {
+    bar
+    .row(true)
+    .height(tabbar_height)
+    .padding((space_md, 0.0, 14.0, 0.0))
+    .lines_up(view::Along::Middle)
+    .rigid()
+
+    bar.box(fn(tabs : view::View) {
+      tabs.row(true).fill().gap(space_xs).lines_up(view::Along::Middle)
+      tabs.pick(
+        fn() {
+          match app.current_instance() {
+            Some(i) => match i.kind {
+              InstanceKind::Machine => 0
+              InstanceKind::Container => 1
+            }
+            None => 0
+          }
+        },
+        fn(slot : view::View, is_container : Int) {
+          slot.row(true).gap(space_xs).lines_up(view::Along::Middle)
+          if is_container == 1 {
+            tab_button(slot, app, worker, WorkbenchTab::Logs, "日志")
+            tab_button(slot, app, worker, WorkbenchTab::Terminal, "终端")
+            tab_button(slot, app, worker, WorkbenchTab::Config, "配置")
+          } else {
+            tab_button(slot, app, worker, WorkbenchTab::Terminal, "终端")
+            tab_button(slot, app, worker, WorkbenchTab::Logs, "日志")
+            tab_button(slot, app, worker, WorkbenchTab::Config, "配置")
+          }
+        },
+        at_once=true,
+      )
+    })
+
+    // Split screen toggle (`⌘\`) visible on Terminal / Logs
+    bar.show(
+      fn() {
+        match app.active_tab.get() {
+          WorkbenchTab::Config => false
+          _ => true
+        }
+      },
+      fn(tools : view::View) {
+        tools.row(true).gap(6.0).lines_up(view::Along::Middle).rigid()
+        pill_chip(
+          tools,
+          th,
+          fn() { if app.split_console.get() { "分屏中  ⌘\\" } else { "分屏  ⌘\\" } },
+          tone="neutral",
+          mono=false,
+          fn() {
+            app.split_console.set(!app.split_console.get())
+            sync_active_streams(app, worker)
+          },
+        )
+      },
+      at_once=true,
+    )
+  })
+}

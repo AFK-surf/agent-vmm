@@ -1,0 +1,87 @@
+// Offscreen 2x Metal/EGL screenshot harness for vmm-gui (5 canonical views).
+// Usage: vmm-gui-shots [output-dir]  (or env VMM_SHOTS_OUT)
+
+import "film"
+import "ui"
+import "view"
+import "vmm_dev"
+import "vmm_gui"
+
+fn render_shot(
+  world : World,
+  out_path : String,
+  dark : Bool,
+  configure : (vmm_gui::VmmAppModel) -> Unit,
+) -> Bool {
+  let theme_fn = if dark { vmm_gui::vmm_ui_theme_dark } else { vmm_gui::vmm_ui_theme_light }
+  let worker = ui::Worker::inline(vmm_gui::handle_cmd_test)
+  let ok = film::picture(
+    fn(root : view::View) {
+      let app = vmm_gui::VmmAppModel::demo(dark=dark)
+      configure(app)
+      vmm_gui::vmm_gui_root(root, app, worker)
+    },
+    path=out_path,
+    w=1200.0,
+    h=760.0,
+    scale=2.0,
+    dark=dark,
+    theme=theme_fn,
+    faults_held=true,
+    scrolls_held=true,
+  )
+  worker.close()
+  if !ok {
+    io_println(world, "ERROR: film::picture failed for \{out_path}")
+  }
+  ok
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let out_dir = if args.length() >= 2 && args[1].length() > 0 {
+    args[1]
+  } else {
+    match vmm_dev::env_lookup(world, "VMM_SHOTS_OUT") {
+      Some(d) if d.length() > 0 => d
+      _ => "."
+    }
+  }
+
+  let mut all_ok = true
+
+  // 1. Light Machine Terminal
+  if !render_shot(world, "\{out_dir}/01-light-machine-terminal.png", false, fn(_app : vmm_gui::VmmAppModel) {
+    ()
+  }) { all_ok = false }
+
+  // 2. Dark Container Logs + Terminal Split Screen
+  if !render_shot(world, "\{out_dir}/02-dark-container-split.png", true, fn(app : vmm_gui::VmmAppModel) {
+    app.select_instance("ct-api-gw")
+    app.split_console.set(true)
+  }) { all_ok = false }
+
+  // 3. Unified Config Tab (Light)
+  if !render_shot(world, "\{out_dir}/03-config-unified.png", false, fn(app : vmm_gui::VmmAppModel) {
+    app.active_tab.set(vmm_gui::WorkbenchTab::Config)
+  }) { all_ok = false }
+
+  // 4. Preferences MCP Modal (Light)
+  if !render_shot(world, "\{out_dir}/04-preferences-mcp.png", false, fn(app : vmm_gui::VmmAppModel) {
+    app.active_modal.set(vmm_gui::ActiveModal::Preferences)
+  }) { all_ok = false }
+
+  // 5. Compose External Path Checkbox Consent Modal (Light)
+  if !render_shot(world, "\{out_dir}/05-compose-external-consent.png", false, fn(app : vmm_gui::VmmAppModel) {
+    let rev = vmm_gui::sample_compose_external_review().toggle_mount("ext-1").toggle_mount("ext-2")
+    app.compose_path_field.set(rev.file_path)
+    app.compose_review.set(rev)
+    app.active_modal.set(vmm_gui::ActiveModal::ComposeReview)
+  }) { all_ok = false }
+
+  if !all_ok {
+    return 1
+  }
+  io_println(world, "Rendered 5 2x offscreen Metal shots into \{out_dir}")
+  0
+}

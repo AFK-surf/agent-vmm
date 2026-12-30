@@ -1,0 +1,28 @@
+[package]
+name = "vmm_gui_app"
+version = "0.1.0"
+
+[dependencies]
+vmm_gui = { path = "../../packages/vmm_gui" }
+vmm_dev = { path = "../../packages/vmm_dev" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/host" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/view" }
+
+[native]
+allow_deps = ["halt", "hostapi", "host"]
+
+[link.macos]
+frameworks = [
+  "Foundation",
+  "Cocoa",
+  "Metal",
+  "QuartzCore",
+  "CoreText",
+  "CoreGraphics",
+  "ImageIO",
+  "AVFoundation",
+  "CoreMedia",
+  "CoreVideo",
+  "WebKit",
+]

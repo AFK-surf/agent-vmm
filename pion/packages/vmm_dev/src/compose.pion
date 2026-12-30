@@ -298,7 +298,8 @@ fn compose_up(
   if had_shares {
     with_state_lock(w, state_dir, fn() {
       let state = load_state(w, state_dir)?
-      set_host_shares(w, endpoint, collect_all_host_shares(state, []))
+      let shares = collect_all_host_shares_checked(state, [])?
+      set_host_shares(w, endpoint, shares)
     })?
   }
   Ok(())
@@ -326,7 +327,8 @@ fn compose_down(w : World, endpoint : Endpoint, state_dir : String, scope_id : S
   if unshare {
     with_state_lock(w, state_dir, fn() {
       let state = load_state(w, state_dir)?
-      set_host_shares(w, endpoint, collect_all_host_shares(state, []))
+      let shares = collect_all_host_shares_checked(state, [])?
+      set_host_shares(w, endpoint, shares)
     })?
   }
   if drop_volumes {
@@ -444,6 +446,27 @@ fn launch_compose_supervisor(w : World, endpoint : Endpoint, state_dir : String,
   Ok(())
 }
 
+fn begin_compose_project_generation(w : World, state_dir : String, scope_id : String) -> Result[Int64, String] {
+  let lock_dir = compose_lock_dir(state_dir, scope_id)
+  with_state_lock(w, lock_dir, fn() { begin_project_scope_generation(w, state_dir, scope_id) })
+}
+
+fn verify_active_project_scope_generation(
+  state : DevState,
+  scope_id : String,
+  expected_generation : Int64,
+) -> Result[Unit, String] {
+  for entry in state.scopes {
+    if entry.scope_id == scope_id {
+      if entry.active && entry.generation == expected_generation {
+        return Ok(())
+      }
+      return Err("Compose 项目作用域代次已过期或已被停止（期望代次 " + expected_generation.to_string() + "，当前代次 " + entry.generation.to_string() + "），请重新启动")
+    }
+  }
+  Err("Compose 项目作用域记录缺失，请重新启动")
+}
+
 fn cmd_compose(
   w : World, endpoint : Endpoint, state_dir : String, registry : String, argv : Array[String], down : Bool,
 ) -> Result[Int, String] {
@@ -465,7 +488,7 @@ fn cmd_compose(
   }
   confirm_external_mounts(w, validation, args.allow_external)?
   let scope_id = project_scope(w, state_dir, compose_project(w, args)?)?
-  let scope_generation = begin_project_scope_generation(w, state_dir, scope_id)?
+  let scope_generation = begin_compose_project_generation(w, state_dir, scope_id)?
   let lock_dir = compose_lock_dir(state_dir, scope_id)
   let token = io(rand::random_hex(w, 16))?
   let prepared : Array[PreparedComposeService] = []
@@ -473,6 +496,8 @@ fn cmd_compose(
     prepared.push(prepare_compose_service(w, endpoint, state_dir, scope_id, scope_generation, service, registry, args.offline)?)
   }
   with_state_lock(w, lock_dir, fn() {
+    let locked_state = load_state(w, state_dir)?
+    verify_active_project_scope_generation(locked_state, scope_id, scope_generation)?
     compose_up(w, endpoint, state_dir, scope_id, scope_generation, args.file, prepared, registry, args.offline)?
     if !args.detach || compose_needs_supervisor(validation) {
       io(fs::write_atomic(w, lock_dir + "/supervisor", token.to_bytes()))?
@@ -483,6 +508,223 @@ fn cmd_compose(
     Ok(())
   })?
   if args.detach { Ok(0) } else { compose_supervise(w, endpoint, state_dir, scope_id, token, true) }
+}
+
+pub fn compose_project_strict(w : World, file : String) -> Result[String, String] {
+  let text = match fs::read_to_string(w, file) {
+    Ok(t) => t
+    Err(e) => return Err(e.to_string())
+  }
+  let node = yaml::parse(text)?
+  match yaml_optional_string(yaml_get(node, "name"))? {
+    Some(name) if name != "" => return Ok(name)
+    _ => ()
+  }
+  compose_directory(w, file)
+}
+
+pub fn compose_project_for_file(w : World, file : String, explicit_project : String) -> Result[String, String] {
+  compose_project(
+    w,
+    ComposeArgs::{ file, project: explicit_project, allow_external: false, detach: false, volumes: false, offline: false },
+  )
+}
+
+pub fn compose_project_scope(w : World, state_dir : String, project : String) -> Result[String, String] {
+  project_scope(w, state_dir, project)
+}
+
+pub fn compose_project_instance(state : DevState, scope_id : String, name : String) -> Option[InstanceRecord] {
+  compose_instance(state, scope_id, name)
+}
+
+pub struct ReviewedComposeInstance {
+  pub service : String
+  pub instance_id : String
+  pub boot_id : String
+  pub plan_fingerprint : String
+  pub route_published : Bool
+}
+
+fn create_compose_service_strict(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  scope_id : String,
+  scope_generation : Int64,
+  file : String,
+  service : ComposeService,
+  tag : String,
+  image : CachedImage,
+  context_digest : String,
+  registry : String,
+  offline : Bool,
+) -> Result[InstanceRecord, String] {
+  let fingerprint = compose_fingerprint(service, context_digest, image.digest_hex)
+  let route_port = effective_route_port(file, service, image)?
+  let mounts : Array[VolumeMountSpec] = []
+  for mount in service.mounts {
+    mounts.push(VolumeMountSpec::{ ..mount, volume_id: scope_id + "-" + mount.volume_id })
+  }
+  let spec = RunSpec::{
+    name: scope_id + "-" + service.name,
+    image: tag,
+    kind: "container",
+    internet: !offline,
+    offline_pull: offline,
+    env: service.environment,
+    workdir: service.workdir,
+    entrypoint: service.entrypoint,
+    command: service.command,
+    user: None,
+    mounts,
+    host_shares: service.host_shares,
+    ports: service.ports,
+    registry_override: registry,
+    owner: "cli",
+  }
+  let config = ComposeInstance::{ service: service.name, fingerprint, restart: service.restart, route_port }
+  create_scoped_instance(w, endpoint, state_dir, scope_id, scope_generation, spec, image, Some(config))
+}
+
+/// Shared project-level Compose launcher used by GUI (aligned with CLI `cmd_compose`):
+/// - Accepts the full dependency-ordered `services` graph so `service_healthy` waits work
+///   even during partial-launch retries where upstream services were already created.
+/// - Re-checks live reconciled state INSIDE the project lock; when `allow_replace == false`,
+///   strictly refuses to remove/overwrite any instance not created by this review.
+/// - Records `on_created` BEFORE `publish_compose_route` (and `on_route_published` after)
+///   so a route-publish failure does not self-conflict on retry.
+pub fn compose_up_with_hooks(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  scope_id : String,
+  file : String,
+  services : Array[ComposeService],
+  plan_fingerprints : Map[String, String],
+  reviewed_started : Map[String, ReviewedComposeInstance],
+  allow_replace : Bool,
+  registry : String,
+  offline : Bool,
+  before_service : (ComposeService) -> Result[Unit, String],
+  on_created : (ComposeService, InstanceRecord) -> Unit,
+  on_route_published : (ComposeService, InstanceRecord) -> Unit,
+) -> Result[Array[InstanceRecord], String] {
+  let scope_generation = begin_compose_project_generation(w, state_dir, scope_id)?
+  let prepared_map : Map[String, PreparedComposeService] = Map::new()
+  for svc in services {
+    if reviewed_started.get(svc.name).is_none() {
+      before_service(svc)?
+      let prep = prepare_compose_service(w, endpoint, state_dir, scope_id, scope_generation, svc, registry, offline)?
+      prepared_map.set(svc.name, prep)
+    }
+  }
+  let lock_dir = compose_lock_dir(state_dir, scope_id)
+  with_state_lock(w, lock_dir, fn() {
+    let locked_state = load_state(w, state_dir)?
+    verify_active_project_scope_generation(locked_state, scope_id, scope_generation)?
+    if services.length() > 0 {
+      before_service(services[0])?
+    }
+    let live_state = list_reconciled_state(w, endpoint, state_dir)?
+    let started_map : Map[String, InstanceRecord] = Map::new()
+    let healthy : Map[String, Bool] = Map::new()
+    let results : Array[InstanceRecord] = []
+    for svc in services {
+      let expected_fp = plan_fingerprints.get(svc.name).unwrap_or("")
+      match reviewed_started.get(svc.name) {
+        Some(rev) => {
+          if rev.plan_fingerprint != expected_fp {
+            return Err("已启动服务 '" + svc.name + "' 的配置已被修改，不允许按新配置跳过，请重新审阅")
+          }
+          match find_instance_index_by_id(live_state, rev.instance_id) {
+            Some(ci) => {
+              let cur = live_state.instances[ci]
+              if cur.status != "running" || cur.boot.instance_id != rev.boot_id {
+                return Err("服务 '" + svc.name + "' 上次创建的实例 '" + cur.name + "' 状态或启动代次已变更（" + cur.status + "），请先清理后重试")
+              }
+              if !rev.route_published {
+                publish_compose_route(w, endpoint, cur)?
+                on_route_published(svc, cur)
+              }
+              started_map.set(svc.name, cur)
+              results.push(cur)
+              continue
+            }
+            None => return Err("服务 '" + svc.name + "' 上次创建的实例记录丢失，请刷新后重试")
+          }
+        }
+        None => {
+          if !allow_replace {
+            match compose_instance(live_state, scope_id, svc.name) {
+              Some(ex) => return Err("服务 '" + svc.name + "' 与项目已有实例 '" + ex.name + "'（状态：" + ex.status + "）冲突，拒绝覆盖；请先清理或停止")
+              None => ()
+            }
+            let scoped_name = scope_id + "-" + svc.name
+            match find_instance_index(live_state, scoped_name) {
+              Some(existing_idx) => {
+                let ex = live_state.instances[existing_idx]
+                return Err("服务 '" + svc.name + "' 与已有实例 '" + scoped_name + "'（状态：" + ex.status + "）同名冲突，拒绝覆盖")
+              }
+              None => ()
+            }
+          }
+        }
+      }
+
+      for dep in svc.dependencies {
+        if dep.healthy && healthy.get(dep.service).is_none() {
+          let target = required(started_map.get(dep.service), "dependency not started")?
+          let mut health : Option[ComposeHealthcheck] = None
+          for candidate in services {
+            if candidate.name == dep.service { health = candidate.healthcheck }
+          }
+          healthcheck_wait(w, endpoint, target, required(health, "dependency requires a healthcheck")?)?
+          healthy.set(dep.service, true)
+        }
+      }
+
+      before_service(svc)?
+      let item = required(prepared_map.get(svc.name), "service was not prepared")?
+      let inst = if allow_replace {
+        present_compose_service(
+          w,
+          endpoint,
+          state_dir,
+          scope_id,
+          scope_generation,
+          file,
+          svc,
+          item.tag,
+          item.image,
+          item.context_digest,
+          registry,
+          offline,
+        )?
+      } else {
+        create_compose_service_strict(
+          w,
+          endpoint,
+          state_dir,
+          scope_id,
+          scope_generation,
+          file,
+          svc,
+          item.tag,
+          item.image,
+          item.context_digest,
+          registry,
+          offline,
+        )?
+      }
+      on_created(svc, inst)
+      publish_compose_route(w, endpoint, inst)?
+      on_route_published(svc, inst)
+      started_map.set(svc.name, inst)
+      results.push(inst)
+    }
+    Ok(results)
+  })
 }
 
 fn compose_needs_supervisor(validation : ComposeValidation) -> Bool {

@@ -752,20 +752,59 @@ pub fn set_port_forwards(w : World, endpoint : Endpoint, boot : BootIdentity, fo
       res
     }
     Endpoint::Linux(_) => {
-      let jval = dom0_call(w, endpoint, json::stringify(payload))?
-      parse_port_forwards(jval)
+      let conn = open_dom0_conn(w, endpoint)?
+      let res = linux_port_forwards_on(w, conn, json::stringify(payload))
+      dial::local_close(w, conn)
+      res
     }
+  }
+}
+
+fn linux_port_forwards_on(w : World, conn : dial::LocalConn, request_json : String) -> Result[Array[PortForward], String] {
+  write_json_frame(w, conn, "[1," + request_json + "]", DOM0_FRAME_LIMIT)?
+  let resp = match read_json_frame(w, conn, DOM0_FRAME_LIMIT, 30000L) {
+    Ok(v) => v
+    Err(e) => return Err("UNCERTAIN_SET_PORT_FORWARDS: " + e)
+  }
+  let jval = match unwrap_dom0_reply(resp) {
+    Ok(v) => v
+    Err(e) => {
+      if e.contains("unknown variant") {
+        return Err("UNSUPPORTED_SET_PORT_FORWARDS: " + e)
+      }
+      if e.starts_with("Invalid dom0 reply") {
+        return Err("UNCERTAIN_SET_PORT_FORWARDS: " + e)
+      }
+      return Err(e)
+    }
+  }
+  match parse_port_forwards(jval) {
+    Ok(list) => Ok(list)
+    Err(e) => Err("UNCERTAIN_SET_PORT_FORWARDS: invalid PortForwards payload: " + e)
   }
 }
 
 fn carrier_port_forwards_on(w : World, conn : dial::LocalConn, req : String) -> Result[Array[PortForward], String] {
   write_json_frame(w, conn, req, CARRIER_FRAME_LIMIT)?
-  let resp = read_json_frame(w, conn, CARRIER_FRAME_LIMIT, 15000L)?
+  let resp = match read_json_frame(w, conn, CARRIER_FRAME_LIMIT, 15000L) {
+    Ok(v) => v
+    Err(e) => return Err("UNCERTAIN_SET_PORT_FORWARDS: " + e)
+  }
   match json::obj_get(resp, "PortForwards") {
-    Some(v) => parse_port_forwards(v)
+    Some(v) => match parse_port_forwards(v) {
+      Ok(list) => Ok(list)
+      Err(e) => Err("UNCERTAIN_SET_PORT_FORWARDS: invalid PortForwards payload: " + e)
+    }
     None => match json::obj_get(resp, "Error") {
-      Some(e) => Err("carrier error: " + json::as_str(e).unwrap_or(json::stringify(e)))
-      None => Err("Invalid carrier SetPortForwards reply: " + json::stringify(resp))
+      Some(e) => {
+        let msg = json::as_str(e).unwrap_or(json::stringify(e))
+        if msg.contains("unknown variant") {
+          Err("UNSUPPORTED_SET_PORT_FORWARDS: " + msg)
+        } else {
+          Err("carrier error: " + msg)
+        }
+      }
+      None => Err("UNCERTAIN_SET_PORT_FORWARDS: unexpected reply: " + json::stringify(resp))
     }
   }
 }
@@ -1436,25 +1475,87 @@ fn run_exec_pump(
   outcome
 }
 
-fn read_len_frame_conn_nonblock(w : World, conn : dial::LocalConn, limit : Int, poll_ms : Int) -> Result[Option[Bytes], String] {
-  match dial::local_read(w, conn, 4, poll_ms) {
-    Err(e) if ioerr::is_kind(e, ioerr::ErrorKind::TimedOut) => Ok(None)
-    Err(e) => Err(e.to_string())
-    Ok(first) => {
-      if first.length() == 0 { return Err("Guest stream closed unexpectedly") }
-      let header = Bytes::new(4)
-      for i in 0..<first.length() { header[i] = first[i] }
-      let deadline = proc::monotonic_ms(w) + 5000L
-      if first.length() < 4 {
-        let rest = read_exact_conn(w, conn, 4 - first.length(), deadline)?
-        for i in 0..<rest.length() { header[first.length() + i] = rest[i] }
-      }
-      let mut size = 0L
-      for i in 0..<4 { size = size * 256L + header[i].to_int().to_int64() }
-      if size <= 0L || size > limit.to_int64() { return Err("Invalid guest frame size") }
-      Ok(Some(read_exact_conn(w, conn, size.to_int(), deadline)?))
-    }
+/// Incremental non-blocking length-prefixed frame reader that preserves partial reads
+/// across poll cycles so a stalled partial frame never blocks past the caller's deadline.
+struct NonblockFrameReader {
+  header : Bytes
+  mut header_len : Int
+  mut body : Bytes
+  mut body_len : Int
+  mut expected_body : Int
+}
+
+fn NonblockFrameReader::new() -> NonblockFrameReader {
+  NonblockFrameReader::{
+    header: Bytes::new(4),
+    header_len: 0,
+    body: Bytes::new(0),
+    body_len: 0,
+    expected_body: 0,
   }
+}
+
+fn NonblockFrameReader::poll_frame(
+  self : NonblockFrameReader,
+  w : World,
+  conn : dial::LocalConn,
+  limit : Int,
+  max_wait_ms : Int,
+) -> Result[Option[Bytes], String] {
+  let bounded = if max_wait_ms > 0 { max_wait_ms } else { 1 }
+  let deadline = proc::monotonic_ms(w) + bounded.to_int64()
+  while true {
+    let rem = deadline - proc::monotonic_ms(w)
+    let wait_ms = if rem > 0L { rem.to_int() } else { 0 }
+    if self.header_len < 4 {
+      if wait_ms <= 0 && self.header_len > 0 {
+        return Ok(None)
+      }
+      match dial::local_read(w, conn, 4 - self.header_len, if wait_ms > 0 { wait_ms } else { 1 }) {
+        Err(e) if ioerr::is_kind(e, ioerr::ErrorKind::TimedOut) => return Ok(None)
+        Err(e) => return Err(e.to_string())
+        Ok(chunk) => {
+          if chunk.length() == 0 { return Err("Guest stream closed unexpectedly") }
+          for i in 0..<chunk.length() { self.header[self.header_len + i] = chunk[i] }
+          self.header_len = self.header_len + chunk.length()
+          if self.header_len < 4 {
+            if proc::monotonic_ms(w) >= deadline { return Ok(None) }
+            continue
+          }
+          let mut size = 0L
+          for i in 0..<4 { size = size * 256L + self.header[i].to_int().to_int64() }
+          if size <= 0L || size > limit.to_int64() { return Err("Invalid guest frame size") }
+          self.expected_body = size.to_int()
+          self.body = Bytes::new(self.expected_body)
+          self.body_len = 0
+        }
+      }
+    }
+    if self.body_len < self.expected_body {
+      let rem2 = deadline - proc::monotonic_ms(w)
+      if rem2 <= 0L { return Ok(None) }
+      match dial::local_read(w, conn, self.expected_body - self.body_len, rem2.to_int()) {
+        Err(e) if ioerr::is_kind(e, ioerr::ErrorKind::TimedOut) => return Ok(None)
+        Err(e) => return Err(e.to_string())
+        Ok(chunk) => {
+          if chunk.length() == 0 { return Err("Guest stream closed unexpectedly") }
+          for i in 0..<chunk.length() { self.body[self.body_len + i] = chunk[i] }
+          self.body_len = self.body_len + chunk.length()
+          if self.body_len < self.expected_body {
+            if proc::monotonic_ms(w) >= deadline { return Ok(None) }
+            continue
+          }
+        }
+      }
+    }
+    let out = self.body
+    self.header_len = 0
+    self.body = Bytes::new(0)
+    self.body_len = 0
+    self.expected_body = 0
+    return Ok(Some(out))
+  }
+  Ok(None)
 }
 
 pub fn stream_logs(
@@ -1485,7 +1586,7 @@ pub fn stream_logs(
     ])),
   ]))
   let conn = open_dom0_conn(w, endpoint)?
-  let res = run_stream_logs(w, conn, req, opts.follow, on_log)
+  let res = run_stream_logs(w, conn, req, opts.follow, None, 250, fn() { 250 }, on_log, fn() {})
   dial::local_close(w, conn)
   res
 }
@@ -1495,27 +1596,359 @@ fn run_stream_logs(
   conn : dial::LocalConn,
   req : String,
   follow : Bool,
+  stop_flag : Option[AtomicInt],
+  poll_ms : Int,
+  next_wait_ms : () -> Int,
   on_log : (LogRecord) -> Result[Unit, String],
+  on_tick : () -> Unit,
 ) -> Result[LogsEnd, String] {
   let _ = dom0_call_on(w, conn, req, 30000L)?
   let deadline = proc::monotonic_ms(w) + 30000L
+  let reader = NonblockFrameReader::new()
   while os::terminated_signal(w) == 0 {
+    match stop_flag {
+      Some(sf) if sf.load() != 0 => break
+      _ => ()
+    }
     if !follow && proc::monotonic_ms(w) >= deadline {
       return Err("Timed out waiting for logs")
     }
-    match read_len_frame_conn_nonblock(w, conn, MAX_GUEST_FRAME, 250)? {
+    let req_wait = next_wait_ms()
+    let wait_ms = if req_wait > 0 && req_wait < poll_ms { req_wait } else { poll_ms }
+    match reader.poll_frame(w, conn, MAX_GUEST_FRAME, wait_ms)? {
       Some(body) => match decode_server_frame(body)? {
-        ServerFrame::Log(rec) => on_log(rec)?
-        ServerFrame::Keepalive => ()
-        ServerFrame::DoneOk(GuestReply::Logs(end)) => return Ok(end)
+        ServerFrame::Log(rec) => {
+          on_log(rec)?
+          on_tick()
+        }
+        ServerFrame::Keepalive => on_tick()
+        ServerFrame::DoneOk(GuestReply::Logs(end)) => {
+          on_tick()
+          return Ok(end)
+        }
         ServerFrame::DoneOk(_) => return Err("Unexpected Guest reply for StreamLogs")
         ServerFrame::DoneErr(err) => return Err(error_code_name(err.code) + ": " + err.message)
-        _ => ()
+        _ => on_tick()
       }
-      None => ()
+      None => on_tick()
     }
   }
+  on_tick()
   Ok(LogsEnd::{ next_cursor: 0UL, ended: false })
+}
+
+pub fn stream_logs_cancellable(
+  w : World,
+  endpoint : Endpoint,
+  boot : BootIdentity,
+  opts : LogsOptions,
+  stop_flag : AtomicInt,
+  next_wait_ms : () -> Int,
+  on_log : (LogRecord) -> Result[Unit, String],
+  on_tick : () -> Unit,
+) -> Result[LogsEnd, String] {
+  let after_json = match opts.after_cursor {
+    Some(v) => json::JsonValue::JInt(v)
+    None => json::JsonValue::JNull
+  }
+  let since_json = match opts.since_unix_nanos {
+    Some(v) => json::JsonValue::JInt(v)
+    None => json::JsonValue::JNull
+  }
+  let logs_json = json::JsonValue::JObj([
+    json::field("after_cursor", after_json),
+    json::field("since_unix_nanos", since_json),
+    json::field("tail_records", json::JsonValue::JInt(opts.tail_records)),
+    json::field("follow", json::JsonValue::JBool(opts.follow)),
+  ])
+  let req = json::stringify(json::JsonValue::JObj([
+    json::field("StreamLogs", json::JsonValue::JObj([
+      json::field("boot", boot_to_json(boot)),
+      json::field("request", logs_json),
+    ])),
+  ]))
+  let conn = open_dom0_conn(w, endpoint)?
+  let res = run_stream_logs(w, conn, req, opts.follow, Some(stop_flag), 25, next_wait_ms, on_log, on_tick)
+  dial::local_close(w, conn)
+  res
+}
+
+pub enum GuiExecInput {
+  Data(String)
+  Resize(Int, Int)
+  Close
+}
+
+/// Non-blocking bounded queue for GUI PTY inputs so the worker command loop and shutdown
+/// never block even if the PTY socket stalls.
+pub struct GuiExecQueue {
+  pub items : Mutex[Array[GuiExecInput]]
+  pub closed : AtomicInt
+}
+
+pub fn GuiExecQueue::new() -> GuiExecQueue {
+  GuiExecQueue::{ items: Mutex::new([]), closed: AtomicInt::new(0) }
+}
+
+pub fn GuiExecQueue::push(self : GuiExecQueue, item : GuiExecInput) -> Bool {
+  if self.closed.load() != 0 {
+    return false
+  }
+  let mut accepted = false
+  self.items.with_lock(fn(arr : Array[GuiExecInput]) {
+    if arr.length() < 256 {
+      arr.push(item)
+      accepted = true
+    }
+  })
+  accepted
+}
+
+pub fn GuiExecQueue::close(self : GuiExecQueue) -> Unit {
+  self.closed.store(1)
+  self.items.with_lock(fn(arr : Array[GuiExecInput]) {
+    arr.push(GuiExecInput::Close)
+  })
+}
+
+/// Channel-driven interactive `StreamExec` for desktop GUI terminal sessions.
+pub fn stream_exec_channel(
+  w : World,
+  endpoint : Endpoint,
+  boot : BootIdentity,
+  opts : ExecOptions,
+  input_q : GuiExecQueue,
+  stop_flag : AtomicInt,
+  on_output : (Bytes) -> Unit,
+) -> Result[ExecResult, String] {
+  let tty_json = if opts.use_tty {
+    json::JsonValue::JObj([
+      json::field("rows", json::JsonValue::JInt(opts.tty_rows.to_int64())),
+      json::field("columns", json::JsonValue::JInt(opts.tty_cols.to_int64())),
+    ])
+  } else {
+    json::JsonValue::JNull
+  }
+  let cmd_json = json::JsonValue::JObj([
+    json::field("argv", str_array_to_json(opts.command.argv)),
+    json::field("env", str_array_to_json(opts.command.env)),
+    json::field("workdir", opt_str_to_json(opts.command.workdir)),
+    json::field("user", opt_str_to_json(opts.command.user)),
+  ])
+  let exec_json = json::JsonValue::JObj([
+    json::field("command", cmd_json),
+    json::field("stdin", json::JsonValue::JBool(opts.stdin)),
+    json::field("tty", tty_json),
+    json::field("timeout_ms", json::JsonValue::JInt(opts.timeout_ms)),
+    json::field("max_output_bytes", json::JsonValue::JInt(opts.max_output_bytes)),
+  ])
+  let req = json::stringify(json::JsonValue::JObj([
+    json::field("StreamExec", json::JsonValue::JObj([
+      json::field("boot", boot_to_json(boot)),
+      json::field("request", exec_json),
+    ])),
+  ]))
+
+  let fd = open_dom0_fd(w, endpoint, 10000L)?
+  let res = run_stream_exec_channel(w, fd, req, opts, input_q, stop_flag, on_output)
+  unsafe { vmm_dial_local_close(fd.to_int64()) }
+  res
+}
+
+fn run_stream_exec_channel(
+  w : World,
+  fd : Int,
+  req : String,
+  opts : ExecOptions,
+  input_q : GuiExecQueue,
+  stop_flag : AtomicInt,
+  on_output : (Bytes) -> Unit,
+) -> Result[ExecResult, String] {
+  fd_write_len_frame(fd, ("[1," + req + "]").to_bytes(), DOM0_FRAME_LIMIT)?
+  let resp_raw = fd_read_len_frame_timeout(w, fd, DOM0_FRAME_LIMIT, 15000L)?
+  let _ = unwrap_dom0_reply(json::parse(resp_raw.to_string())?)?
+  if opts.use_tty && opts.tty_rows > 0 && opts.tty_cols > 0 {
+    fd_write_len_frame(fd, encode_client_resize(opts.tty_rows, opts.tty_cols)?, MAX_GUEST_FRAME)?
+  }
+
+  let local_stop = AtomicInt::new(0)
+  let recv_ch : Channel[Result[ImmBytes, String]] = Channel::new(32)
+  let write_err : Channel[String] = Channel::new(1)
+  let idle_ch : Channel[Int] = Channel::new(1)
+
+  let writer = io(thread::start(fn() {
+    while local_stop.load() == 0 && stop_flag.load() == 0 {
+      let mut tag = 0
+      let mut data_str = ""
+      let mut r_rows = 0
+      let mut r_cols = 0
+      input_q.items.with_lock(fn(arr : Array[GuiExecInput]) {
+        if arr.length() > 0 {
+          let first = arr[0]
+          let rest : Array[GuiExecInput] = []
+          let mut i = 1
+          while i < arr.length() {
+            rest.push(arr[i])
+            i += 1
+          }
+          while arr.length() > 0 {
+            let _ = arr.pop()
+          }
+          for it in rest {
+            arr.push(it)
+          }
+          match first {
+            GuiExecInput::Data(s) => {
+              tag = 1
+              data_str = s
+            }
+            GuiExecInput::Resize(rows, cols) => {
+              tag = 2
+              r_rows = rows
+              r_cols = cols
+            }
+            GuiExecInput::Close => {
+              tag = 3
+            }
+          }
+        }
+      })
+      if tag == 0 {
+        if input_q.closed.load() != 0 {
+          break
+        }
+        let _ = idle_ch.recv_timeout(15L)
+        continue
+      }
+      if tag == 1 {
+        let b = data_str.to_bytes()
+        if b.length() > 0 {
+          match encode_client_data(b) {
+            Ok(frame) => {
+              match fd_write_len_frame(fd, frame, MAX_GUEST_FRAME) {
+                Ok(_) => ()
+                Err(e) => {
+                  if local_stop.load() == 0 && stop_flag.load() == 0 {
+                    let _ = write_err.send("PTY write failed: " + e)
+                  }
+                  break
+                }
+              }
+            }
+            Err(e) => {
+              if local_stop.load() == 0 && stop_flag.load() == 0 {
+                let _ = write_err.send("PTY encode failed: " + e)
+              }
+              break
+            }
+          }
+        }
+      } else if tag == 2 {
+        if r_rows > 0 && r_cols > 0 {
+          match encode_client_resize(r_rows, r_cols) {
+            Ok(frame) => {
+              match fd_write_len_frame(fd, frame, MAX_GUEST_FRAME) {
+                Ok(_) => ()
+                Err(e) => {
+                  if local_stop.load() == 0 && stop_flag.load() == 0 {
+                    let _ = write_err.send("PTY resize failed: " + e)
+                  }
+                  break
+                }
+              }
+            }
+            Err(_) => ()
+          }
+        }
+      } else if tag == 3 {
+        let _ = fd_write_len_frame(fd, encode_client_signal(GuestSignal::Kill), MAX_GUEST_FRAME)
+        local_stop.store(1)
+        break
+      }
+    }
+  }))?
+
+  let reader = match thread::start(fn() {
+    while local_stop.load() == 0 && stop_flag.load() == 0 {
+      match fd_read_len_frame_timeout(w, fd, MAX_GUEST_FRAME, 0L) {
+        Ok(body) => {
+          if !recv_ch.send(Ok(body.to_imm())) { break }
+        }
+        Err(e) => {
+          let _ = recv_ch.send(Err(e))
+          break
+        }
+      }
+    }
+    recv_ch.close()
+  }) {
+    Ok(t) => t
+    Err(e) => {
+      local_stop.store(1)
+      idle_ch.close()
+      recv_ch.close()
+      let _ = unsafe { vmm_posix_shutdown(fd, 2) }
+      writer.join()
+      return Err(e.to_string())
+    }
+  }
+
+  let mut outcome : Result[ExecResult, String] = Err("Exec stream closed")
+  while local_stop.load() == 0 && stop_flag.load() == 0 {
+    match write_err.recv_timeout(0L) {
+      Ok(Some(err)) => {
+        outcome = Err(err)
+        break
+      }
+      _ => ()
+    }
+    match recv_ch.recv_timeout(50L) {
+      Ok(Some(Ok(body_imm))) => {
+        match decode_server_frame(body_imm.to_bytes()) {
+          Ok(ServerFrame::Stdout(b)) | Ok(ServerFrame::Stderr(b)) | Ok(ServerFrame::Data(b)) => {
+            on_output(b)
+          }
+          Ok(ServerFrame::Keepalive) | Ok(ServerFrame::Log(_)) => ()
+          Ok(ServerFrame::DoneOk(GuestReply::Exec(res))) => {
+            outcome = Ok(res)
+            break
+          }
+          Ok(ServerFrame::DoneOk(_)) => {
+            outcome = Err("Unexpected Guest reply for StreamExec")
+            break
+          }
+          Ok(ServerFrame::DoneErr(err)) => {
+            outcome = Err(error_code_name(err.code) + ": " + err.message)
+            break
+          }
+          Err(e) => {
+            outcome = Err(e)
+            break
+          }
+        }
+      }
+      Ok(Some(Err(e))) => {
+        outcome = Err(e)
+        break
+      }
+      Ok(None) => break
+      Err(_) => ()
+    }
+  }
+
+  local_stop.store(1)
+  idle_ch.close()
+  recv_ch.close()
+  let _ = unsafe { vmm_posix_shutdown(fd, 2) }
+  writer.join()
+  reader.join()
+  if outcome.is_ok() {
+    match write_err.recv_timeout(0L) {
+      Ok(Some(err)) => return Err(err)
+      _ => ()
+    }
+  }
+  outcome
 }
 
 fn project_service_fields(scope_id : String, scope_generation : Int64, name : String) -> Array[json::JsonField] {

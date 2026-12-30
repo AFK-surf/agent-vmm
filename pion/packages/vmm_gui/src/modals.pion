@@ -1,0 +1,737 @@
+// Layer 4c: True modal dialogs (`View::modal(true)`) with bounded scrollable bodies,
+// `Esc` dismissal, and real form inputs (Preferences/MCP, Compose External Path Consent,
+// Create Instance, Add Port, Confirm Delete).
+
+import "ui"
+import "view"
+
+fn dialog_shell(
+  parent : view::View,
+  app : VmmAppModel,
+  title : () -> String,
+  width~ : Double = 540.0,
+  on_close~ : () -> Unit = fn() { () },
+  body : (view::View) -> Unit,
+  footer : (view::View) -> Unit,
+) -> Unit {
+  let th = app.theme
+  parent.box(fn(scrim : view::View) {
+    scrim
+    .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .modal(true)
+    .ground(fn() { th.get().scrim })
+    .lies_along(view::Lies::Middle)
+    .lines_up(view::Along::Middle)
+    .padding((space_xl, 28.0, space_xl, 28.0))
+    .focusable(true, keys=0)
+    .on_key(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_escape {
+        on_close()
+        app.active_modal.set(ActiveModal::None)
+        true
+      } else {
+        false
+      }
+    })
+
+    scrim.box(fn(sp : view::View) { sp.grow(1.0) })
+
+    scrim.box(fn(dlg : view::View) {
+      dlg
+      .width(width)
+      .radius(radius_dialog)
+      .ground(fn() { th.get().bg_popup })
+      .edge(fn() { (1.0, th.get().border_primary) })
+      .clips(true)
+      .rigid()
+
+      dlg.box(fn(hdr : view::View) {
+        hdr
+        .row(true)
+        .height(48.0)
+        .padding((18.0, 0.0, space_md, 0.0))
+        .lines_up(view::Along::Middle)
+        .rigid()
+        hdr.box(fn(t : view::View) {
+          t.fill().words(title, look=type_md(weight=600), one_line=true).ink(fn() { th.get().text_primary })
+        })
+        button(hdr, th, fn() { "✕" }, kind=ButtonKind::Ghost, small=true, fn() {
+          on_close()
+          app.active_modal.set(ActiveModal::None)
+        })
+      })
+      h_divider(dlg, th)
+
+      dlg.box(fn(body_wrap : view::View) {
+        body_wrap.max_height(520.0).clips(true)
+        ui::scroll_box(body_wrap, fn(b : view::View) {
+          b.padding((18.0, space_lg, 18.0, space_lg)).gap(14.0)
+          body(b)
+        })
+      })
+
+      h_divider(dlg, th)
+      dlg.box(fn(ftr : view::View) {
+        ftr
+        .row(true)
+        .height(50.0)
+        .padding((18.0, 0.0, 18.0, 0.0))
+        .gap(space_sm)
+        .lines_up(view::Along::Middle)
+        .rigid()
+        ftr.box(fn(sp : view::View) { sp.grow(1.0) })
+        footer(ftr)
+      })
+    })
+
+    scrim.box(fn(sp : view::View) { sp.grow(1.0) })
+  })
+}
+
+/// Preferences modal: local engine limits, appearance theme switch, and MCP 6 tools & copy.
+fn preferences_modal(
+  parent : view::View,
+  app : VmmAppModel,
+) -> Unit {
+  let th = app.theme
+
+  dialog_shell(
+    parent,
+    app,
+    fn() { "偏好设置" },
+    width=560.0,
+    fn(body : view::View) {
+      // Section 1: Local Engine & Appearance
+      body.box(fn(sec : view::View) {
+        sec.gap(space_sm)
+        sec.box(fn(head : view::View) {
+          head.row(true).lines_up(view::Along::Middle)
+          head.box(fn(t : view::View) {
+            t.fill().words("本地引擎", look=type_sm(weight=600), one_line=true).ink(fn() { th.get().text_primary })
+          })
+          head.box(fn(sw : view::View) {
+            sw.row(true).gap(space_sm).lines_up(view::Along::Middle).rigid()
+            sw.box(fn(l : view::View) { l.words("深色外观", look=type_xs(), one_line=true).ink(fn() { th.get().text_tertiary }) })
+            toggle_switch(
+              sw,
+              th,
+              fn() { app.dark.get() },
+              "深色外观",
+              fn() { app.set_dark(!app.dark.get()) },
+            )
+          })
+        })
+
+        sec.box(fn(grid : view::View) {
+          grid.row(true).gap(10.0)
+          inner_card(grid, th, pad=10.0, gap=2.0, fn(c : view::View) {
+            c.fill().row(true).lines_up(view::Along::Middle)
+            c.box(fn(k : view::View) { k.fill().words("处理器上限", look=type_xs(), one_line=true).ink(fn() { th.get().text_tertiary }) })
+            c.box(fn(v : view::View) {
+              v
+              .words(
+                fn() {
+                  let e = app.engine.get()
+                  match (e.max_cpu, e.cpu_total) {
+                    (Some(mx), Some(tot)) => "\{mx} / \{tot} 核"
+                    _ => "—"
+                  }
+                },
+                look=type_xs(weight=600),
+                one_line=true,
+              )
+              .ink(fn() { th.get().text_primary })
+              .rigid()
+            })
+          })
+          inner_card(grid, th, pad=10.0, gap=2.0, fn(c : view::View) {
+            c.fill().row(true).lines_up(view::Along::Middle)
+            c.box(fn(k : view::View) { k.fill().words("内存上限", look=type_xs(), one_line=true).ink(fn() { th.get().text_tertiary }) })
+            c.box(fn(v : view::View) {
+              v
+              .words(
+                fn() {
+                  let e = app.engine.get()
+                  match (e.max_mem_gb, e.mem_total_gb) {
+                    (Some(mx), Some(tot)) => "\{mx} / \{tot} GB"
+                    _ => "—"
+                  }
+                },
+                look=type_xs(weight=600),
+                one_line=true,
+              )
+              .ink(fn() { th.get().text_primary })
+              .rigid()
+            })
+          })
+        })
+      })
+
+      // Section 2: MCP 6 Tools & Client Config
+      body.box(fn(sec : view::View) {
+        sec.gap(10.0)
+        sec.box(fn(head : view::View) {
+          head.row(true).lines_up(view::Along::Middle)
+          head.box(fn(t : view::View) {
+            t.fill().words("AI 助手接入（MCP）", look=type_sm(weight=600), one_line=true).ink(fn() { th.get().text_primary })
+          })
+          head.box(fn(sw : view::View) {
+            sw.row(true).gap(space_sm).lines_up(view::Along::Middle).rigid()
+            sw.box(fn(l : view::View) { l.words("允许外网参数", look=type_xs(), one_line=true).ink(fn() { th.get().text_tertiary }) })
+            toggle_switch(
+              sw,
+              th,
+              fn() { app.engine.get().mcp_allow_internet },
+              "允许外网参数",
+              fn() {
+                let e = app.engine.get()
+                app.engine.set(EngineSummary::{ ..e, mcp_allow_internet: !e.mcp_allow_internet })
+              },
+            )
+          })
+        })
+
+        sec.box(fn(row : view::View) {
+          row.row(true).gap(space_sm)
+          for cli in app.mcp_clients {
+            let cid = cli.id
+            let cname = cli.name
+            let cact = cli.action_label
+            inner_card(row, th, pad=10.0, gap=space_sm, fn(card : view::View) {
+              card.fill()
+              card.box(fn(ch : view::View) {
+                ch.row(true).lines_up(view::Along::Middle).gap(6.0)
+                ch.box(fn(n : view::View) { n.fill().words(cname, look=type_xs(weight=600), one_line=true).ink(fn() { th.get().text_primary }) })
+              })
+              button(card, th, fn() { cact }, kind=ButtonKind::Secondary, small=true, fn() {
+                let snippet = mcp_client_snippet(cid, app.engine.get().mcp_allow_internet)
+                ui::clipboard_set(snippet, label="\{cname} 配置")
+                app.show_toast("已复制 \{cname} 配置")
+              })
+            })
+          }
+        })
+
+        inner_card(sec, th, pad=10.0, gap=space_sm, fn(bar : view::View) {
+          bar.row(true).lines_up(view::Along::Middle)
+          bar.box(fn(code : view::View) {
+            code
+            .fill()
+            .words(fn() { mcp_command_for(app.engine.get().mcp_allow_internet) }, look=type_mono_xs(), one_line=true)
+            .ink(fn() { th.get().text_primary })
+          })
+          button(bar, th, fn() { "复制命令" }, kind=ButtonKind::Secondary, small=true, fn() {
+            let cmd = mcp_command_for(app.engine.get().mcp_allow_internet)
+            ui::clipboard_set(cmd, label="MCP 启动命令")
+            app.show_toast("已复制 \{cmd}")
+          })
+        })
+
+        inner_card(sec, th, pad=space_md, gap=space_sm, fn(card : view::View) {
+          card.box(fn(hdr : view::View) {
+            hdr.words("开放工具（6 个）", look=type_xs(weight=600), one_line=true).ink(fn() { th.get().text_primary })
+          })
+          for row_i in 0..<3 {
+            let left_tool = app.mcp_tools[row_i * 2]
+            let right_tool = app.mcp_tools[row_i * 2 + 1]
+            card.box(fn(tr : view::View) {
+              tr.row(true).gap(space_md)
+              tr.box(fn(c1 : view::View) {
+                c1.fill().gap(1.0)
+                c1.box(fn(n : view::View) { n.words(left_tool.name, look=type_mono_xs(), one_line=true).ink(fn() { th.get().brand_fg }) })
+                c1.box(fn(d : view::View) { d.words(left_tool.desc, look=type_micro(), one_line=true).ink(fn() { th.get().text_tertiary }) })
+              })
+              tr.box(fn(c2 : view::View) {
+                c2.fill().gap(1.0)
+                c2.box(fn(n : view::View) { n.words(right_tool.name, look=type_mono_xs(), one_line=true).ink(fn() { th.get().brand_fg }) })
+                c2.box(fn(d : view::View) { d.words(right_tool.desc, look=type_micro(), one_line=true).ink(fn() { th.get().text_tertiary }) })
+              })
+            })
+          }
+          h_divider(card, th)
+          card.box(fn(notes : view::View) {
+            notes.gap(2.0)
+            notes.box(fn(n1 : view::View) {
+              n1.words("默认离线，添加 --allow-internet 可允许出网。", look=type_micro(), one_line=true).ink(fn() { th.get().text_tertiary })
+            })
+            notes.box(fn(n2 : view::View) {
+              n2.words("不支持挂载本机目录或向局域网开放端口。", look=type_micro(), one_line=true).ink(fn() { th.get().text_tertiary })
+            })
+          })
+        })
+      })
+    },
+    fn(footer : view::View) {
+      button(footer, th, fn() { "完成" }, kind=ButtonKind::Primary, fn() {
+        app.active_modal.set(ActiveModal::None)
+      })
+    },
+  )
+}
+
+/// Compose startup review modal:
+/// - Worker owns the canonicalized `ComposeReview` keyed by `review_id`.
+/// - Editing the path, closing, or loading a new file immediately invalidates prior approvals.
+/// - Launch submits ONLY `(review_id, approved_ids_json)` and closes ONLY on matching success.
+fn compose_review_modal(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  let th = app.theme
+  let clear_review = fn() {
+    let g = app.bump_compose_req_gen()
+    let _ = worker.send(VmmCmd::ClearComposeReview(g))
+  }
+
+  dialog_shell(
+    parent,
+    app,
+    fn() {
+      if app.compose_review.get().has_hard_issues() {
+        "无法启动 Compose"
+      } else {
+        "确认启动 Compose"
+      }
+    },
+    width=540.0,
+    on_close=clear_review,
+    fn(body : view::View) {
+      body.box(fn(load_row : view::View) {
+        load_row.row(true).gap(space_sm).lines_up(view::Along::Middle)
+        text_input_box(
+          load_row,
+          th,
+          app.compose_path_field,
+          "输入 compose.yaml 文件路径",
+          mono=true,
+          edited=fn(_txt : String) {
+            // Invalidate any in-flight or completed review on every path edit
+            clear_review()
+          },
+        )
+        button(load_row, th, fn() { "读取" }, kind=ButtonKind::Secondary, small=true, fn() {
+          let path = trim_ws(app.compose_path_field.text())
+          if path.length() == 0 {
+            clear_review()
+            app.show_toast("请先输入 compose.yaml 路径", is_error=true)
+          } else {
+            let g = app.bump_compose_req_gen()
+            let _ = worker.send(VmmCmd::LoadComposeFile(g, path))
+          }
+        })
+      })
+
+      body.show(
+        fn() { app.compose_review.get().file_path.length() > 0 },
+        fn(sum_slot : view::View) {
+          inner_card(sum_slot, th, pad=10.0, gap=space_xs, fn(card : view::View) {
+            card.row(true).lines_up(view::Along::Middle)
+            card.box(fn(p : view::View) {
+              p
+              .fill()
+              .words(fn() { app.compose_review.get().file_path }, look=type_mono_xs(), one_line=true)
+              .ink(fn() { th.get().text_primary })
+            })
+            card.box(fn(rel : view::View) {
+              rel
+              .words(
+                fn() {
+                  let n = app.compose_review.get().relative_mounts.length()
+                  if n > 0 { "项目内挂载 \{n} 项已放行" } else { "" }
+                },
+                look=type_micro(),
+                one_line=true,
+              )
+              .ink(fn() { th.get().ok })
+              .rigid()
+            })
+          })
+        },
+        at_once=true,
+      )
+
+      body.show(
+        fn() { app.compose_review.get().has_hard_issues() },
+        fn(sec : view::View) {
+          sec.gap(space_sm)
+          sec.box(fn(lbl : view::View) {
+            lbl
+            .words("以下配置不受支持，需修改后才能启动：", look=type_xs(weight=600), one_line=true)
+            .ink(fn() { th.get().err })
+          })
+          sec.box(fn(list : view::View) {
+            list.gap(6.0)
+            list.each_of(
+              fn() { app.compose_review.get().hard_issues },
+              fn(slot : view::View, iss : ComposeHardIssue) {
+                slot.box(fn(row : view::View) {
+                  row
+                  .row(true)
+                  .gap(10.0)
+                  .padding((10.0, space_sm, 10.0, space_sm))
+                  .lines_up(view::Along::Start)
+                  .radius(radius_md)
+                  .ground(fn() { th.get().err_wash })
+                  row.box(fn(ln : view::View) {
+                    ln.width(30.0).words("L\{iss.line}", look=type_mono_xs(), one_line=true).ink(fn() { th.get().err }).rigid()
+                  })
+                  row.box(fn(col : view::View) {
+                    col.fill().gap(2.0)
+                    col.box(fn(k : view::View) { k.words(iss.key, look=type_mono_xs(), one_line=true).ink(fn() { th.get().text_primary }) })
+                    col.box(fn(r : view::View) { r.words(iss.reason, look=type_xs(wrap=true)).ink(fn() { th.get().text_secondary }) })
+                  })
+                })
+              },
+              at_once=true,
+            )
+          })
+        },
+        at_once=true,
+      )
+
+      body.show(
+        fn() { app.compose_started_services.get().length() > 0 },
+        fn(prog_slot : view::View) {
+          inner_card(prog_slot, th, pad=10.0, gap=space_xs, fn(card : view::View) {
+            card.box(fn(p : view::View) {
+              p
+              .words(
+                fn() {
+                  let done = app.compose_started_services.get().length()
+                  let total = app.compose_review.get().services.length()
+                  "部分启动进度：已启动 \{done}/\{total} 个服务（已启动服务的挂载配置已冻结，不可修改）"
+                },
+                look=type_xs(weight=500, wrap=true),
+              )
+              .ink(fn() { th.get().warn })
+            })
+          })
+        },
+        at_once=true,
+      )
+
+      body.show(
+        fn() { app.compose_review.get().external_mounts.length() > 0 },
+        fn(sec : view::View) {
+          sec.gap(space_sm)
+          sec.box(fn(hdr : view::View) {
+            hdr.row(true).lines_up(view::Along::Middle)
+            hdr.box(fn(lbl : view::View) {
+              lbl
+              .fill()
+              .words("项目外宿主机目录（勾选同意后直接挂载）", look=type_xs(weight=600), one_line=true)
+              .ink(fn() { th.get().text_primary })
+            })
+            button(
+              hdr,
+              th,
+              fn() { "全选" },
+              kind=ButtonKind::Ghost,
+              small=true,
+              disabled=fn() { app.compose_submitting.get() },
+              fn() {
+                if app.compose_submitting.get() {
+                  return
+                }
+                let rev = app.compose_review.get()
+                let next : Array[ComposeExternalMount] = []
+                for m in rev.external_mounts {
+                  if app.is_compose_service_started(m.service) {
+                    next.push(m)
+                  } else {
+                    next.push(ComposeExternalMount::{ ..m, approved: true })
+                  }
+                }
+                app.compose_review.set(ComposeReview::{ ..rev, external_mounts: next })
+              },
+            )
+          })
+
+          sec.box(fn(list : view::View) {
+            list.gap(space_sm)
+            list.each_of(
+              fn() { app.compose_review.get().external_mounts },
+              fn(slot : view::View, m : ComposeExternalMount) {
+                let mid = m.id
+                let msvc = m.service
+                let mode_str = if m.read_only { "只读" } else { "读写" }
+                checkbox_item(
+                  slot,
+                  th,
+                  fn() {
+                    for cur in app.compose_review.get().external_mounts {
+                      if cur.id == mid { return cur.approved }
+                    }
+                    false
+                  },
+                  fn() { "\{m.host_path}  →  \{m.guest_path}" },
+                  fn() {
+                    if app.is_compose_service_started(msvc) {
+                      "服务 \{msvc}（已启动·配置已冻结）  权限：\{mode_str}"
+                    } else {
+                      "服务 \{msvc}  权限：\{mode_str}"
+                    }
+                  },
+                  line_tag=fn() { "L\{m.line}" },
+                  disabled=fn() { app.compose_submitting.get() || app.is_compose_service_started(msvc) },
+                  fn() {
+                    if app.compose_submitting.get() || app.is_compose_service_started(msvc) {
+                      return
+                    }
+                    app.compose_review.set(app.compose_review.get().toggle_mount(mid))
+                  },
+                )
+              },
+              at_once=true,
+            )
+          })
+        },
+        at_once=true,
+      )
+    },
+    fn(footer : view::View) {
+      button(footer, th, fn() { "关闭" }, kind=ButtonKind::Ghost, fn() {
+        clear_review()
+        app.active_modal.set(ActiveModal::None)
+      })
+      button(footer, th, fn() { "复制文件路径" }, kind=ButtonKind::Secondary, fn() {
+        let fp = app.compose_review.get().file_path
+        if fp.length() == 0 {
+          app.show_toast("尚未加载 Compose 文件", is_error=true)
+          return
+        }
+        ui::clipboard_set(fp, label="Compose 文件路径")
+        app.show_toast("已复制文件路径 \{fp}")
+      })
+      button(
+        footer,
+        th,
+        fn() {
+          if app.compose_submitting.get() {
+            return "启动中…"
+          }
+          let rev = app.compose_review.get()
+          let total = rev.external_mounts.length()
+          let ok = rev.approved_count()
+          if total > 0 { "同意并启动 (\{ok}/\{total})" } else { "启动" }
+        },
+        kind=ButtonKind::Primary,
+        disabled=fn() { app.compose_submitting.get() || !app.compose_review.get().can_launch() },
+        fn() {
+          if app.compose_submitting.get() {
+            return
+          }
+          let rev = app.compose_review.get()
+          if !rev.can_launch() {
+            return
+          }
+          app.compose_submitting.set(true)
+          let req_gen = app.compose_req_gen.get()
+          // Submit only req_gen + review_id + approved mount IDs; Worker holds the canonicalized plan
+          let _ = worker.send(VmmCmd::LaunchCompose(req_gen, rev.review_id, rev.approved_ids_json()))
+        },
+      )
+    },
+  )
+}
+
+/// Real Create Instance modal with editable name, image, and offline toggle.
+fn create_instance_modal(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+  kind : InstanceKind,
+) -> Unit {
+  let th = app.theme
+  let kind_str = match kind {
+    InstanceKind::Machine => "machine"
+    InstanceKind::Container => "container"
+  }
+  let kind_title = match kind {
+    InstanceKind::Machine => "新建虚拟机"
+    InstanceKind::Container => "新建容器"
+  }
+
+  dialog_shell(
+    parent,
+    app,
+    fn() { kind_title },
+    width=440.0,
+    fn(body : view::View) {
+      body.box(fn(f1 : view::View) {
+        f1.gap(space_xs)
+        f1.box(fn(l : view::View) { l.words("实例名称（可选）", look=type_xs(weight=500), one_line=true).ink(fn() { th.get().text_secondary }) })
+        text_input_box(f1, th, app.create_name_field, "如 devbox 或 api-worker", mono=true)
+      })
+      body.box(fn(f2 : view::View) {
+        f2.gap(space_xs)
+        f2.box(fn(l : view::View) { l.words("基础镜像", look=type_xs(weight=500), one_line=true).ink(fn() { th.get().text_secondary }) })
+        text_input_box(f2, th, app.create_image_field, "如 ubuntu:24.04", mono=true)
+      })
+      inner_card(body, th, pad=10.0, gap=space_sm, fn(c : view::View) {
+        c.row(true).lines_up(view::Along::Middle)
+        c.box(fn(l : view::View) {
+          l.fill().gap(2.0)
+          l.box(fn(t : view::View) { t.words("仅离线启动", look=type_xs(weight=500), one_line=true).ink(fn() { th.get().text_primary }) })
+          l.box(fn(s : view::View) { s.words("关闭外网访问，仅保留本机与同网实例互通。", look=type_micro(), one_line=true).ink(fn() { th.get().text_tertiary }) })
+        })
+        toggle_switch(c, th, fn() { app.create_offline.get() }, "仅离线启动", fn() {
+          app.create_offline.set(!app.create_offline.get())
+        })
+      })
+    },
+    fn(footer : view::View) {
+      button(footer, th, fn() { "取消" }, kind=ButtonKind::Secondary, fn() {
+        app.active_modal.set(ActiveModal::None)
+      })
+      button(footer, th, fn() { "创建并启动" }, kind=ButtonKind::Primary, fn() {
+        let name = trim_ws(app.create_name_field.text())
+        let image = trim_ws(app.create_image_field.text())
+        if image.length() == 0 {
+          app.show_toast("请填写基础镜像名称", is_error=true)
+          return
+        }
+        let _ = worker.send(VmmCmd::CreateInstance(name, image, kind_str, !app.create_offline.get(), app.modal_seq.get()))
+      })
+    },
+  )
+}
+
+/// Real Add Port modal operating strictly on `desired_ports` (preserves dynamic port configs).
+fn add_port_modal(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  let th = app.theme
+  dialog_shell(
+    parent,
+    app,
+    fn() { "添加端口映射" },
+    width=420.0,
+    fn(body : view::View) {
+      body.box(fn(row : view::View) {
+        row.row(true).gap(10.0)
+        row.box(fn(f1 : view::View) {
+          f1.fill().gap(space_xs)
+          f1.box(fn(l : view::View) { l.words("本机端口（0 为动态）", look=type_xs(weight=500), one_line=true).ink(fn() { th.get().text_secondary }) })
+          text_input_box(f1, th, app.port_host_field, "8080", mono=true)
+        })
+        row.box(fn(f2 : view::View) {
+          f2.fill().gap(space_xs)
+          f2.box(fn(l : view::View) { l.words("实例端口", look=type_xs(weight=500), one_line=true).ink(fn() { th.get().text_secondary }) })
+          text_input_box(f2, th, app.port_guest_field, "8080", mono=true)
+        })
+      })
+      inner_card(body, th, pad=10.0, gap=space_sm, fn(c : view::View) {
+        c.row(true).lines_up(view::Along::Middle)
+        c.box(fn(l : view::View) {
+          l.fill().gap(2.0)
+          l.box(fn(t : view::View) { t.words("绑定地址：127.0.0.1（仅本机可访问）", look=type_xs(weight=500), one_line=true).ink(fn() { th.get().text_primary }) })
+          l.box(fn(s : view::View) { s.words("端口映射统一绑定本机回环地址，与 CLI/MCP 契约一致。", look=type_micro(), one_line=true).ink(fn() { th.get().text_tertiary }) })
+        })
+      })
+    },
+    fn(footer : view::View) {
+      button(footer, th, fn() { "取消" }, kind=ButtonKind::Secondary, fn() {
+        app.active_modal.set(ActiveModal::None)
+      })
+      button(footer, th, fn() { "保存" }, kind=ButtonKind::Primary, fn() {
+        let hp = parse_int_or(trim_ws(app.port_host_field.text()), -1)
+        let gp = parse_int_or(trim_ws(app.port_guest_field.text()), 0)
+        if hp < 0 || hp > 65535 || gp <= 0 || gp > 65535 {
+          app.show_toast("本机端口须为 0–65535，实例端口须为 1–65535", is_error=true)
+          return
+        }
+        match app.current_instance() {
+          Some(cur) => {
+            let next_ports = cur.desired_ports.copy()
+            let bind_host = "127.0.0.1"
+            let is_http = gp == 80 || gp == 443 || gp == 3000 || gp == 8000 || gp == 8080
+            next_ports.push(GuiPort::{
+              id: "p-new-\{hp}-\{gp}",
+              bind_host,
+              host_port: hp,
+              guest_port: gp,
+              is_http,
+              is_lan: false,
+            })
+            let _ = worker.send(VmmCmd::SavePortForwards(cur.id, encode_ports_json(next_ports), app.modal_seq.get()))
+          }
+          None => ()
+        }
+      })
+    },
+  )
+}
+
+/// Irreversible delete confirmation dialog warning that the writable overlay layer will be destroyed.
+fn confirm_delete_modal(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+  inst_id : String,
+  inst_name : String,
+) -> Unit {
+  let th = app.theme
+  dialog_shell(
+    parent,
+    app,
+    fn() { "确认删除实例" },
+    width=420.0,
+    fn(body : view::View) {
+      body.box(fn(msg : view::View) {
+        msg
+        .words("删除实例「\{inst_name}」将不可逆清除其可写层数据，挂载的宿主机目录本身不受影响。确定继续吗？", look=type_xs(wrap=true))
+        .ink(fn() { th.get().text_secondary })
+      })
+    },
+    fn(footer : view::View) {
+      button(footer, th, fn() { "取消" }, kind=ButtonKind::Secondary, fn() {
+        app.active_modal.set(ActiveModal::None)
+      })
+      button(footer, th, fn() { "确认删除" }, kind=ButtonKind::Danger, fn() {
+        let _ = worker.send(VmmCmd::DeleteInstance(inst_id, false, app.modal_seq.get()))
+      })
+    },
+  )
+}
+
+/// Global modal host layer.
+pub fn modal_layer(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  parent.pick(
+    fn() {
+      match app.active_modal.get() {
+        ActiveModal::None => (0, "", "")
+        ActiveModal::Preferences => (1, "", "")
+        ActiveModal::ComposeReview => (2, "", "")
+        ActiveModal::CreateInstance(InstanceKind::Machine) => (3, "", "")
+        ActiveModal::CreateInstance(InstanceKind::Container) => (4, "", "")
+        ActiveModal::AddPort => (5, "", "")
+        ActiveModal::ConfirmDelete(id, name) => (6, id, name)
+      }
+    },
+    fn(slot : view::View, state : (Int, String, String)) {
+      let (kind, did, dname) = state
+      if kind == 1 {
+        preferences_modal(slot, app)
+      } else if kind == 2 {
+        compose_review_modal(slot, app, worker)
+      } else if kind == 3 {
+        create_instance_modal(slot, app, worker, InstanceKind::Machine)
+      } else if kind == 4 {
+        create_instance_modal(slot, app, worker, InstanceKind::Container)
+      } else if kind == 5 {
+        add_port_modal(slot, app, worker)
+      } else if kind == 6 {
+        confirm_delete_modal(slot, app, worker, did, dname)
+      }
+    },
+    at_once=true,
+  )
+}

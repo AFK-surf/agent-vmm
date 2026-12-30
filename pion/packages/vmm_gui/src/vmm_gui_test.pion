@@ -1,0 +1,778 @@
+// Unit tests & Invar UI Craft Audit gates for `vmm_gui`.
+
+import "fs"
+import "json"
+import "os"
+import "terminal"
+import "ui"
+import "view"
+import "vmm_dev"
+
+test "vmm_gui: Compose review delegates solely to vmm_dev::validate_compose and enforces consent, drift, and tamper guards" (w : World) {
+  let root = "/tmp/vmm-gui-compose-single-" + os::getuid(w).to_string()
+  let proj_dir = root + "/app"
+  let cfg_dir = proj_dir + "/config"
+  let ext_dir = root + "/shared"
+  let ext_dir_b = root + "/shared-b"
+  let ext_link = root + "/shared-link"
+  let _ = fs::remove_file(w, ext_link)
+  let _ = fs::create_dir_all(w, cfg_dir)
+  let _ = fs::create_dir_all(w, ext_dir)
+  let _ = fs::create_dir_all(w, ext_dir_b)
+  let _ = fs::symlink(w, ext_dir, ext_link)
+
+  let ok_yaml =
+  "services:\n" +
+  "  api:\n" +
+  "    image: ghcr.io/example/api:1.2.0\n" +
+  "    command: [\"node\", \"server.js\"]\n" +
+  "    ports:\n" +
+  "      - \"8080:8080\"\n" +
+  "    volumes:\n" +
+  "      - ./config:/app/config:ro\n" +
+  "      - ../shared-link:/data:ro\n"
+  let ok_path = proj_dir + "/compose.yaml"
+  let _ = fs::write_file(w, ok_path, ok_yaml.to_bytes())
+
+  let proj_name = match vmm_dev::compose_project_strict(w, ok_path) {
+    Ok(p) => p
+    Err(e) => panic("compose_project_strict failed: \{e}")
+  }
+  let rev = match review_compose_file(w, ok_path, proj_name, 7, req_gen=3) {
+    Ok(r) => r
+    Err(e) => panic("review_compose_file failed: \{e}")
+  }
+  debug_assert(!rev.has_hard_issues(), "valid compose file has no hard issues")
+  debug_assert(rev.services.length() == 1 && rev.services[0].image == "ghcr.io/example/api:1.2.0", "service parsed via vmm_dev")
+  debug_assert(rev.relative_mounts.length() == 1 && rev.relative_mounts[0].read_only, "project-local mount preserved")
+  debug_assert(rev.external_mounts.length() == 1 && !rev.external_mounts[0].approved, "external mount starts unchecked")
+  debug_assert(!rev.can_launch(), "launch disabled until external mount checked")
+
+  let rev2 = rev.toggle_mount("ext-1")
+  let ids_json = rev2.approved_ids_json()
+  match build_verified_compose_plans(rev, 7, ids_json) {
+    Ok((proj, plans)) => {
+      debug_assert(proj == proj_name, "project name preserved")
+      debug_assert(plans.length() == 1, "1 service plan built")
+      debug_assert(plans[0].host_shares.length() == 2, "1 relative + 1 approved external share included")
+      debug_assert(plans[0].host_shares[0].share_id == "", "share_id blank for in-lock unique allocation")
+      debug_assert(plans[0].ports.length() == 1 && plans[0].ports[0].guest_port == 8080, "ports passed through")
+    }
+    Err(e) => debug_assert(false, "valid compose plan should verify: \{e}")
+  }
+
+  // Stale review_id & forged mount ID rejected
+  debug_assert(build_verified_compose_plans(rev, 6, ids_json).is_err(), "stale review_id rejected")
+  let forged_ids = json::stringify(json::JsonValue::JArr([json::JsonValue::JStr("ext-999")]))
+  debug_assert(build_verified_compose_plans(rev, 7, forged_ids).is_err(), "forged mount ID rejected")
+
+  // Symlink drift between review and launch must be blocked by verify_compose_review_unchanged
+  debug_assert(verify_compose_review_unchanged(w, rev).is_ok(), "unchanged compose passes drift check")
+  let _ = fs::remove_file(w, ext_link)
+  let _ = fs::symlink(w, ext_dir_b, ext_link)
+  debug_assert(verify_compose_review_unchanged(w, rev).is_err(), "retargeted symlink must be blocked before launch")
+
+  // Hard-blocked directives (privileged / network_mode: host / docker.sock) caught by vmm_dev::validate_compose
+  let bad_yaml =
+  "services:\n" +
+  "  bad:\n" +
+  "    image: alpine:latest\n" +
+  "    privileged: true\n" +
+  "    network_mode: host\n"
+  let bad_path = proj_dir + "/bad-compose.yaml"
+  let _ = fs::write_file(w, bad_path, bad_yaml.to_bytes())
+  let rev_bad = match review_compose_file(w, bad_path, "app", 9, req_gen=4) {
+    Ok(r) => r
+    Err(e) => panic("review_compose_file(bad) failed: \{e}")
+  }
+  debug_assert(rev_bad.has_hard_issues() && !rev_bad.can_launch(), "vmm_dev::validate_compose hard-blocks privileged/host")
+
+  let _ = fs::remove_file(w, ext_link)
+  let _ = fs::remove_file(w, ok_path)
+  let _ = fs::remove_file(w, bad_path)
+  let _ = fs::remove_dir(w, cfg_dir)
+  let _ = fs::remove_dir(w, ext_dir)
+  let _ = fs::remove_dir(w, ext_dir_b)
+  let _ = fs::remove_dir(w, proj_dir)
+  let _ = fs::remove_dir(w, root)
+}
+
+test "vmm_gui: mixed hard-block compose modal click dispatches zero launch commands" {
+  let app = VmmAppModel::demo(dark=false)
+  let rev = sample_compose_hard_block_review().toggle_mount("ext-1")
+  app.compose_review.set(rev)
+  app.active_modal.set(ActiveModal::ComposeReview)
+
+  let mut launch_dispatched = 0
+  let worker = ui::Worker::inline(fn(cmd : VmmCmd, emit : (VmmEvent) -> Unit) {
+    match cmd {
+      VmmCmd::LaunchCompose(_, _, _) => launch_dispatched += 1
+      _ => ()
+    }
+    handle_cmd_test(cmd, emit)
+  })
+  let t = ui::Tester::tree(
+    fn(root : view::View) { vmm_gui_root(root, app, worker) },
+    w=1200.0,
+    h=760.0,
+    theme=vmm_ui_theme_light,
+  )
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label="同意并启动 (1/1)")
+  t.frame(ms=16.0)
+  debug_assert(launch_dispatched == 0, "clicking disabled launch button with hard-blocks must dispatch 0 commands")
+  worker.close()
+  t.dispose()
+}
+
+test "vmm_gui: empty model zero fabricated metrics, real volume units, boot_id reset, and unbound port guard" {
+  let app = VmmAppModel::empty(dark=false)
+  debug_assert(app.instances.get().length() == 0, "production empty model starts with 0 instances")
+  let eng0 = app.engine.get()
+  debug_assert(!eng0.running && eng0.cpu_used.is_none() && eng0.mem_used_gb.is_none(), "no fabricated host metrics")
+
+  // Real byte formatting: < 1 GiB must NOT become 2 GB
+  debug_assert(format_bytes_human(536870912L) == "512 MB", "512 MiB formats as 512 MB")
+  debug_assert(format_bytes_human(0L) == "—", "0 bytes formats as dash")
+
+  let dummy_boot1 = vmm_dev::BootIdentity::{
+    scope_id: "dev-local",
+    sandbox_id: "ct-1",
+    generation_id: "gen-1",
+    instance_id: "boot-1",
+    boot_token_hash: [],
+  }
+  let state1 = vmm_dev::DevState::{
+    images: [],
+    volumes: [vmm_dev::StoredVolume::{ name: "vol-small", scope_id: "dev-local", quota_bytes: 536870912L, owner_uid: 0, owner_gid: 0, mode: 493, owner: "user" }],
+    instances: [
+      vmm_dev::InstanceRecord::{
+        compose: None,
+        id: "ct-1",
+        name: "api",
+        kind: "container",
+        image: "ubuntu:24.04",
+        manifest_digest_hex: "00",
+        extent_id: "img-1",
+        physical_bytes: 83886080L,
+        scope_id: "dev-local",
+        scope_generation: 0L,
+        generation_id: "gen-1",
+        overlay_extent: "ovl-1",
+        owner: "user",
+        internet: true,
+        env: [("VMM_COMPOSE_PROJECT", "shop-api")],
+        entrypoint: None,
+        command: None,
+        workdir: None,
+        user: None,
+        mounts: [],
+        host_shares: [],
+        desired_ports: [
+          vmm_dev::PortForward::{ listen: "127.0.0.1:0", guest_port: 8080 },
+          vmm_dev::PortForward::{ listen: "0.0.0.0:0", guest_port: 8080 },
+        ],
+        bound_ports: [],
+        boot: dummy_boot1,
+        boot_internet: Some(true),
+        status: "running",
+        exit_code: None,
+        vm_id: "",
+      },
+    ],
+    scopes: [],
+  }
+
+  app.apply_state_snapshot_json(encode_dev_state_snapshot(state1, false))
+  debug_assert(!app.engine.get().running, "disconnected snapshot keeps engine_running=false")
+  debug_assert(app.volumes.get().length() == 1 && app.volumes.get()[0].quota_bytes == Some(536870912L), "real 512 MiB quota preserved")
+  let inst1 = app.instances.get()[0]
+  debug_assert(inst1.project == Some("shop-api"), "compose project parsed from VMM_COMPOSE_PROJECT env")
+  debug_assert(inst1.runtime_internet == Some(true), "boot_internet hydrated faithfully")
+  debug_assert(inst1.active_ports().length() == 0, "unbound desired :0 port must NOT appear in active_ports")
+  debug_assert(inst1.find_bound_port_at(0, inst1.desired_ports[0]).is_none(), "unbound port returns None")
+
+  // Two dynamic :0 bindings on the SAME guest_port with different bind_host must resolve distinctly
+  let state_bound = vmm_dev::DevState::{
+    ..state1,
+    instances: [
+      vmm_dev::InstanceRecord::{
+        ..state1.instances[0],
+        internet: false,
+        boot_internet: Some(true),
+        bound_ports: [
+          vmm_dev::PortForward::{ listen: "127.0.0.1:41001", guest_port: 8080 },
+          vmm_dev::PortForward::{ listen: "0.0.0.0:41002", guest_port: 8080 },
+        ],
+      },
+    ],
+  }
+  app.apply_state_snapshot_json(encode_dev_state_snapshot(state_bound, true))
+  let inst_b = app.instances.get()[0]
+  debug_assert(inst_b.runtime_internet == Some(true) && !inst_b.internet_access, "running instance keeps live boot_internet=Some(true) even after saved config flipped offline")
+  match (inst_b.find_bound_port_at(0, inst_b.desired_ports[0]), inst_b.find_bound_port_at(1, inst_b.desired_ports[1])) {
+    (Some(p0), Some(p1)) => {
+      debug_assert(p0.bind_host == "127.0.0.1" && p0.host_port == 41001, "first dynamic :0 resolved to 127.0.0.1:41001")
+      debug_assert(p1.bind_host == "0.0.0.0" && p1.host_port == 41002, "second dynamic :0 resolved to 0.0.0.0:41002")
+    }
+    _ => debug_assert(false, "both dynamic bindings on same guest_port must resolve")
+  }
+
+  // Legacy running record with boot_internet=None must stay None (unknown), never fabricated
+  let state_legacy = vmm_dev::DevState::{
+    ..state1,
+    instances: [vmm_dev::InstanceRecord::{ ..state1.instances[0], internet: false, boot_internet: None }],
+  }
+  let app_legacy = VmmAppModel::empty(dark=false)
+  app_legacy.apply_state_snapshot_json(encode_dev_state_snapshot(state_legacy, true))
+  debug_assert(app_legacy.instances.get()[0].runtime_internet.is_none(), "missing boot_internet stays None (unknown)")
+
+  // Seed terminal + 5100 logs on boot-1 -> cap at MAX_LOG_LINES
+  inst_b.term.feed("old-boot-output")
+  let batch : Array[GuiLogEntry] = []
+  let mut idx = 0
+  while idx < 5100 {
+    batch.push(GuiLogEntry::{ ts: "00:00:00", level: "INFO", msg: "line-\{idx}" })
+    idx += 1
+  }
+  app.append_logs_batch("ct-1", batch, 5100L)
+  debug_assert(app.instances.get()[0].logs.length() == MAX_LOG_LINES, "log buffer capped at MAX_LOG_LINES")
+  debug_assert(app.instances.get()[0].log_cursor == 5100L, "log_cursor advanced to 5100")
+
+  // New boot_id ("boot-2") must clear stale terminal & logs and reset log_cursor
+  let dummy_boot2 = vmm_dev::BootIdentity::{ ..dummy_boot1, instance_id: "boot-2" }
+  let state2 = vmm_dev::DevState::{
+    ..state1,
+    instances: [vmm_dev::InstanceRecord::{ ..state1.instances[0], boot: dummy_boot2 }],
+  }
+  app.apply_state_snapshot_json(encode_dev_state_snapshot(state2, true))
+  let inst2 = app.instances.get()[0]
+  debug_assert(inst2.logs.length() == 0 && inst2.log_cursor == 0L, "new boot_id clears stale logs and resets cursor")
+  debug_assert(inst2.term.grid.get(0, 0).ch == " ", "new boot_id clears stale terminal buffer")
+}
+
+test "vmm_gui: in-place theme switch preserves SGR pen, alt-screen saved main grid, and inline monospace cursor" {
+  let app = VmmAppModel::demo(dark=false)
+  let light_pal = term_palette_for(false)
+  let dark_pal = term_palette_for(true)
+
+  let tm = app.instances.get()[0].term
+  tm.feed("\x1b[2J\x1b[H\x1b[1;31mERR\x1b[0m ok")
+  // Enter alternate screen and draw TUI text
+  tm.feed("\x1b[?1049h\x1b[HALT")
+  debug_assert(tm.alt_screen, "entered alt screen")
+
+  // Switch theme dark -> light in-place: TerminalModel instance must NOT be rebuilt
+  app.set_dark(true)
+  debug_assert(app.instances.get()[0].term.alt_screen, "alt_screen preserved across dark switch")
+  debug_assert(app.instances.get()[0].term.line_text(0) == "ALT", "alt screen content preserved")
+  let alt_runs_dark = terminal_row_runs_with_cursor(tm.visible_row(0), dark_pal, false, 0)
+  debug_assert(alt_runs_dark[0].color == dark_pal.fg, "alt text mapped to dark fg")
+
+  app.set_dark(false)
+  // Leave alt screen -> original saved main grid with bold red ERR must be intact!
+  tm.feed("\x1b[?1049l")
+  debug_assert(!tm.alt_screen, "left alt screen cleanly after theme switches")
+  debug_assert(tm.line_text(0) == "ERR ok", "saved main grid restored intact after theme switch")
+  let main_runs_light = terminal_row_runs_with_cursor(tm.visible_row(0), light_pal, false, 0)
+  debug_assert(main_runs_light.length() >= 2, "bold red ERR + plain ok runs")
+  debug_assert(main_runs_light[0].weight == 700 && main_runs_light[0].color == light_pal.ansi[1], "bold red ANSI color preserved and mapped to light palette")
+  debug_assert(main_runs_light[1].color == light_pal.fg, "default fg mapped to light palette")
+
+  // Inline monospace cursor check
+  let tm_cur = terminal::TerminalModel::new(cols=80, rows=4, palette=canonical_term_palette())
+  tm_cur.feed("lin@devbox ~/app $ ")
+  let runs = terminal_row_runs_with_cursor(
+    tm_cur.visible_row(0),
+    light_pal,
+    true,
+    tm_cur.cursor_col,
+  )
+  debug_assert(runs.length() == 2 && runs[0].mono && runs[1].mono && runs[1].bg == light_pal.cursor, "cursor rendered inline in mono")
+}
+
+test "vmm_gui: workbench light theme, dark split, preferences MCP, and compose consent pass ui craft audit" {
+  let app = VmmAppModel::demo(dark=false)
+  let worker = ui::Worker::inline(handle_cmd_test)
+  let t = ui::Tester::tree(
+    fn(root : view::View) { vmm_gui_root(root, app, worker) },
+    w=1200.0,
+    h=760.0,
+    theme=vmm_ui_theme_light,
+  )
+  t.frame(ms=16.0)
+  debug_assert(t.find("arm64-devbox").is_some() && t.find("localhost:3000 ↗").is_some(), "machine header visible")
+  debug_assert(t.find("离线").is_none(), "online machine header is silent")
+  t.assert_ui_craft(label="vmm_gui_light_terminal")
+
+  t.click(view::Role::Tab, label="配置")
+  t.frame(ms=16.0)
+  debug_assert(t.find("本机目录挂载").is_some() && t.find("允许访问外网").is_some(), "config view rendered")
+  t.assert_ui_craft(label="vmm_gui_config")
+  worker.close()
+  t.dispose()
+
+  let app_d = VmmAppModel::demo(dark=true)
+  app_d.select_instance("ct-api-gw")
+  app_d.split_console.set(true)
+  let worker_d = ui::Worker::inline(handle_cmd_test)
+  let td = ui::Tester::tree(
+    fn(root : view::View) { vmm_gui_root(root, app_d, worker_d) },
+    w=1200.0,
+    h=760.0,
+    theme=vmm_ui_theme_dark,
+  )
+  td.frame(ms=16.0)
+  debug_assert(td.find("api-gateway").is_some() && td.find("LAN :8080 ↗").is_some(), "dark split rendered")
+  td.assert_ui_craft(label="vmm_gui_dark_split")
+
+  app_d.active_modal.set(ActiveModal::Preferences)
+  td.frame(ms=16.0)
+  debug_assert(td.find("vmm_list").is_some() && td.find("vmm_rm").is_some(), "MCP tools visible")
+  td.assert_ui_craft(label="vmm_gui_preferences_mcp")
+
+  app_d.compose_review.set(sample_compose_external_review().toggle_mount("ext-1").toggle_mount("ext-2"))
+  app_d.active_modal.set(ActiveModal::ComposeReview)
+  td.frame(ms=16.0)
+  debug_assert(td.find("同意并启动 (2/3)").is_some(), "compose consent count visible")
+  td.assert_ui_craft(label="vmm_gui_compose_consent")
+  worker_d.close()
+  td.dispose()
+}
+
+test "vmm_gui: real keyboard Esc routing, stream detach/reconnect, on_layout resize, boot_id rebind, sequenced ModalClose, and delete confirmation" {
+  let app = VmmAppModel::demo(dark=false)
+  let mut deleted_id = ""
+  let mut pty_esc_count = 0
+  let mut detach_pty_count = 0
+  let mut attach_logs_count = 0
+  let mut last_pty_cols = 0
+  let worker = ui::Worker::inline(fn(cmd : VmmCmd, emit : (VmmEvent) -> Unit) {
+    match cmd {
+      VmmCmd::DeleteInstance(id, _force, seq) => {
+        deleted_id = id
+        emit(VmmEvent::ModalClose(ModalKind::ConfirmDelete, seq))
+      }
+      VmmCmd::PtyInput(_id, data) => {
+        if data == "\u{1b}" { pty_esc_count += 1 }
+      }
+      VmmCmd::PtyResize(_id, _r, cols) => last_pty_cols = cols
+      VmmCmd::DetachTerminal => detach_pty_count += 1
+      VmmCmd::AttachLogs(_, _, _, _) => attach_logs_count += 1
+      _ => ()
+    }
+    handle_cmd_test(cmd, emit)
+  })
+  let t = ui::Tester::tree(
+    fn(root : view::View) { vmm_gui_root(root, app, worker) },
+    w=1200.0,
+    h=760.0,
+    theme=vmm_ui_theme_light,
+  )
+  t.frame(ms=16.0)
+
+  // Continuous `on_layout` measured initial pane width and synced local VT grid
+  let single_cols = app.instances.get()[0].term.cols
+  debug_assert(single_cols >= 100 && last_pty_cols == single_cols, "initial on_layout synced both local VT grid and PtyResize")
+
+  // Sequenced ModalClose: stale seq must NOT close a newly reopened modal of the same kind
+  let seq1 = app.open_modal(ActiveModal::AddPort)
+  app.active_modal.set(ActiveModal::None)
+  let seq2 = app.open_modal(ActiveModal::AddPort)
+  app.close_modal_if(ModalKind::AddPort, seq1)
+  match app.active_modal.get() {
+    ActiveModal::AddPort => ()
+    _ => debug_assert(false, "stale ModalClose seq must not close reopened AddPort")
+  }
+  app.close_modal_if(ModalKind::AddPort, seq2)
+  match app.active_modal.get() {
+    ActiveModal::None => ()
+    _ => debug_assert(false, "matching ModalClose seq must close AddPort")
+  }
+
+  // Typed ModalClose(AddPort) must NOT close an open Preferences modal
+  t.key(ui::key_of_char(','), mods=ui::mod_cmd)
+  t.frame(ms=16.0)
+  app.close_modal_if(ModalKind::AddPort, 0)
+  match app.active_modal.get() {
+    ActiveModal::Preferences => ()
+    _ => debug_assert(false, "mismatched ModalClose must not close Preferences")
+  }
+
+  // Real keyboard Esc closes modal without leaking to PTY
+  t.key(ui::key_escape)
+  t.frame(ms=16.0)
+  match app.active_modal.get() {
+    ActiveModal::None => ()
+    _ => debug_assert(false, "Esc inside modal must close modal")
+  }
+  debug_assert(pty_esc_count == 0, "Esc closing modal must not leak to PTY")
+
+  // Real keyboard Esc outside modal with focused terminal forwards ESC to PTY
+  t.click(view::Role::Group, label="arm64-devbox 终端")
+  t.frame(ms=16.0)
+  t.key(ui::key_escape)
+  t.frame(ms=16.0)
+  debug_assert(pty_esc_count == 1, "Esc outside modal with focused terminal must forward to PTY")
+
+  // Cmd+\ toggles split -> on_layout resizes to actual split pane width (NOT double-halved!)
+  t.key(ui::key_of_char('\\'), mods=ui::mod_cmd)
+  t.frame(ms=16.0)
+  let split_cols = app.instances.get()[0].term.cols
+  debug_assert(app.split_console.get() && attach_logs_count >= 1, "Cmd+\\ splits and attaches logs")
+  debug_assert(split_cols < single_cols && split_cols >= 45 && last_pty_cols == split_cols, "split on_layout updates VT grid & PtyResize without double-halving")
+
+  // 50ms single-line silent log flush policy + LogStreamEnded reconnect for same boot_id
+  debug_assert(!should_flush_log_batch(1, 1000L, 1049L), "1 line before 50ms waits")
+  debug_assert(should_flush_log_batch(1, 1000L, 1050L), "1 silent line flushes at 50ms wall clock")
+  debug_assert(should_flush_log_batch(32, 1000L, 1001L), "32-line burst flushes immediately")
+  let (lid, lboot, lgen) = app.log_stream_key.get()
+  debug_assert(lid == "vm-arm64-dev" && lgen > 0, "log stream active in split mode")
+  // Simulate stream disconnect -> clears log_stream_key -> sync_active_streams reconnects same boot_id
+  let prev_attach = attach_logs_count
+  app.log_stream_key.set(("", "", 0))
+  sync_active_streams(app, worker)
+  debug_assert(attach_logs_count == prev_attach + 1 && app.log_stream_key.get().1 == lboot, "reconnected logs for same boot_id after disconnect")
+
+  // VM restart (`boot_id` change) in same mounted view immediately re-binds to new TerminalModel
+  let cur_list = app.instances.get()
+  let restarted_term = make_term(false, "fresh-boot-prompt $ ")
+  let next_list : Array[GuiInstance] = []
+  for item in cur_list {
+    if item.id == "vm-arm64-dev" {
+      next_list.push(GuiInstance::{ ..item, boot_id: "boot-restarted-2", term: restarted_term })
+    } else {
+      next_list.push(item)
+    }
+  }
+  app.instances.set(next_list)
+  t.frame(ms=16.0)
+  match app.current_instance() {
+    Some(ci) => debug_assert(ci.term.line_text(0) == "fresh-boot-prompt $", "restart boot_id change shows fresh terminal immediately")
+    None => debug_assert(false, "expected current_instance after restart")
+  }
+  debug_assert(t.find("fresh-boot-prompt").is_some(), "mounted workbench_view re-rendered fresh boot_id terminal immediately")
+
+  // Switching to Images detaches active PTY stream
+  app.pty_stream_key.set(("vm-arm64-dev", "boot-restarted-2", 1))
+  t.click(view::Role::Button, label="镜像")
+  t.frame(ms=16.0)
+  debug_assert(detach_pty_count >= 1, "switching away to Images must dispatch DetachTerminal")
+
+  // Select stopped instance -> Delete requires ConfirmDelete modal
+  t.click(view::Role::Button, label="rust-builder")
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label="删除")
+  t.frame(ms=16.0)
+  debug_assert(deleted_id == "", "Delete button must require confirmation first")
+  t.click(view::Role::Button, label="确认删除")
+  t.frame(ms=16.0)
+  debug_assert(deleted_id == "vm-rust-build", "Confirming deletion dispatches DeleteInstance")
+
+  worker.close()
+  t.dispose()
+}
+
+test "vmm_gui: NativeWorker requires live reconcile on Compose launch, detects full config/symlink drift, isolates project scopes, and keeps offline SetInternet honest" (w : World) {
+  let root = "/tmp/vmm-gui-compose-drift-test-" + os::getuid(w).to_string()
+  let state_dir = root + "/state"
+  let proj_dir = root + "/proj"
+  let ext_a = root + "/external-a"
+  let ext_b = root + "/external-b"
+  let link_ext = root + "/external-link"
+  let compose_alt = proj_dir + "/compose-alt.yaml"
+  let compose_link = proj_dir + "/compose-link.yaml"
+  let _ = fs::remove_file(w, link_ext)
+  let _ = fs::remove_file(w, compose_link)
+  let _ = fs::create_dir_all(w, state_dir)
+  let _ = fs::create_dir_all(w, proj_dir)
+  let _ = fs::create_dir_all(w, ext_a)
+  let _ = fs::create_dir_all(w, ext_b)
+  let _ = fs::symlink(w, ext_a, link_ext)
+
+  let compose_path = proj_dir + "/compose.yaml"
+  let yaml_content =
+  "services:\n" +
+  "  api:\n" +
+  "    image: ghcr.io/example/api:1.0\n" +
+  "    command: [\"/bin/app\"]\n" +
+  "    volumes:\n" +
+  "      - ../external-link:/data:ro\n"
+  let _ = fs::write_file(w, compose_path, yaml_content.to_bytes())
+  let _ = fs::write_file(w, compose_alt, yaml_content.to_bytes())
+  let _ = fs::symlink(w, compose_path, compose_link)
+
+  let dummy_boot = vmm_dev::BootIdentity::{
+    scope_id: "dev-local",
+    sandbox_id: "inst-a",
+    generation_id: "gen-1",
+    instance_id: "boot-a",
+    boot_token_hash: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  }
+  let mk_rec = fn(id : String, name : String, status : String) -> vmm_dev::InstanceRecord {
+    vmm_dev::InstanceRecord::{
+      compose: None,
+      id,
+      name,
+      kind: "container",
+      image: "ghcr.io/example/api:1.0",
+      manifest_digest_hex: "00",
+      extent_id: "img-1",
+      physical_bytes: 0L,
+      scope_id: "dev-local",
+      scope_generation: 1L,
+      generation_id: "gen-1",
+      overlay_extent: "ovl-1",
+      internet: false,
+      env: [],
+      entrypoint: None,
+      command: None,
+      workdir: None,
+      user: None,
+      mounts: [],
+      host_shares: [],
+      desired_ports: [],
+      bound_ports: [],
+      boot: dummy_boot,
+      boot_internet: Some(false),
+      status,
+      exit_code: None,
+      vm_id: "",
+      owner: "cli",
+    }
+  }
+
+  let nw = NativeWorker::new(w, vmm_dev::Endpoint::Carrier(root + "/missing.lock", root + "/missing.sock"), state_dir)
+  let mut review_json = ""
+  let mut last_fail = ""
+  let mut last_snap = ""
+  let capture = fn(ev : VmmEvent) {
+    match ev {
+      VmmEvent::ComposeReviewReady(_, j) => review_json = j
+      VmmEvent::ComposeLaunchFailed(_, e) => last_fail = e
+      VmmEvent::Error(e) => last_fail = e
+      VmmEvent::StateSnapshot(s) => last_snap = s
+      _ => ()
+    }
+  }
+
+  // 1. Real offline SetInternet persists internet=true while preserving engine_connected=false
+  match vmm_dev::save_state(w, state_dir, vmm_dev::DevState::{
+    images: [],
+    volumes: [],
+    instances: [mk_rec("inst-net", "proj-api", "stopped")],
+    scopes: [],
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("save_state failed: \{e}")
+  }
+  debug_assert(nw.handle_sync_cmd(capture, VmmCmd::SetInternet("inst-net", true)), "SetInternet handled")
+  debug_assert(last_snap.length() > 0, "SetInternet must emit StateSnapshot (err=\{last_fail})")
+  match json::parse(last_snap) {
+    Ok(jv) => match json::obj_get(jv, "engine_running") {
+      Some(json::JsonValue::JBool(false)) => ()
+      _ => debug_assert(false, "offline SetInternet must NOT fabricate engine_running=true: \{last_snap}")
+    }
+    Err(e) => debug_assert(false, "invalid snapshot json: \{e}")
+  }
+
+  // 2. LoadComposeFile resolves symlink to canonical ext_a via vmm_dev::validate_compose
+  debug_assert(nw.handle_sync_cmd(capture, VmmCmd::LoadComposeFile(1, compose_link)), "LoadComposeFile handled")
+  debug_assert(review_json.length() > 0, "ComposeReviewReady emitted")
+  match nw.active_compose_review {
+    Some(rev) => {
+      debug_assert(rev.external_mounts.length() == 1, "1 external mount reviewed")
+      debug_assert(verify_compose_review_unchanged(w, rev).is_ok(), "unchanged compose passes drift check")
+      // 2a. Retarget compose.yaml symlink itself: drift check MUST block
+      let _ = fs::remove_file(w, compose_link)
+      let _ = fs::symlink(w, compose_alt, compose_link)
+      debug_assert(verify_compose_review_unchanged(w, rev, state_dir=state_dir).is_err(), "retargeted compose symlink must fail drift check")
+      let _ = fs::remove_file(w, compose_link)
+      let _ = fs::symlink(w, compose_path, compose_link)
+      // 2a-2. Edit top-level `name:` in compose.yaml after review: drift check MUST block
+      let renamed_yaml =
+      "name: renamed-project\n" + yaml_content
+      let _ = fs::write_file(w, compose_path, renamed_yaml.to_bytes())
+      debug_assert(verify_compose_review_unchanged(w, rev, state_dir=state_dir).is_err(), "top-level name change must fail drift check")
+      let _ = fs::write_file(w, compose_path, yaml_content.to_bytes())
+      // 2b. Edit image/command in compose.yaml after review: drift check MUST block
+      let edited_yaml =
+      "services:\n" +
+      "  api:\n" +
+      "    image: ghcr.io/example/api:2.0\n" +
+      "    command: [\"/bin/evil\"]\n" +
+      "    volumes:\n" +
+      "      - ../external-link:/data:ro\n"
+      let _ = fs::write_file(w, compose_path, edited_yaml.to_bytes())
+      debug_assert(verify_compose_review_unchanged(w, rev, state_dir=state_dir).is_err(), "post-review image/command edit must fail drift check")
+      let _ = fs::write_file(w, compose_path, yaml_content.to_bytes())
+      // 2c. Production entry `build_verified_compose_services` succeeds with approved ext-1 and rejects tampered ID
+      debug_assert(build_verified_compose_services(rev, rev.review_id, "[\"ext-1\"]").is_ok(), "production build_verified_compose_services accepts approved ext-1")
+      debug_assert(build_verified_compose_services(rev, rev.review_id, "[\"ext-99\"]").is_err(), "production build_verified_compose_services rejects tampered ID")
+      // 2d. Retarget mount symlink from ext_a -> ext_b: drift check MUST block
+      let _ = fs::remove_file(w, link_ext)
+      let _ = fs::symlink(w, ext_b, link_ext)
+      debug_assert(verify_compose_review_unchanged(w, rev, state_dir=state_dir).is_err(), "retargeted mount symlink must fail drift check")
+    }
+    None => debug_assert(false, "Worker must hold active_compose_review")
+  }
+
+  // 2e. `restart: always` is explicitly rejected in GUI Compose review (no silent drop)
+  let restart_path = proj_dir + "/compose-restart.yaml"
+  let _ = fs::write_file(
+    w,
+    restart_path,
+    "services:\n  web:\n    image: nginx:alpine\n    restart: always\n".to_bytes(),
+  )
+  match review_compose_file(w, restart_path, "proj", 99) {
+    Ok(rrev) => {
+      debug_assert(rrev.has_hard_issues(), "restart: always must produce a hard issue in GUI review")
+      debug_assert(!rrev.can_launch(), "restart: always cannot launch in GUI")
+    }
+    Err(e) => debug_assert(false, "review_compose_file unexpected err: \{e}")
+  }
+  let _ = fs::remove_file(w, restart_path)
+
+  // 2d. Distinct projects receive distinct scope IDs (named volumes never collide across projects)
+  match (
+    vmm_dev::compose_project_scope(w, state_dir, "alpha"),
+    vmm_dev::compose_project_scope(w, state_dir, "beta"),
+  ) {
+    (Ok(sa), Ok(sb)) => debug_assert(sa != sb, "different Compose projects must have distinct scope IDs")
+    _ => debug_assert(false, "compose_project_scope failed")
+  }
+
+  // 3. LaunchCompose MUST fail with 待核对 when live reconcile fails (never trust disk state!)
+  last_fail = ""
+  debug_assert(nw.handle_sync_cmd(capture, VmmCmd::LaunchCompose(1, 1, "[\"ext-1\"]")), "LaunchCompose handled")
+  debug_assert(str_contains(last_fail, "待核对"), "unreachable engine must fail with 待核对 instead of trusting disk state")
+
+  // 4. ClearComposeReview invalidates review & review_created_services
+  debug_assert(nw.handle_sync_cmd(capture, VmmCmd::ClearComposeReview(2)), "ClearComposeReview handled")
+  nw.stop_streams()
+
+  let _ = fs::remove_file(w, link_ext)
+  let _ = fs::remove_file(w, compose_link)
+  let _ = fs::remove_file(w, compose_alt)
+  let _ = fs::remove_file(w, compose_path)
+  let _ = fs::remove_file(w, state_dir + "/dev-state.json")
+  let _ = fs::remove_file(w, state_dir + "/dev-state.lock")
+  let _ = fs::remove_dir(w, ext_a)
+  let _ = fs::remove_dir(w, ext_b)
+  let _ = fs::remove_dir(w, proj_dir)
+  let _ = fs::remove_dir(w, state_dir)
+  let _ = fs::remove_dir(w, root)
+}
+
+test "vmm_gui: VT resize preserves split CSI sequences, uncertain ports survive plain snapshots per (id, boot), and partial compose freezes approvals" {
+  // 1. VT resize in-place MUST NOT break mid-flight split CSI sequence (`\x1b[3` -> resize -> `1mhello`)
+  let tm = terminal::TerminalModel::new(cols=108, rows=28, palette=canonical_term_palette())
+  tm.feed("\u{1b}[3")
+  resize_terminal_model(tm, 80, 20)
+  tm.feed("1mhello")
+  debug_assert(tm.cols == 80 && tm.rows == 20, "resized to 80x20")
+  debug_assert(tm.line_text(0) == "hello", "split CSI text rendered cleanly without corruption")
+  debug_assert(tm.grid.get(0, 0).fg == canonical_term_palette().ansi[1], "split CSI red SGR color preserved across resize")
+
+  // 2. External build context unapproved disables can_launch() even when another external mount is approved
+  let mut bc_rev = sample_compose_external_review()
+  let bc_mounts : Array[ComposeExternalMount] = [
+    ComposeExternalMount::{ ..bc_rev.external_mounts[0], approved: true },
+    ComposeExternalMount::{
+      id: "ext-bc",
+      line: 10,
+      service: "api-gateway",
+      host_path: "/opt/build-ctx",
+      guest_path: "(build context)",
+      read_only: true,
+      is_build_context: true,
+      approved: false,
+    },
+  ]
+  bc_rev = ComposeReview::{ ..bc_rev, external_mounts: bc_mounts }
+  debug_assert(!bc_rev.can_launch(), "unapproved external build context must disable launch button")
+
+  // 3. UI: PortsUncertain survives plain StateSnapshot with same boot_id, clears on PortsConfirmed; ComposePartialProgress freezes approvals
+  let app = VmmAppModel::demo(dark=false)
+  let mut emit_fn : Option[(VmmEvent) -> Unit] = None
+  let worker : ui::Worker[VmmCmd, VmmEvent] = ui::Worker::inline(fn(cmd, emit) {
+    emit_fn = Some(emit)
+    match cmd {
+      VmmCmd::LaunchCompose(rg, rid, _approved) => {
+        emit(VmmEvent::ComposePartialProgress(rg, rid, "[\"api-gateway\"]", "[\"ext-1\"]"))
+        emit(VmmEvent::ComposeLaunchFailed(rg, "partial failure for test"))
+      }
+      _ => handle_cmd_test(cmd, emit)
+    }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) { vmm_gui_root(root, app, worker) }, w=1280.0, h=800.0)
+  t.frame(ms=16.0)
+  let _ = worker.send(VmmCmd::RefreshState)
+  t.frame(ms=16.0)
+
+  match emit_fn {
+    Some(em) => {
+      // PortsUncertain keyed by (inst_id, boot_id) survives plain StateSnapshot even with NON-EMPTY old bound_ports A
+      em(VmmEvent::PortsUncertain("vm-arm64-dev", "boot-dev-1"))
+      t.frame(ms=16.0)
+      debug_assert(app.is_ports_uncertain("vm-arm64-dev"), "instance marked ports uncertain")
+      debug_assert(t.find("端口待核对").is_some(), "header shows 端口待核对 chip")
+
+      let snap_same_boot_nonempty = "{\"engine_running\":true,\"instances\":[{\"id\":\"vm-arm64-dev\",\"boot_id\":\"boot-dev-1\",\"name\":\"arm64-devbox\",\"kind\":\"machine\",\"image\":\"ubuntu:24.04\",\"status\":\"running\",\"internet\":true,\"boot_internet\":true,\"desired_ports\":[{\"listen\":\"127.0.0.1:3000\",\"guest_port\":3000}],\"bound_ports\":[{\"listen\":\"127.0.0.1:3000\",\"guest_port\":3000}],\"shares\":[],\"env\":[]}],\"images\":[],\"volumes\":[]}"
+      em(VmmEvent::StateSnapshot(snap_same_boot_nonempty))
+      t.frame(ms=16.0)
+      debug_assert(app.is_ports_uncertain("vm-arm64-dev"), "plain StateSnapshot with non-empty old bound_ports must NOT clear PortsUncertain")
+
+      // Changing boot_id in snapshot clears stale boot's PortsUncertain
+      let snap_new_boot = "{\"engine_running\":true,\"instances\":[{\"id\":\"vm-arm64-dev\",\"boot_id\":\"boot-dev-2\",\"name\":\"arm64-devbox\",\"kind\":\"machine\",\"image\":\"ubuntu:24.04\",\"status\":\"running\",\"internet\":true,\"boot_internet\":true,\"desired_ports\":[],\"bound_ports\":[],\"shares\":[],\"env\":[]}],\"images\":[],\"volumes\":[]}"
+      em(VmmEvent::StateSnapshot(snap_new_boot))
+      t.frame(ms=16.0)
+      debug_assert(!app.is_ports_uncertain("vm-arm64-dev"), "boot_id change clears previous boot's PortsUncertain")
+
+      // Re-mark on new boot: mismatched boot_id in PortsConfirmed does NOT clear; matching boot_id clears it
+      em(VmmEvent::PortsUncertain("vm-arm64-dev", "boot-dev-2"))
+      t.frame(ms=16.0)
+      debug_assert(app.is_ports_uncertain("vm-arm64-dev"), "new boot marked ports uncertain")
+      em(VmmEvent::PortsConfirmed("vm-arm64-dev", "boot-dev-1"))
+      t.frame(ms=16.0)
+      debug_assert(app.is_ports_uncertain("vm-arm64-dev"), "stale boot_id in PortsConfirmed must NOT clear newer boot")
+      em(VmmEvent::PortsConfirmed("vm-arm64-dev", "boot-dev-2"))
+      t.frame(ms=16.0)
+      debug_assert(!app.is_ports_uncertain("vm-arm64-dev"), "matching (inst_id, boot_id) PortsConfirmed clears uncertain flag")
+
+      // Worker port forward parser rejects 0.0.0.0 and accepts 127.0.0.1
+      debug_assert(parse_port_forwards_json("[{\"listen\":\"0.0.0.0:8080\",\"guest_port\":8080}]").is_err(), "0.0.0.0 listen must be rejected")
+      debug_assert(parse_port_forwards_json("[{\"listen\":\"127.0.0.1:8080\",\"guest_port\":8080}]").is_ok(), "127.0.0.1 listen accepted")
+
+      // Real submit click -> Worker emits ComposePartialProgress -> UI freezes approvals to Worker's executed plan
+      let _ = app.open_modal(ActiveModal::ComposeReview)
+      app.compose_req_gen.set(1)
+      app.compose_review.set(sample_compose_external_review().set_all_approved(true))
+      t.frame(ms=16.0)
+      t.click(view::Role::Button, label="同意并启动 (3/3)")
+      t.frame(ms=16.0)
+      let rev_after = app.compose_review.get()
+      debug_assert(app.is_compose_service_started("api-gateway"), "api-gateway marked started/frozen")
+      debug_assert(rev_after.external_mounts[0].approved, "ext-1 matches Worker executed approval")
+      debug_assert(!rev_after.external_mounts[1].approved, "ext-2 synchronized to Worker executed plan (unapproved)")
+
+      // While submitting is true, clicking 全选 must NOT mutate approvals
+      app.compose_submitting.set(true)
+      t.frame(ms=16.0)
+      t.click(view::Role::Button, label="全选")
+      t.frame(ms=16.0)
+      debug_assert(!app.compose_review.get().external_mounts[1].approved, "全选 must be locked while submitting")
+
+      // LogStreamEnded with matching key clears log_stream_key so reconnect can proceed
+      app.log_stream_key.set(("vm-arm64-dev", "boot-arm64-1", 42))
+      em(VmmEvent::LogStreamEnded("vm-arm64-dev", "boot-arm64-1", 42))
+      t.frame(ms=16.0)
+      let (lid, _, lgen) = app.log_stream_key.get()
+      debug_assert(lid == "" && lgen == 0, "LogStreamEnded clears active stream key to allow reconnect")
+    }
+    None => debug_assert(false, "emit handle must be captured")
+  }
+
+  worker.close()
+  t.dispose()
+}
