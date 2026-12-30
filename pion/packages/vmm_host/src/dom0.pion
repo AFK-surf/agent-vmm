@@ -1,0 +1,161 @@
+import "dial"
+import "fs"
+import "json"
+import "proc"
+
+pub enum Endpoint {
+  Carrier(String, String)
+  Linux(String)
+}
+
+struct Boot {
+  scope_id : String
+  sandbox : String
+  generation : String
+  instance : String
+  hash : Array[json::JsonValue]
+}
+
+struct LiveVm {
+  boot : Boot
+  vm_id : String
+  quiesced : Bool
+}
+
+fn field(value : json::JsonValue, name : String) -> Result[json::JsonValue, String] {
+  required(json::obj_get(value, name), "Missing field " + name)
+}
+
+fn text_field(value : json::JsonValue, name : String) -> Result[String, String] {
+  let s = json::as_str(field(value, name)?).unwrap_or("")
+  if s == "" || s.contains("\u{0}") { Err("Invalid field " + name) } else { Ok(s) }
+}
+
+fn parse_boot(value : json::JsonValue) -> Result[Boot, String] {
+  let key = field(value, "sandbox")?
+  let hash = required(json::as_arr(field(value, "boot_token_hash")?), "Invalid boot hash")?
+  if hash.length() != 32 { return Err("Invalid boot hash length") }
+  for byte in hash {
+    let n = json::as_int(byte).unwrap_or(-1L)
+    if n < 0L || n > 255L { return Err("Invalid boot hash byte") }
+  }
+  Ok(Boot::{
+    scope_id: text_field(key, "scope_id")?,
+    sandbox: text_field(key, "sandbox_id")?,
+    generation: text_field(key, "generation_id")?,
+    instance: text_field(value, "instance_id")?,
+    hash,
+  })
+}
+
+fn boot_value(boot : Boot) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("sandbox", json::JsonValue::JObj([
+      json::field("scope_id", json::JsonValue::JStr(boot.scope_id)),
+      json::field("sandbox_id", json::JsonValue::JStr(boot.sandbox)),
+      json::field("generation_id", json::JsonValue::JStr(boot.generation)),
+    ])),
+    json::field("instance_id", json::JsonValue::JStr(boot.instance)),
+    json::field("boot_token_hash", json::JsonValue::JArr(boot.hash)),
+  ])
+}
+
+fn encode_boot(boot : Boot) -> String { json::stringify(boot_value(boot)) }
+
+fn read_exact(w : World, conn : dial::LocalConn, n : Int, deadline : Int64) -> Result[Bytes, String] {
+  let bytes = Bytes::new(n)
+  let mut offset = 0
+  while offset < n {
+    let remaining = deadline - proc::monotonic_ms(w)
+    if remaining <= 0L { return Err("Socket read deadline exceeded") }
+    let chunk = io(dial::local_read(w, conn, n - offset, remaining.to_int()))?
+    if chunk.length() == 0 { return Err("Incomplete socket frame") }
+    for i in 0..<chunk.length() { bytes[offset + i] = chunk[i] }
+    offset = offset + chunk.length()
+  }
+  Ok(bytes)
+}
+
+fn write_frame(w : World, conn : dial::LocalConn, request : String, limit : Int) -> Result[Unit, String] {
+  let data = request.to_bytes()
+  let n = data.length()
+  if n > limit { return Err("Request exceeds frame limit") }
+  let frame = Bytes::new(4 + n)
+  for i in 0..<4 { frame[i] = ((n >> (8 * (3 - i))) & 255).to_byte() }
+  for i in 0..<n { frame[4 + i] = data[i] }
+  io(dial::local_write_all(w, conn, frame))
+}
+
+fn read_frame(w : World, conn : dial::LocalConn, limit : Int, timeout_ms : Int64) -> Result[json::JsonValue, String] {
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  let header = read_exact(w, conn, 4, deadline)?
+  let mut size = 0L
+  for i in 0..<4 { size = size * 256L + header[i].to_int().to_int64() }
+  if size <= 0L || size > limit.to_int64() { return Err("Invalid socket frame size") }
+  json::parse(read_exact(w, conn, size.to_int(), deadline)?.to_string())
+}
+
+fn exchange(w : World, conn : dial::LocalConn, request : String, limit : Int) -> Result[json::JsonValue, String] {
+  write_frame(w, conn, request, limit)?
+  read_frame(w, conn, limit, 30000L)
+}
+
+fn carrier_alive(w : World, lock_path : String) -> Result[Unit, String] {
+  let lock = io(fs::open_read_nofollow(w, lock_path))?
+  let held = fs::try_lock_whole(w, lock)
+  let _ = fs::close(w, lock)
+  match held {
+    Ok(false) => Ok(())
+    Ok(true) => Err("Carrier does not hold its lock")
+    Err(e) => Err(e.to_string())
+  }
+}
+
+fn dom0_exchange(w : World, endpoint : Endpoint, request : String) -> Result[json::JsonValue, String] {
+  let path = match endpoint {
+    Endpoint::Carrier(lock, sock) => { carrier_alive(w, lock)?; sock }
+    Endpoint::Linux(sock) => sock
+  }
+  let conn = io(dial::local_connect_timeout(w, path, 5000))?
+  let result = dom0_request(w, conn, endpoint, request)
+  dial::local_close(w, conn)
+  result
+}
+
+fn dom0_request(w : World, conn : dial::LocalConn, endpoint : Endpoint, request : String) -> Result[json::JsonValue, String] {
+  match endpoint {
+    Endpoint::Carrier(_, _) => {
+      match exchange(w, conn, "[1,{\"OpenVsock\":{\"port\":8180}}]", 1048576)? {
+        json::JsonValue::JStr("Stream") => ()
+        _ => return Err("Carrier refused dom0 stream")
+      }
+    }
+    Endpoint::Linux(_) => ()
+  }
+  let response = exchange(w, conn, "[1," + request + "]", 33554432)?
+  field(response, "Ok")
+}
+
+fn list_live(w : World, endpoint : Endpoint) -> Result[Array[LiveVm], String] {
+  let entries = required(json::as_arr(dom0_exchange(w, endpoint, "\"Inspect\"")?), "Invalid VM inventory")?
+  let live : Array[LiveVm] = []
+  let vm_ids : Map[String, Bool] = Map::new()
+  for entry in entries {
+    let pair = required(json::as_arr(entry), "Invalid VM inventory entry")?
+    if pair.length() != 2 { return Err("Invalid VM inventory entry") }
+    let vm_id = text_field(pair[0], "l4h_vm_id")?
+    if vm_ids.get(vm_id).unwrap_or(false) { return Err("Duplicate VM ID in inventory") }
+    vm_ids.set(vm_id, true)
+    live.push(LiveVm::{
+      boot: parse_boot(field(pair[0], "boot")?)?,
+      vm_id,
+      quiesced: required(json::as_bool(pair[1]), "Invalid VM quiesce status")?,
+    })
+  }
+  Ok(live)
+}
+
+fn destroy(w : World, endpoint : Endpoint, boot : Boot) -> Result[Unit, String] {
+  let _ = dom0_exchange(w, endpoint, "{\"Destroy\":" + encode_boot(boot) + "}")?
+  Ok(())
+}

@@ -1,0 +1,152 @@
+import "ioerr"
+
+fn private_directory(info : fs::Metadata) -> Bool {
+  match info.kind {
+    fs::FileKind::Dir => true
+    _ => false
+  }
+}
+
+fn io[T](result : Result[T, ioerr::IoError]) -> Result[T, String] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(error) => Err(error.to_string())
+  }
+}
+
+fn required[T](value : Option[T], error : String) -> Result[T, String] {
+  match value {
+    Some(item) => Ok(item)
+    None => Err(error)
+  }
+}
+
+import "fs"
+import "json"
+
+pub struct Host {
+  db : Database
+  lock : fs::File
+}
+
+fn initialize(db : Database) -> Result[Unit, String] {
+  let app = query(db, "PRAGMA application_id")?[0][0]
+  let version = query(db, "PRAGMA user_version")?[0][0]
+  if app != "1447906610" || version != "1" {
+    if app != "0" || version != "0" || query(db, "SELECT name FROM sqlite_schema")?.length() != 0 {
+      return Err("Unsupported VMM database")
+    }
+    transaction(db, fn() {
+      let _ = query(db, "CREATE TABLE pool (id INTEGER PRIMARY KEY CHECK(id=1), reconcile_epoch INTEGER NOT NULL, endpoint TEXT)")?
+      let _ = query(db, "INSERT INTO pool VALUES (1,0,NULL)")?
+      let _ = query(db, "CREATE TABLE registrations (id TEXT PRIMARY KEY NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('active','retiring','retired')))")?
+      let _ = query(db, "CREATE TABLE scopes (id TEXT PRIMARY KEY NOT NULL, registration TEXT NOT NULL REFERENCES registrations(id))")?
+      let _ = query(db, "CREATE TABLE requests (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL)")?
+      let _ = query(db, "CREATE TABLE boots (scope TEXT NOT NULL REFERENCES scopes(id), sandbox TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(scope,sandbox))")?
+      let _ = query(db, "CREATE TABLE observations (scope TEXT NOT NULL, sandbox TEXT NOT NULL, vm_id TEXT, phase TEXT NOT NULL CHECK(phase IN ('running','quiesced','absent','unverified')), PRIMARY KEY(scope,sandbox), FOREIGN KEY(scope,sandbox) REFERENCES boots(scope,sandbox) ON DELETE CASCADE)")?
+      let _ = query(db, "PRAGMA application_id=1447906610")?
+      let _ = query(db, "PRAGMA user_version=1")?
+      Ok(())
+    })?
+  }
+  if query(db, "PRAGMA journal_mode=WAL")?[0][0] != "wal" { return Err("WAL unavailable") }
+  let _ = query(db, "PRAGMA synchronous=FULL")?
+  let _ = query(db, "PRAGMA foreign_keys=ON")?
+  Ok(())
+}
+
+pub fn open(w : World, root : String) -> Result[Host, String] {
+  let info = io(fs::lstat(w, root))?
+  if !private_directory(info) || (info.mode & 0x3f) != 0 { return Err("Expected a private pool directory") }
+  let root = io(fs::canonicalize_existing(w, root))?
+  let options = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, mode: 0x180 }
+  let lock = io(fs::open(w, root + "/vmm.lock", options))?
+  let db = match fs::try_lock_whole(w, lock) {
+    Ok(true) => open_db(root + "/vmm.sqlite")
+    Ok(false) => Err("Pool writer is already running")
+    Err(e) => Err(e.to_string())
+  }
+  match db {
+    Err(e) => {
+      let _ = fs::close(w, lock)
+      Err(e)
+    }
+    Ok(db) => {
+      let host = Host::{ db, lock }
+      match initialize(db) {
+        Ok(_) => Ok(host)
+        Err(e) => { close(w, host); Err(e) }
+      }
+    }
+  }
+}
+
+pub fn close(w : World, host : Host) -> Unit {
+  if unsafe { ptr_is_null(host.db.handle) } { return }
+  let _ = unsafe { sqlite3_close(host.db.handle) }
+  host.db.handle = unsafe { ptr_null() }
+  let _ = fs::unlock(w, host.lock)
+  let _ = fs::close(w, host.lock)
+}
+
+fn change(host : Host, request_id : String, payload : String, apply : () -> Result[String, String]) -> Result[String, String] {
+  if request_id == "" || request_id.contains("\u{0}") { return Err("Request ID is required") }
+  let db = host.db
+  transaction(db, fn() {
+    let previous = query(db, "SELECT payload,result FROM requests WHERE id=?", [request_id])?
+    if previous.length() != 0 {
+      if previous[0][0] == payload { return Ok(previous[0][1]) }
+      return Err("Request ID already has another payload")
+    }
+    let result = apply()?
+    let _ = query(db, "INSERT INTO requests VALUES (?,?,?)", [request_id, payload, result])?
+    Ok(result)
+  })
+}
+
+fn payload(operation : String, args : Array[String]) -> String {
+  let fields : Array[json::JsonValue] = [json::JsonValue::JStr(operation)]
+  for arg in args { fields.push(json::JsonValue::JStr(arg)) }
+  json::stringify(json::JsonValue::JArr(fields))
+}
+
+pub fn register(host : Host, request_id : String, id : String) -> Result[String, String] {
+  if id == "" || id.contains("\u{0}") { return Err("Registration ID is required") }
+  change(host, request_id, payload("register", [id]), fn() {
+    let _ = query(host.db, "INSERT INTO registrations VALUES (?,'active')", [id])?
+    Ok("active")
+  })
+}
+
+pub fn begin_retirement(host : Host, request_id : String, id : String) -> Result[String, String] {
+  change(host, request_id, payload("retire", [id]), fn() {
+    let rows = query(host.db, "SELECT phase FROM registrations WHERE id=?", [id])?
+    if rows.length() == 0 { return Err("Unknown registration") }
+    let _ = query(host.db, "UPDATE registrations SET phase='retiring' WHERE id=? AND phase='active'", [id])?
+    Ok(if rows[0][0] == "retired" { "retired" } else { "retiring" })
+  })
+}
+
+pub fn record_boot(host : Host, request_id : String, id : String, boot_json : String) -> Result[String, String] {
+  record_boot_if_ready(host, request_id, id, boot_json, true)
+}
+
+fn record_boot_if_ready(host : Host, request_id : String, id : String, boot_json : String, ready : Bool) -> Result[String, String] {
+  let boot = parse_boot(json::parse(boot_json)?)?
+  let identity = encode_boot(boot)
+  change(host, request_id, payload("boot", [id, identity]), fn() {
+    if !ready { return Err("Dom0 reconciliation is pending") }
+    let rows = query(host.db, "SELECT phase FROM registrations WHERE id=?", [id])?
+    if rows.length() == 0 || rows[0][0] != "active" { return Err("Registration does not admit boots") }
+    let _ = query(host.db, "INSERT INTO scopes VALUES (?,?) ON CONFLICT(id) DO NOTHING", [boot.scope_id, id])?
+    let owner = query(host.db, "SELECT registration FROM scopes WHERE id=?", [boot.scope_id])?
+    if owner[0][0] != id { return Err("Scope belongs to another registration") }
+    let _ = query(host.db, "INSERT INTO boots VALUES (?,?,?)", [boot.scope_id, boot.sandbox, identity])?
+    Ok("recorded")
+  })
+}
+
+pub fn registration_phase(host : Host, id : String) -> Result[String, String] {
+  let rows = query(host.db, "SELECT phase FROM registrations WHERE id=?", [id])?
+  if rows.length() == 0 { Err("Unknown registration") } else { Ok(rows[0][0]) }
+}

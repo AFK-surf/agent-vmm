@@ -370,7 +370,7 @@ impl LocalDom0Backend {
             quiesced,
         })
     }
-    pub(crate) async fn live(&self) -> Result<Vec<LiveVm>> {
+    pub(crate) async fn live(&self, settle: bool) -> Result<Vec<LiveVm>> {
         let vms = self.inventory()?;
         let mut out = Vec::new();
         for mut b in self
@@ -380,7 +380,9 @@ impl LocalDom0Backend {
             .filter(|b| !b.retired && !b.helper)
         {
             if b.retiring {
-                self.stop(&b.identity, true).await?;
+                if settle {
+                    self.stop(&b.identity, true).await?;
+                }
                 continue;
             }
             if self
@@ -393,7 +395,7 @@ impl LocalDom0Backend {
                         .await
                         .map_err(|_| Error::Interrupted)??,
                 );
-            } else {
+            } else if settle {
                 self.stop(&b.identity, true).await?;
             }
         }

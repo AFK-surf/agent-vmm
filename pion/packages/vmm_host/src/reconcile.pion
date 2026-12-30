@@ -1,0 +1,124 @@
+import "fs"
+import "json"
+
+pub struct Reconciliation {
+  pub adopted : Int
+  pub unverified : Int
+  pub absent : Int
+  pub unowned : Int
+  pub retired : Int
+}
+
+pub fn reconcile_after_restart(w : World, host : Host, endpoint : Endpoint) -> Result[Reconciliation, String] {
+  let binding = match endpoint {
+    Endpoint::Carrier(lock, socket) => payload("carrier", [io(fs::canonicalize(w, lock))?, io(fs::canonicalize(w, socket))?])
+    Endpoint::Linux(socket) => payload("linux", [io(fs::canonicalize(w, socket))?])
+  }
+  let saved = query(host.db, "SELECT endpoint FROM pool WHERE id=1")?[0][0]
+  if saved != "" && saved != binding { return Err("Pool is bound to another dom0 endpoint") }
+  let inventory = list_live(w, endpoint)?
+  if saved == "" {
+    let _ = query(host.db, "UPDATE pool SET endpoint=? WHERE id=1", [binding])?
+  }
+  let retired = resume_retirements(w, host, endpoint)?
+  if retired > 0 { record_inventory(host, list_live(w, endpoint)?, retired) }
+  else { record_inventory(host, inventory, retired) }
+}
+
+fn resume_retirements(w : World, host : Host, endpoint : Endpoint) -> Result[Int, String] {
+  let db = host.db
+  let registrations = query(db, "SELECT id FROM registrations WHERE phase='retiring' ORDER BY id")?
+  for row in registrations {
+    let id = row[0]
+    let inventory = list_live(w, endpoint)?
+    let scopes = query(db, "SELECT id FROM scopes WHERE registration=?", [id])?
+    let boots = query(db, "SELECT b.identity FROM boots b JOIN scopes s ON s.id=b.scope WHERE s.registration=?", [id])?
+    let identities : Map[String, Bool] = Map::new()
+    for boot in boots { identities.set(boot[0], true) }
+    for vm in inventory {
+      for owned_scope in scopes {
+        if owned_scope[0] == vm.boot.scope_id && !identities.get(encode_boot(vm.boot)).unwrap_or(false) {
+          return Err("Unverified VM in retiring registration")
+        }
+      }
+    }
+    // Retry even when absent from List. Dom0 can have unfinished disk cleanup.
+    for boot in boots {
+      destroy(w, endpoint, parse_boot(json::parse(boot[0])?)?)?
+    }
+    let remaining = list_live(w, endpoint)?
+    for vm in remaining {
+      for owned_scope in scopes {
+        if owned_scope[0] == vm.boot.scope_id { return Err("Retiring VM still present") }
+      }
+    }
+    transaction(db, fn() {
+      let _ = query(db, "DELETE FROM boots WHERE scope IN (SELECT id FROM scopes WHERE registration=?)", [id])?
+      let _ = query(db, "UPDATE registrations SET phase='retired' WHERE id=?", [id])?
+      Ok(())
+    })?
+  }
+  Ok(registrations.length())
+}
+
+fn record_inventory(host : Host, live : Array[LiveVm], retired : Int) -> Result[Reconciliation, String] {
+  let db = host.db
+  transaction(db, fn() {
+    let rows = query(db, "SELECT b.scope,b.sandbox,b.identity,COALESCE(o.vm_id,'') FROM boots b LEFT JOIN observations o USING(scope,sandbox) JOIN scopes s ON s.id=b.scope JOIN registrations r ON r.id=s.registration WHERE r.phase='active'")?
+    let claimed : Map[String, Bool] = Map::new()
+    let mut adopted = 0
+    let mut unverified = 0
+    let mut absent = 0
+    for row in rows {
+      let prior = row[3]
+      let mut candidates = 0
+      let mut exact : Option[LiveVm] = None
+      for vm in live {
+        if (vm.boot.scope_id == row[0] && vm.boot.sandbox == row[1]) || vm.vm_id == prior {
+          candidates = candidates + 1
+          if encode_boot(vm.boot) == row[2] && (prior == "" || prior == vm.vm_id) {
+            exact = Some(vm)
+          }
+        }
+      }
+      let mut phase = "unverified"
+      let mut vm_id = prior
+      match exact {
+        Some(vm) if candidates == 1 && !claimed.get(vm.vm_id).unwrap_or(false) => {
+          phase = if vm.quiesced { "quiesced" } else { "running" }
+          vm_id = vm.vm_id
+          claimed.set(vm_id, true)
+          adopted = adopted + 1
+        }
+        _ => {
+          if candidates == 0 {
+            phase = "absent"
+            absent = absent + 1
+          } else {
+            unverified = unverified + 1
+          }
+        }
+      }
+      let _ = query(db, "INSERT INTO observations VALUES (?,?,NULLIF(?,''),?) ON CONFLICT(scope,sandbox) DO UPDATE SET vm_id=excluded.vm_id,phase=excluded.phase", [row[0], row[1], vm_id, phase])?
+    }
+    let _ = query(db, "UPDATE pool SET reconcile_epoch=reconcile_epoch+1 WHERE id=1")?
+    Ok(Reconciliation::{ adopted, unverified, absent, unowned: live.length() - adopted, retired })
+  })
+}
+
+pub struct Observation {
+  pub boot_json : String
+  pub vm_id : Option[String]
+  pub phase : String
+}
+
+pub fn observations(host : Host, registration_id : String) -> Result[Array[Observation], String] {
+  let _ = registration_phase(host, registration_id)?
+  let rows = query(host.db, "SELECT b.identity,COALESCE(o.vm_id,''),COALESCE(o.phase,'pending') FROM boots b JOIN scopes s ON s.id=b.scope LEFT JOIN observations o USING(scope,sandbox) WHERE s.registration=? ORDER BY b.scope,b.sandbox", [registration_id])?
+  let result : Array[Observation] = []
+  for row in rows {
+    let adopted = row[2] == "running" || row[2] == "quiesced"
+    result.push(Observation::{ boot_json: row[0], vm_id: if adopted { Some(row[1]) } else { None }, phase: row[2] })
+  }
+  Ok(result)
+}
