@@ -36,7 +36,21 @@ pub struct RemoteImageStage {
 }
 impl RemoteImageStage {
     pub async fn upload(connector: &dyn Connect, path: &Path, manifest: Digest) -> Result<Self> {
-        tokio::time::timeout(STAGE_TIMEOUT, Self::transfer(connector, path, manifest))
+        tokio::time::timeout(STAGE_TIMEOUT, async {
+            let archive = tokio::fs::File::open(path).await?;
+            Self::transfer(connector, archive, manifest).await
+        })
+        .await
+        .map_err(|_| Error::Interrupted)?
+    }
+
+    /// Stage an open OCI archive positioned at its beginning.
+    pub async fn upload_file(
+        connector: &dyn Connect,
+        archive: tokio::fs::File,
+        manifest: Digest,
+    ) -> Result<Self> {
+        tokio::time::timeout(STAGE_TIMEOUT, Self::transfer(connector, archive, manifest))
             .await
             .map_err(|_| Error::Interrupted)?
     }
@@ -263,8 +277,11 @@ impl RemoteImageStage {
             _control: stream,
         })
     }
-    async fn transfer(connector: &dyn Connect, path: &Path, manifest: Digest) -> Result<Self> {
-        let mut archive = tokio::fs::File::open(path).await?;
+    async fn transfer(
+        connector: &dyn Connect,
+        mut archive: tokio::fs::File,
+        manifest: Digest,
+    ) -> Result<Self> {
         let size = archive.metadata().await?.len();
         check_size(size)?;
         let mut stream = connector.connect().await?;

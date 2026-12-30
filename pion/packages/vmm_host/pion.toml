@@ -13,5 +13,8 @@ rand = { std = true }
 thread = { std = true }
 term = { std = true }
 
+[link]
+c_sources = ["native/socket.c"]
+
 [link.test]
 libs = ["sqlite3"]

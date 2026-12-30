@@ -9,11 +9,7 @@ struct Forward {
 
 fn close_forward(w : World, child : proc::Child) -> Unit {
   proc::child_close_stdin(w, child)
-  match proc::child_wait_timeout(w, child, 150) {
-    Ok(Some(_)) => ()
-    _ => { let _ = proc::child_terminate_tree(w, child) }
-  }
-  proc::child_close(w, child)
+  reap_worker(w, child, true)
 }
 
 fn tidy_forwards(w : World, workers : Map[String, Forward], desired : Map[String, String]) -> Unit {
@@ -31,15 +27,19 @@ fn tidy_forwards(w : World, workers : Map[String, Forward], desired : Map[String
   }
 }
 
-fn sync_forwards(w : World, host : Host, endpoint : Endpoint, workers : Map[String, Forward]) -> Result[Unit, String] {
+fn sync_forwards(w : World, host : Host, endpoint : Endpoint, workers : Map[String, Forward], missing_worker : AtomicInt) -> Result[Unit, String] {
   let program = env_get(w, "VMM_HOST_IO").unwrap_or("")
   let desired : Map[String, String] = Map::new()
-  if !program.starts_with("/") {
+  let rows = query(host.db, "SELECT p.host_port,p.address,p.guest_port,b.identity FROM developer_ports p JOIN boots b ON b.scope='developer:' || p.config AND b.sandbox=p.config JOIN observations o USING(scope,sandbox) JOIN registrations r ON r.id=b.scope WHERE o.phase='running' AND r.phase='active' ORDER BY p.host_port,p.config")?
+  if rows.length() == 0 || !program.starts_with("/") {
+    if rows.length() > 0 && missing_worker.load() == 0 {
+      missing_worker.store(1)
+      let _ = os::stderr_write_str(w, "Port forwarding requires VMM_HOST_IO set to the absolute path of vmm-host-io\n")
+    }
     tidy_forwards(w, workers, desired)
     return Ok(())
   }
   let endpoint_json = worker_endpoint(w, endpoint)?
-  let rows = query(host.db, "SELECT p.host_port,p.address,p.guest_port,b.identity FROM developer_ports p JOIN boots b ON b.scope='developer:' || p.config AND b.sandbox=p.config JOIN observations o USING(scope,sandbox) JOIN registrations r ON r.id=b.scope WHERE o.phase='running' AND r.phase='active' ORDER BY p.host_port,p.config")?
   for row in rows {
     if desired.get(row[0]).is_some() { continue }
     let plan = json::JsonValue::JObj([
@@ -58,10 +58,9 @@ fn sync_forwards(w : World, host : Host, endpoint : Endpoint, workers : Map[Stri
   for name in desired.keys() {
     if workers.get(name).is_some() { continue }
     let plan = desired.get(name).unwrap_or("")
-    let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true, stdin: proc::Stdio::Pipe, stdout: proc::Stdio::Null }
-    match proc::start(w, [program, plan], opts) {
+    match start_worker(w, program, plan, proc::Stdio::Null) {
       Ok(worker) => workers.set(name, Forward::{ identity: plan, worker })
-      Err(error) => { let _ = os::stderr_write_str(w, "Port " + name + ": " + error.to_string() + "\n") }
+      Err(error) => { let _ = os::stderr_write_str(w, "Port " + name + ": " + error + "\n") }
     }
   }
   Ok(())

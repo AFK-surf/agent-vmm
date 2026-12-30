@@ -239,10 +239,20 @@ pub fn private_dir(path: &Path) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(path)?;
-    if std::fs::symlink_metadata(path)?.permissions().mode() & 0o077 != 0 {
-        return Err(format!("{} must be a private directory (0700)", path.display()).into());
+    let meta = std::fs::symlink_metadata(path)?;
+    if !is_private_dir(&meta, rustix::process::geteuid().as_raw()) {
+        return Err(format!(
+            "{} must be a private directory owned by the current UID",
+            path.display()
+        )
+        .into());
     }
     Ok(())
+}
+
+fn is_private_dir(meta: &std::fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.file_type().is_dir() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0
 }
 
 fn configure_gateway(interface: &str) -> Result<()> {
@@ -268,6 +278,21 @@ fn configure_gateway(interface: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_directory_requires_owner_and_rejects_symlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("private");
+        private_dir(&dir)?;
+        let meta = std::fs::symlink_metadata(&dir)?;
+        let uid = rustix::process::geteuid().as_raw();
+        assert!(is_private_dir(&meta, uid));
+        assert!(!is_private_dir(&meta, uid ^ 1));
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&dir, &alias)?;
+        assert!(private_dir(&alias).is_err());
+        Ok(())
+    }
 
     #[test]
     fn builder_archive_and_digest_form_one_release_artifact() -> Result<()> {

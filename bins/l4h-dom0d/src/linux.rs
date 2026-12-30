@@ -1,5 +1,9 @@
 use std::{
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::FileTypeExt},
+    },
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -158,14 +162,74 @@ async fn bind_unix(socket: &Path) -> Result<UnixListener> {
             _ => return Err("control socket in use".into()),
         }
     }
-    let unix = UnixListener::bind(socket)?;
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
-    Ok(unix)
+    Ok(UnixListener::from_std(bind_private(socket)?)?)
+}
+
+fn bind_private(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+    let name = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is a C struct with an integral family and byte array.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if name.is_empty() || name.contains(&0) || name.len() >= address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Unix socket path",
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dest, byte) in address.sun_path.iter_mut().zip(name) {
+        *dest = *byte as libc::c_char;
+    }
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len() + 1;
+    // SAFETY: socket has no pointer arguments. A successful call gives us ownership.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: raw is a fresh successful socket descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: fd is live and address is initialized, with len within its bounds.
+    if unsafe {
+        libc::fchmod(fd.as_raw_fd(), 0o600) < 0
+            || libc::bind(
+                fd.as_raw_fd(),
+                (&raw const address).cast(),
+                len as libc::socklen_t,
+            ) < 0
+            || libc::listen(fd.as_raw_fd(), 128) < 0
+    } {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(std::os::unix::net::UnixListener::from(fd))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trusted_socket_is_bound_private() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("private");
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let path = dir.join("trusted.sock");
+        let listener = bind_unix(&path).await?;
+        assert_eq!(
+            std::fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let _peer = UnixStream::connect(&path).await?;
+        let (stream, _) = listener.accept().await?;
+        assert!(same_uid(&stream, unsafe { libc::geteuid() }));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn trusted_unix_requires_the_current_uid() {

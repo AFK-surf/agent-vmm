@@ -5,10 +5,12 @@ import "ioerr"
 import "json"
 import "proc"
 import "os"
+import "thread"
 
 struct WorkerPlan {
   program : String
   description : String
+  input : Bool
 }
 
 fn active_boot(host : Host, id : String) -> Result[json::JsonValue, String] {
@@ -58,7 +60,9 @@ fn prepare_guest_stream(w : World, host : Host, endpoint : Endpoint, args : Arra
   }
   let program = env_get(w, "VMM_HOST_IO").unwrap_or("")
   if !program.starts_with("/") { return Err("Set VMM_HOST_IO to the absolute path of vmm-host-io") }
-  Ok(WorkerPlan::{ program, description: json::stringify(json::JsonValue::JObj([
+  let input = method == "file_write" || method == "volume_import" ||
+  (method == "exec" && json::as_bool(field(action, "interactive")?).unwrap_or(false))
+  Ok(WorkerPlan::{ program, input, description: json::stringify(json::JsonValue::JObj([
     json::field("endpoint", worker_endpoint(w, endpoint)?),
     json::field("action", json::JsonValue::JObj(properties)),
   ])) })
@@ -75,52 +79,122 @@ fn worker_endpoint(w : World, endpoint : Endpoint) -> Result[json::JsonValue, St
   ]))
 }
 
-fn relay_guest(w : World, conn : dial::LocalConn, plan : WorkerPlan) -> Result[String, String] {
-  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true, stdin: proc::Stdio::Pipe, stdout: proc::Stdio::Pipe }
-  let child = io(proc::start(w, [plan.program, plan.description], opts))?
-  let result = relay_guest_bytes(w, conn, child)
-  if result.is_err() { let _ = proc::child_terminate_tree(w, child) }
-  proc::child_close(w, child)
-  result
+fn start_worker(w : World, program : String, plan : String, stdout : proc::Stdio) -> Result[proc::Child, String] {
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true, stdin: proc::Stdio::Pipe, stdout }
+  let child = io(proc::start(w, [program], opts))?
+  let data = plan.to_bytes()
+  let bytes = frame_bytes(data)
+  if !write_child(w, child, bytes) {
+    reap_worker(w, child, true)
+    return Err("Guest worker closed before reading its plan")
+  }
+  Ok(child)
 }
 
-fn relay_guest_bytes(w : World, conn : dial::LocalConn, child : proc::Child) -> Result[String, String] {
-  let mut input_open = true
-  while os::terminated_signal(w) == 0 {
-    match io(proc::child_read_stdout_timeout(w, child, STREAM_CHUNK + 5, 20))? {
-      proc::ReadChunk::Data(bytes) => io(dial::local_write_all(w, conn, bytes))?
-      proc::ReadChunk::Eof => {
-        let status = io(proc::child_wait(w, child))?
-        if !status.success() { return Err("Guest worker failed") }
-        return Ok("")
-      }
-      proc::ReadChunk::Timeout => ()
-    }
-    match dial::local_read(w, conn, 1, 20) {
-      Ok(first) if first.length() == 0 => return Err("Stream client disconnected")
-      Ok(first) => {
-        if !input_open { return Err("Input follows end of stream") }
-        let bytes = read_prefixed(w, conn, first, STREAM_CHUNK + 1)?
-        let size = bytes.length()
-        if bytes[0].to_int() == 2 && size == 1 {
-          proc::child_close_stdin(w, child)
-          input_open = false
-        } else if bytes[0].to_int() == 0 {
-          let mut written = 1
-          while written < size {
-            let count = io(proc::child_write_stdin(w, child, bytes.slice(written, size)))?
-            if count <= 0 { return Err("Guest worker closed input") }
-            written = written + count
-          }
-        } else {
-          return Err("Unknown stream input frame")
-        }
-      }
-      Err(error) if ioerr::is_kind(error, ioerr::ErrorKind::TimedOut) => ()
-      Err(error) => return Err(error.to_string())
+fn write_child(w : World, child : proc::Child, bytes : Bytes) -> Bool {
+  let mut written = 0
+  while written < bytes.length() {
+    match proc::child_write_stdin(w, child, bytes.slice(written, bytes.length())) {
+      Ok(count) if count > 0 => written = written + count
+      _ => return false
     }
   }
+  true
+}
+
+fn reap_worker(w : World, child : proc::Child, terminate : Bool) -> Unit {
+  wait_worker(w, child, terminate)
+  proc::child_close(w, child)
+}
+
+fn wait_worker(w : World, child : proc::Child, terminate : Bool) -> Unit {
+  if terminate { let _ = proc::child_terminate_tree(w, child) }
+  match proc::child_wait_timeout(w, child, 500) {
+    Ok(Some(_)) => ()
+    _ => {
+      let _ = proc::child_kill_tree(w, child)
+      let _ = proc::child_wait(w, child)
+    }
+  }
+}
+
+fn relay_guest(w : World, conn : Int, plan : WorkerPlan, forwarded : AtomicInt) -> Result[String, String] {
+  let child = start_worker(w, plan.program, plan.description, proc::Stdio::Pipe)?
+  if !plan.input { proc::child_close_stdin(w, child) }
+  let complete : Channel[Result[Unit, String]] = Channel::new(1)
+  let download = match thread::start(fn() {
+    let _ = complete.send(download_guest(w, conn, child, forwarded))
+  }) {
+    Ok(worker) => worker
+    Err(error) => { reap_worker(w, child, true); return Err(error.to_string()) }
+  }
+  let upload = if plan.input {
+    match thread::start(fn() {
+      match upload_guest(w, conn, child) {
+        Ok(_) => ()
+        Err(_) => shutdown_socket(conn)
+      }
+      proc::child_close_stdin(w, child)
+    }) {
+      Ok(worker) => Some(worker)
+      Err(error) => {
+        shutdown_socket(conn)
+        wait_worker(w, child, true)
+        download.join()
+        proc::child_close(w, child)
+        return Err(error.to_string())
+      }
+    }
+  } else { None }
+  let result = await_guest(w, conn, complete)
+  if result.is_err() && forwarded.load() != 0 { shutdown_socket(conn) }
+  wait_worker(w, child, result.is_err())
+  download.join()
+  if let Some(worker) = upload {
+    end_socket_input(conn)
+    worker.join()
+  }
+  proc::child_close(w, child)
+  result?
+  if forwarded.load() == 0 { return Err("Guest worker exited without a response") }
+  Ok("")
+}
+
+fn await_guest(w : World, conn : Int, complete : Channel[Result[Unit, String]]) -> Result[Unit, String] {
+  while os::terminated_signal(w) == 0 {
+    if let Ok(Some(result)) = complete.recv_timeout(50L) { return result }
+    if disconnected(conn, 0) { return Err("Stream client disconnected") }
+  }
   Err("Host stopped")
+}
+
+fn download_guest(w : World, conn : Int, child : proc::Child, forwarded : AtomicInt) -> Result[Unit, String] {
+  while true {
+    match io(proc::child_read_stdout(w, child, STREAM_CHUNK + 5))? {
+      proc::ReadChunk::Data(bytes) => {
+        // A failed write can already have sent part of a frame.
+        forwarded.store(1)
+        io(write_socket(conn, bytes))?
+      }
+      proc::ReadChunk::Eof => return Ok(())
+      proc::ReadChunk::Timeout => ()
+    }
+  }
+  Ok(())
+}
+
+fn upload_guest(w : World, conn : Int, child : proc::Child) -> Result[Unit, String] {
+  while true {
+    let first = io(read_socket(conn, 1, 0))?
+    if first.length() == 0 { return Ok(()) }
+    let bytes = read_prefixed(w, conn, first, STREAM_CHUNK + 1)?
+    let tag = bytes[0].to_int()
+    if tag == 2 && bytes.length() == 1 { return Ok(()) }
+    if tag != 0 { return Err("Unknown stream input frame") }
+    // The guest can close stdin before it sends its final output.
+    if !write_child(w, child, bytes.slice(1, bytes.length())) { return Ok(()) }
+  }
+  Ok(())
 }
 
 pub enum StreamSource {
@@ -131,69 +205,100 @@ pub enum StreamSource {
 }
 
 pub fn call_guest(w : World, root : String, action : String, source : StreamSource, output : (Int, Bytes) -> Result[Unit, String]) -> Result[json::JsonValue, String] {
-  let conn = io(dial::local_connect_timeout(w, root + "/vmm.sock", 5000))?
+  let conn = io(dial::unix_connect_timeout(w, root + "/vmm.sock", 5000))?
   let result = client_relay(w, conn, action, source, output)
-  dial::local_close(w, conn)
+  close_socket(conn)
   result
 }
 
-fn write_end(w : World, conn : dial::LocalConn) -> Result[Unit, String] {
+fn write_end(w : World, conn : Int) -> Result[Unit, String] {
   let tag = Bytes::new(1)
   tag[0] = (2).to_byte()
   write_payload(w, conn, tag, STREAM_CHUNK + 1)
 }
 
-fn client_relay(w : World, conn : dial::LocalConn, action : String, source : StreamSource, output : (Int, Bytes) -> Result[Unit, String]) -> Result[json::JsonValue, String] {
+fn client_relay(w : World, conn : Int, action : String, source : StreamSource, output : (Int, Bytes) -> Result[Unit, String]) -> Result[json::JsonValue, String] {
   write_frame(w, conn, payload("guest-stream", [action]), CONTROL_LIMIT)?
-  let mut pending = true
-  while true {
-    match dial::local_read(w, conn, 1, 20) {
-      Ok(first) if first.length() == 0 => return Err("Guest stream closed without status")
-      Ok(first) => {
-        let data = read_prefixed(w, conn, first, 1048576)?
-        let tag = data[0].to_int()
-        if tag == 0 || tag == 1 {
-          output(tag, data.slice(1, data.length()))?
-        } else {
-          let response = json::parse(data.to_string())?
-          return match json::obj_get(response, "ok") {
-            Some(value) => Ok(value)
-            None => Err(text_field(response, "error")?)
+  match source {
+    StreamSource::NoInput => download_client(w, conn, output)
+    _ => {
+      let cancelled = AtomicInt::new(0)
+      let upload_error : Channel[String] = Channel::new(1)
+      let sender = io(thread::start(fn() {
+        match upload_client(w, conn, source, cancelled) {
+          Ok(_) => end_socket_output(conn)
+          Err(error) => {
+            let _ = upload_error.send(error)
+            shutdown_socket(conn)
           }
         }
+      }))?
+      let result = download_client(w, conn, output)
+      cancelled.store(1)
+      shutdown_socket(conn)
+      sender.join()
+      match upload_error.try_recv() {
+        Ok(Some(error)) => Err(error)
+        _ => result
       }
-      Err(error) if ioerr::is_kind(error, ioerr::ErrorKind::TimedOut) => ()
-      Err(error) => return Err(error.to_string())
     }
-    if pending {
-      match source {
-        StreamSource::NoInput => pending = false
-        StreamSource::File(file) => match io(fs::read(w, file, 4096))? {
-          fs::ReadChunk::Data(bytes) => write_stream_data(w, conn, bytes)?
-          fs::ReadChunk::Eof => { write_end(w, conn)?; pending = false }
-        }
-        StreamSource::Text(text) => {
-          let bytes = text.to_bytes()
-          for i in 0..<((bytes.length() + 4095) / 4096) {
-            let size = bytes.length()
-            let end = if size < (i + 1) * 4096 { size } else { (i + 1) * 4096 }
-            write_stream_data(w, conn, bytes.slice(i * 4096, end))?
-          }
-          write_end(w, conn)?
-          pending = false
-        }
-        StreamSource::Terminal => match io(term::read_input(w, 4096, 0))? {
-          term::InputChunk::Data(bytes) => write_stream_data(w, conn, bytes)?
-          term::InputChunk::Timeout => ()
-          term::InputChunk::Eof => { write_end(w, conn)?; pending = false }
-        }
+  }
+}
+
+fn download_client(w : World, conn : Int, output : (Int, Bytes) -> Result[Unit, String]) -> Result[json::JsonValue, String] {
+  while true {
+    let first = io(read_socket(conn, 1, 0))?
+    if first.length() == 0 { return Err("Guest stream closed without status") }
+    let data = read_prefixed(w, conn, first, 1048576)?
+    let tag = data[0].to_int()
+    if tag == 0 || tag == 1 {
+      output(tag, data.slice(1, data.length()))?
+    } else {
+      let response = json::parse(data.to_string())?
+      return match json::obj_get(response, "ok") {
+        Some(value) => Ok(value)
+        None => Err(text_field(response, "error")?)
       }
     }
   }
   Err("Guest stream ended")
 }
 
-fn read_prefixed(w : World, conn : dial::LocalConn, first : Bytes, limit : Int) -> Result[Bytes, String] {
+fn upload_client(w : World, conn : Int, source : StreamSource, cancelled : AtomicInt) -> Result[Unit, String] {
+  match source {
+    StreamSource::NoInput => ()
+    StreamSource::Text(text) => {
+      let bytes = text.to_bytes()
+      let mut offset = 0
+      while cancelled.load() == 0 && offset < bytes.length() {
+        let end = if bytes.length() - offset < STREAM_CHUNK { bytes.length() } else { offset + STREAM_CHUNK }
+        if write_stream_data(w, conn, bytes.slice(offset, end)).is_err() { return Ok(()) }
+        offset = end
+      }
+    }
+    StreamSource::File(file) => {
+      while cancelled.load() == 0 {
+        match io(fs::read(w, file, STREAM_CHUNK))? {
+          fs::ReadChunk::Data(bytes) => { if write_stream_data(w, conn, bytes).is_err() { return Ok(()) } }
+          fs::ReadChunk::Eof => break
+        }
+      }
+    }
+    StreamSource::Terminal => {
+      while cancelled.load() == 0 {
+        match io(term::read_input(w, STREAM_CHUNK, 100))? {
+          term::InputChunk::Data(bytes) => { if write_stream_data(w, conn, bytes).is_err() { return Ok(()) } }
+          term::InputChunk::Timeout => ()
+          term::InputChunk::Eof => break
+        }
+      }
+    }
+  }
+  if cancelled.load() == 0 { let _ = write_end(w, conn) }
+  Ok(())
+}
+
+fn read_prefixed(w : World, conn : Int, first : Bytes, limit : Int) -> Result[Bytes, String] {
   let deadline = proc::monotonic_ms(w) + 2000L
   let tail = read_exact(w, conn, 3, deadline)?
   let size = ((first[0].to_int().to_int64() * 256L + tail[0].to_int().to_int64()) * 256L + tail[1].to_int().to_int64()) * 256L + tail[2].to_int().to_int64()

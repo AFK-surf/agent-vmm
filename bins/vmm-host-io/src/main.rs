@@ -421,11 +421,20 @@ async fn forward(
 trait ForwardStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ForwardStream for T {}
 
+fn read_plan(input: &mut impl Read) -> Result<Plan, Error> {
+    let mut header = [0; 4];
+    input.read_exact(&mut header)?;
+    let size = u32::from_be_bytes(header) as usize;
+    if !(1..=128 * 1024).contains(&size) {
+        return Err("invalid worker plan size".into());
+    }
+    let mut plan = vec![0; size];
+    input.read_exact(&mut plan)?;
+    Ok(serde_json::from_slice(&plan)?)
+}
+
 fn main() -> Result<(), Error> {
-    let text = std::env::args()
-        .nth(1)
-        .ok_or("expected one authorized worker plan")?;
-    let plan: Plan = serde_json::from_str(&text)?;
+    let plan = read_plan(&mut io::stdin().lock())?;
     let port = match &plan.action {
         Action::Forward { host_port, .. } => Some(*host_port),
         _ => None,

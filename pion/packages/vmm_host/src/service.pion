@@ -50,9 +50,9 @@ fn observation_json(host : Host, registration_id : String) -> Result[String, Str
 pub fn call_service(w : World, root : String, args : Array[String]) -> Result[String, String] {
   let fields : Array[json::JsonValue] = []
   for arg in args { fields.push(json::JsonValue::JStr(arg)) }
-  let conn = io(dial::local_connect_timeout(w, root + "/vmm.sock", 5000))?
+  let conn = io(dial::unix_connect_timeout(w, root + "/vmm.sock", 5000))?
   let result = exchange(w, conn, json::stringify(json::JsonValue::JArr(fields)), CONTROL_LIMIT)
-  dial::local_close(w, conn)
+  close_socket(conn)
   let response = result?
   match json::obj_get(response, "ok") {
     Some(value) => required(json::as_str(value), "Invalid control response")
@@ -60,14 +60,14 @@ pub fn call_service(w : World, root : String, args : Array[String]) -> Result[St
   }
 }
 
-fn decode_request(w : World, conn : dial::LocalConn) -> Result[Array[String], String] {
+fn decode_request(w : World, conn : Int) -> Result[Array[String], String] {
   let values = required(json::as_arr(read_frame(w, conn, CONTROL_LIMIT, 2000L)?), "Invalid control command")?
   let args : Array[String] = []
   for value in values { args.push(required(json::as_str(value), "Invalid control argument")?) }
   Ok(args)
 }
 
-fn send_result(w : World, conn : dial::LocalConn, request : Result[String, String]) -> Unit {
+fn send_result(w : World, conn : Int, request : Result[String, String]) -> Unit {
   let (key, result) = match request {
     Ok(value) => ("ok", value)
     Err(error) => ("error", error)
@@ -88,6 +88,7 @@ fn handle_control(w : World, host : Host, endpoint : Endpoint, request : Result[
     Ok(args) if args.length() == 2 && args[0] == "network-tighten" => tighten_network(w, host, endpoint, args[1])
     Ok(args) if args.length() == 2 && args[0] == "start" => launch_developer(w, host, endpoint, args[1])
     Ok(args) if args.length() == 2 && args[0] == "stop" => stop_developer(w, host, endpoint, args[1])
+    Ok(args) if args.length() == 3 && args[0] == "volume-rm" => remove_volume(w, host, endpoint, args[1], args[2])
     Ok(args) if args.length() == 2 && args[0] == "rm" => remove_developer(w, host, endpoint, args[1])
     Ok(args) => {
       let result = control(host, args)
@@ -119,18 +120,25 @@ fn serve_pool(w : World, host : Host, root : String, endpoint : Endpoint) -> Res
       if !ioerr::is_not_found(e) { return Err(e.to_string()) }
     }
   }
-  let listener = io(dial::local_listen(w, path))?
+  let listener = io(dial::unix_listen(w, path, 128))?
+  let bound = fs::lstat(w, path)
   let workers : Map[String, Forward] = Map::new()
-  let result = run_service(w, host, listener, endpoint, root, workers)
+  let streams : Mutex[Map[Int, Bool]] = Mutex::new(Map::new())
+  let result = run_service(w, host, listener, endpoint, root, workers, streams)
+  close_socket(listener)
+  drain_streams(streams)
   tidy_forwards(w, workers, Map::new())
-  dial::local_listener_close(w, listener)
+  match (bound, fs::lstat(w, path)) {
+    (Ok(original), Ok(current)) if current.dev == original.dev && current.ino == original.ino => { let _ = fs::remove_file(w, path) }
+    _ => ()
+  }
   result
 }
 
-fn run_service(w : World, host : Host, listener : dial::LocalListener, endpoint : Endpoint, root : String, workers : Map[String, Forward]) -> Result[Unit, String] {
-  let streams = Mutex::new(0)
+fn run_service(w : World, host : Host, listener : Int, endpoint : Endpoint, root : String, workers : Map[String, Forward], streams : Mutex[Map[Int, Bool]]) -> Result[Unit, String] {
   let mut next = 0L
   let mut forward_after = 0L
+  let missing_worker = AtomicInt::new(0)
   while os::terminated_signal(w) == 0 {
     if next >= 0L && proc::monotonic_ms(w) >= next {
       let retry = match reconcile_after_restart(w, host, endpoint) {
@@ -149,33 +157,30 @@ fn run_service(w : World, host : Host, listener : dial::LocalListener, endpoint 
       next = if retry { proc::monotonic_ms(w) + 5000L } else { -1L }
     }
     if proc::monotonic_ms(w) >= forward_after {
-      let _ = sync_forwards(w, host, endpoint, workers)
+      let _ = sync_forwards(w, host, endpoint, workers, missing_worker)
       forward_after = proc::monotonic_ms(w) + 1000L
     }
-    match dial::local_accept(w, listener, 250) {
+    match dial::unix_accept(w, listener, 250) {
       Ok(conn) => {
-        let connection = Mutex::new(move conn)
-        let request = connection.with_lock(fn(c) { decode_request(w, c) })
+        let request = decode_request(w, conn)
         match request {
           Ok(args) if args.length() == 2 && args[0] == "logs" && (args[1] == "read" || args[1] == "follow") =>
-          start_stream(w, connection, streams, StreamWork::Serial(root + "/serial.log", args[1] == "follow"))
+          start_stream(w, conn, streams, StreamWork::Serial(root + "/serial.log", args[1] == "follow"))
           Ok(args) if args.length() == 2 && args[0] == "watch" =>
-          start_stream(w, connection, streams, StreamWork::Watch(root, args[1]))
+          start_stream(w, conn, streams, StreamWork::Watch(root, args[1]))
           Ok(args) if args.length() >= 1 && args[0] == "guest-stream" => {
             match prepare_guest_stream(w, host, endpoint, args) {
-              Ok(plan) => start_stream(w, connection, streams, StreamWork::Guest(plan))
-              Err(error) => connection.with_lock(fn(c) {
-                send_result(w, c, Err(error))
-                dial::local_close(w, c)
-              })
+              Ok(plan) => start_stream(w, conn, streams, StreamWork::Guest(plan))
+              Err(error) => {
+                send_result(w, conn, Err(error))
+                close_socket(conn)
+              }
             }
           }
           _ => {
             let (schedule, result) = handle_control(w, host, endpoint, request)
-            connection.with_lock(fn(c) {
-              send_result(w, c, result)
-              dial::local_close(w, c)
-            })
+            send_result(w, conn, result)
+            close_socket(conn)
             if schedule { next = 0L }
             forward_after = 0L
           }

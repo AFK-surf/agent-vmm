@@ -63,13 +63,13 @@ fn boot_value(boot : Boot) -> json::JsonValue {
 
 fn encode_boot(boot : Boot) -> String { json::stringify(boot_value(boot)) }
 
-fn read_exact(w : World, conn : dial::LocalConn, n : Int, deadline : Int64) -> Result[Bytes, String] {
+fn read_exact(w : World, conn : Int, n : Int, deadline : Int64) -> Result[Bytes, String] {
   let bytes = Bytes::new(n)
   let mut offset = 0
   while offset < n {
     let remaining = deadline - proc::monotonic_ms(w)
     if remaining <= 0L { return Err("Socket read deadline exceeded") }
-    let chunk = io(dial::local_read(w, conn, n - offset, remaining.to_int()))?
+    let chunk = io(read_socket(conn, n - offset, remaining.to_int()))?
     if chunk.length() == 0 { return Err("Incomplete socket frame") }
     for i in 0..<chunk.length() { bytes[offset + i] = chunk[i] }
     offset = offset + chunk.length()
@@ -77,20 +77,25 @@ fn read_exact(w : World, conn : dial::LocalConn, n : Int, deadline : Int64) -> R
   Ok(bytes)
 }
 
-fn write_payload(w : World, conn : dial::LocalConn, data : Bytes, limit : Int) -> Result[Unit, String] {
+fn write_payload(w : World, conn : Int, data : Bytes, limit : Int) -> Result[Unit, String] {
   let n = data.length()
   if n > limit { return Err("Request exceeds frame limit") }
+  io(write_socket(conn, frame_bytes(data)))
+}
+
+fn frame_bytes(data : Bytes) -> Bytes {
+  let n = data.length()
   let frame = Bytes::new(4 + n)
   for i in 0..<4 { frame[i] = ((n >> (8 * (3 - i))) & 255).to_byte() }
   for i in 0..<n { frame[4 + i] = data[i] }
-  io(dial::local_write_all(w, conn, frame))
+  frame
 }
 
-fn write_frame(w : World, conn : dial::LocalConn, request : String, limit : Int) -> Result[Unit, String] {
+fn write_frame(w : World, conn : Int, request : String, limit : Int) -> Result[Unit, String] {
   write_payload(w, conn, request.to_bytes(), limit)
 }
 
-fn read_payload(w : World, conn : dial::LocalConn, limit : Int, timeout_ms : Int64) -> Result[Bytes, String] {
+fn read_payload(w : World, conn : Int, limit : Int, timeout_ms : Int64) -> Result[Bytes, String] {
   let deadline = proc::monotonic_ms(w) + timeout_ms
   let header = read_exact(w, conn, 4, deadline)?
   let mut size = 0L
@@ -99,11 +104,11 @@ fn read_payload(w : World, conn : dial::LocalConn, limit : Int, timeout_ms : Int
   read_exact(w, conn, size.to_int(), deadline)
 }
 
-fn read_frame(w : World, conn : dial::LocalConn, limit : Int, timeout_ms : Int64) -> Result[json::JsonValue, String] {
+fn read_frame(w : World, conn : Int, limit : Int, timeout_ms : Int64) -> Result[json::JsonValue, String] {
   json::parse(read_payload(w, conn, limit, timeout_ms)?.to_string())
 }
 
-fn exchange(w : World, conn : dial::LocalConn, request : String, limit : Int) -> Result[json::JsonValue, String] {
+fn exchange(w : World, conn : Int, request : String, limit : Int) -> Result[json::JsonValue, String] {
   write_frame(w, conn, request, limit)?
   read_frame(w, conn, limit, 30000L)
 }
@@ -129,13 +134,13 @@ fn dom0_exchange(w : World, endpoint : Endpoint, request : String) -> Result[jso
     Endpoint::Carrier(lock, sock) => { carrier_alive(w, lock)?; sock }
     Endpoint::Linux(sock) => sock
   }
-  let conn = io(dial::local_connect_timeout(w, path, 5000))?
+  let conn = io(dial::unix_connect_timeout(w, path, 5000))?
   let result = dom0_request(w, conn, endpoint, request)
-  dial::local_close(w, conn)
+  close_socket(conn)
   result
 }
 
-fn dom0_request(w : World, conn : dial::LocalConn, endpoint : Endpoint, request : String) -> Result[json::JsonValue, String] {
+fn dom0_request(w : World, conn : Int, endpoint : Endpoint, request : String) -> Result[json::JsonValue, String] {
   match endpoint {
     Endpoint::Carrier(_, _) => {
       match exchange(w, conn, "[1,{\"OpenVsock\":{\"port\":8180}}]", 1048576)? {

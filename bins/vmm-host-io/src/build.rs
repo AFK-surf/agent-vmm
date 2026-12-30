@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 use vmm_core::{EgressMode, Limits, Origin, Scope, ScopeState, backend::Dom0Backend};
@@ -63,7 +63,9 @@ pub(super) async fn build(
     let settled = lease.close().await;
     let (archive, manifest) = archive?;
     settled?;
-    let stage = RemoteImageStage::upload(&endpoint, archive.path(), manifest).await?;
+    let stage =
+        RemoteImageStage::upload_file(&endpoint, tokio::fs::File::from_std(archive), manifest)
+            .await?;
     let image = endpoint
         .dom0()
         .install_image_artifact(&stage.source)
@@ -76,7 +78,7 @@ fn build_archive(
     mut context: File,
     dockerfile: &str,
     request: &str,
-) -> Result<(tempfile::NamedTempFile, [u8; 32]), Error> {
+) -> Result<(File, [u8; 32]), Error> {
     client.workspace_import_archive(
         WorkspaceImportRequest {
             request_id: request.into(),
@@ -128,19 +130,21 @@ fn build_archive(
             }
         }
     }
-    let mut archive = tempfile::NamedTempFile::new()?;
+    let mut archive = tempfile::tempfile()?;
     let read = client.workspace_read(
         WorkspaceReadRequest {
             target: workspace("image.tar".into(), Some("workspace".into())),
             offset: 0,
             max_bytes: BUILD_BYTES,
         },
-        archive.as_file_mut(),
+        &mut archive,
     )?;
     if read.end_offset != read.file_size || read.file_size == 0 {
         return Err("incomplete OCI build archive".into());
     }
-    let manifest = manifest_digest(archive.path())?;
+    archive.rewind()?;
+    let manifest = manifest_digest(&mut archive)?;
+    archive.rewind()?;
     Ok((archive, manifest))
 }
 
@@ -181,9 +185,9 @@ struct Descriptor {
     digest: String,
 }
 
-fn manifest_digest(path: &Path) -> Result<[u8; 32], Error> {
+fn manifest_digest(archive: &mut File) -> Result<[u8; 32], Error> {
     let mut manifest = None;
-    for entry in tar::Archive::new(File::open(path)?).entries()? {
+    for entry in tar::Archive::new(archive).entries()? {
         let entry = entry?;
         if entry.path()?.as_ref() != Path::new("index.json") {
             continue;

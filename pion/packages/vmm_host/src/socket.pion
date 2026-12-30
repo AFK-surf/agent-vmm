@@ -1,0 +1,43 @@
+import "ioerr"
+
+extern "C" fn socket_read(fd : Int64, buf : Ptr, size : Int, timeout : Int, err : Ptr, capacity : Int) -> Int = "pion_dial_local_read"
+extern "C" fn socket_write(fd : Int64, buf : Ptr, size : Int, err : Ptr, capacity : Int) -> Int = "pion_dial_local_write_all"
+extern "C" fn socket_close(fd : Int) -> Int = "close"
+extern "C" fn socket_shutdown(fd : Int) -> Int = "vmm_socket_shutdown"
+extern "C" fn socket_end_input(fd : Int) -> Int = "vmm_socket_end_input"
+extern "C" fn socket_end_output(fd : Int) -> Int = "vmm_socket_end_output"
+extern "C" fn socket_disconnected(fd : Int, timeout : Int) -> Int = "vmm_socket_disconnected"
+
+// dial::unix_* returns close-on-exec descriptors. The stream owner closes the
+// descriptor after both directions join. Cancellation only shuts it down.
+fn read_socket(fd : Int, max : Int, timeout : Int) -> Result[Bytes, ioerr::IoError] {
+  let buffer = unsafe { ptr_alloc(max.to_int64()) }
+  let record = ioerr::record_new()
+  let count = unsafe { socket_read(fd.to_int64(), buffer, max, timeout, record, ioerr::RECORD_CAP) }
+  let result = if count >= 0 {
+    unsafe { ioerr::record_free(record) }
+    Ok(unsafe { bytes_from_ptr(buffer, count) })
+  } else { Err(unsafe { ioerr::record_take(record) }) }
+  unsafe { ptr_free(buffer) }
+  result
+}
+
+fn write_socket(fd : Int, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let length = data.length()
+  if length == 0 { return Ok(()) }
+  let buffer = unsafe { ptr_alloc(length.to_int64()) }
+  unsafe { bytes_copy_to_ptr(data, 0, buffer, length) }
+  let record = ioerr::record_new()
+  let result = unsafe { socket_write(fd.to_int64(), buffer, length, record, ioerr::RECORD_CAP) }
+  unsafe { ptr_free(buffer) }
+  if result == 0 {
+    unsafe { ioerr::record_free(record) }
+    Ok(())
+  } else { Err(unsafe { ioerr::record_take(record) }) }
+}
+
+fn close_socket(fd : Int) -> Unit { let _ = unsafe { socket_close(fd) } }
+fn shutdown_socket(fd : Int) -> Unit { let _ = unsafe { socket_shutdown(fd) } }
+fn end_socket_input(fd : Int) -> Unit { let _ = unsafe { socket_end_input(fd) } }
+fn end_socket_output(fd : Int) -> Unit { let _ = unsafe { socket_end_output(fd) } }
+fn disconnected(fd : Int, timeout : Int) -> Bool { unsafe { socket_disconnected(fd, timeout) != 0 } }

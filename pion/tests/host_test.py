@@ -1,5 +1,6 @@
 """Exercise the compiled Host over private Unix sockets and real SQLite."""
 
+import concurrent.futures
 import fcntl
 import hashlib
 import json
@@ -54,6 +55,8 @@ class Dom0(socketserver.ThreadingUnixStreamServer):
         self.destroyed = []
         self.launches = []
         self.overlays = []
+        self.discarded_volumes = []
+        self.fail_shutdown = False
         self.guest_address = None
         self.guest_rpc = None
         self.drop_reply = False
@@ -110,7 +113,17 @@ class Dom0Handler(socketserver.BaseRequestHandler):
                 self.server.live.append(entry)
                 send_frame(conn, {"Ok": entry})
                 return
+            if "DiscardOverlay" in request:
+                send_frame(conn, {"Ok": None})
+                return
+            if "DiscardVolume" in request:
+                self.server.discarded_volumes.append(request["DiscardVolume"])
+                send_frame(conn, {"Ok": None})
+                return
             if "Shutdown" in request:
+                if self.server.fail_shutdown:
+                    send_frame(conn, {"Err": "Guest is unresponsive"})
+                    return
                 self.server.live = [
                     entry for entry in self.server.live if entry["boot"] != request["Shutdown"]
                 ]
@@ -129,6 +142,9 @@ class Dom0Handler(socketserver.BaseRequestHandler):
         except Exception as error:
             self.server.error = error
 
+
+# Postcard ServerFrame::Done(Ok(Reply::Exec)), exit 0 with no signal or flags.
+EXEC_OK = bytes((5, 0, 2)) + bytes(7)
 
 BOOT = {
     "sandbox": {"scope_id": "scope", "sandbox_id": "box", "generation_id": "gen"},
@@ -512,6 +528,180 @@ class HostTest(unittest.TestCase):
                 if service.poll() is None:
                     service.terminate()
                 service.wait(timeout=5)
+
+    def test_force_remove_keeps_named_volume_until_cli_volume_rm(self):
+        dom0 = self.dom0()
+        dom0.fail_shutdown = True
+        with subprocess.Popen([CLI, str(self.root), "serve", *self.endpoint()]) as service:
+            try:
+                self.wait_for_socket(service)
+                self.cli("run", "box", "0" * 64, "--preset", "machine")
+                with sqlite3.connect(self.root / "vmm.sqlite") as db:
+                    db.execute("INSERT INTO developer_volumes(config,name) VALUES('box','data')")
+                self.cli("stop", "box", succeeds=False)
+                dom0.keep_after_destroy = True
+                self.cli("rm", "box", succeeds=False)
+                dom0.keep_after_destroy = False
+                self.assertEqual(self.cli("rm", "box"), "box")
+                self.assertEqual(dom0.destroyed, [dom0.launches[0]["boot"]] * 2)
+                self.assertEqual(dom0.discarded_volumes, [])
+                with sqlite3.connect(self.root / "vmm.sqlite") as db:
+                    self.assertEqual(db.execute("SELECT name FROM developer_volumes").fetchall(), [("data",)])
+                self.assertEqual(self.cli("volume", "rm", "box", "data"), "data")
+                self.assertEqual(dom0.discarded_volumes, [["developer:box", "data"]])
+                with sqlite3.connect(self.root / "vmm.sqlite") as db:
+                    self.assertEqual(db.execute("SELECT name FROM developer_volumes").fetchall(), [])
+            finally:
+                if service.poll() is None:
+                    service.terminate()
+                service.wait(timeout=5)
+
+    def start_exec_stream(self, *, interactive):
+        stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stream.settimeout(5)
+        try:
+            stream.connect(str(self.root / "vmm.sock"))
+            send_frame(stream, ["guest-stream", json.dumps({
+                "method": "exec", "sandbox": "box", "argv": ["cat"],
+                "tty": {"rows": 24, "columns": 80} if interactive else None,
+                "interactive": interactive,
+            })])
+        except BaseException:
+            stream.close()
+            raise
+        return stream
+
+    @unittest.skipUnless(os.environ.get("VMM_HOST_IO"), "set VMM_HOST_IO to the built Rust worker")
+    def test_cli_pty_echo_of_large_input(self):
+        dom0 = self.dom0()
+        with socket.socket() as guest:
+            guest.bind(("127.0.0.1", 0))
+            guest.listen()
+            guest.settimeout(8)
+            dom0.guest_rpc = f"127.0.0.1:{guest.getsockname()[1]}"
+            sample = bytes(range(256)) * 6144  # 1.5 MiB, including NUL and non-UTF-8
+            greeting = b"g" * 8192
+            with subprocess.Popen([CLI, str(self.root), "serve", *self.endpoint()]) as service:
+                try:
+                    self.wait_for_socket(service)
+                    self.cli("run", "box", "0" * 64, "--preset", "machine")
+
+                    def echo():
+                        with closing(guest.accept()[0]) as peer:
+                            peer.settimeout(8)
+                            self.assertEqual(read_payload(peer)[0], 0)
+                            # Fill the downlink while the CLI is also sending input.
+                            for _ in range(64):
+                                send_payload(peer, b"\x00\x80\x40" + greeting)
+                            while True:
+                                data = read_payload(peer)
+                                if data == b"\x02":
+                                    break
+                                self.assertEqual(data[0], 1)
+                                send_payload(peer, b"\x00" + data[1:])
+                            send_payload(peer, EXEC_OK)
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        echoed = pool.submit(echo)
+                        with subprocess.Popen(
+                            [CLI, str(self.root), "exec", "-it", "box", "cat"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        ) as client:
+                            try:
+                                output, error = client.communicate(sample, timeout=12)
+                            finally:
+                                if client.poll() is None:
+                                    client.terminate()
+                                    client.wait(timeout=3)
+                            echoed.result(timeout=10)
+                            self.assertEqual(client.returncode, 0, error)
+                            self.assertEqual(output, greeting * 64 + sample)
+                finally:
+                    if service.poll() is None:
+                        service.terminate()
+                    service.wait(timeout=5)
+
+    @unittest.skipUnless(os.environ.get("VMM_HOST_IO"), "set VMM_HOST_IO to the built Rust worker")
+    def test_guest_retains_output_after_client_write_half_close(self):
+        dom0 = self.dom0()
+        with socket.socket() as guest:
+            guest.bind(("127.0.0.1", 0))
+            guest.listen()
+            guest.settimeout(5)
+            dom0.guest_rpc = f"127.0.0.1:{guest.getsockname()[1]}"
+            with subprocess.Popen([CLI, str(self.root), "serve", *self.endpoint()]) as service:
+                try:
+                    self.wait_for_socket(service)
+                    self.cli("run", "box", "0" * 64, "--preset", "machine")
+                    for interactive in (False, True):
+                        with self.subTest(interactive=interactive), closing(self.start_exec_stream(interactive=interactive)) as stream:
+                            stream.shutdown(socket.SHUT_WR)
+                            with closing(guest.accept()[0]) as peer:
+                                peer.settimeout(5)
+                                self.assertEqual(read_payload(peer)[0], 0)
+                                if interactive:
+                                    self.assertEqual(read_payload(peer), b"\x02")
+                                time.sleep(0.15)
+                                send_payload(peer, b"\x00\x03out")
+                                send_payload(peer, EXEC_OK)
+                                self.assertEqual(read_payload(stream), b"\x00out")
+                                self.assertEqual(read_frame(stream)["ok"]["exit"]["code"], 0)
+                finally:
+                    if service.poll() is None:
+                        service.terminate()
+                    service.wait(timeout=5)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.environ.get("VMM_HOST_IO"),
+                         "requires Linux procfs and the built Rust worker")
+    def test_abandoned_guest_streams_reap_workers_and_free_slots(self):
+        dom0 = self.dom0()
+        with socket.socket() as guest:
+            guest.bind(("127.0.0.1", 0))
+            guest.listen()
+            guest.settimeout(5)
+            dom0.guest_rpc = f"127.0.0.1:{guest.getsockname()[1]}"
+            with subprocess.Popen([CLI, str(self.root), "serve", *self.endpoint()]) as service:
+                try:
+                    self.wait_for_socket(service)
+                    self.cli("run", "box", "0" * 64, "--preset", "machine")
+                    for i in range(34):
+                        with closing(self.start_exec_stream(interactive=i % 2 == 0)) as stream:
+                            with closing(guest.accept()[0]) as peer:
+                                peer.settimeout(5)
+                                self.assertEqual(read_payload(peer)[0], 0)
+                                stream.close()
+                                while peer.recv(4096):
+                                    pass
+
+                    def children():
+                        result = set()
+                        for path in Path(f"/proc/{service.pid}/task").glob("*/children"):
+                            try:
+                                result.update(path.read_text().split())
+                            except (FileNotFoundError, ProcessLookupError):
+                                pass
+                        return result
+
+                    deadline = time.monotonic() + 5
+                    while children() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertEqual(children(), set(), "leaked or unreaped worker")
+
+                    # The worker remains blocked on the Guest when the host is stopped.
+                    with closing(self.start_exec_stream(interactive=True)), closing(guest.accept()[0]) as peer:
+                        peer.settimeout(5)
+                        self.assertEqual(read_payload(peer)[0], 0)
+                        active = children()
+                        self.assertEqual(len(active), 1)
+                        service.terminate()
+                        service.wait(timeout=5)
+                        self.assertEqual(service.returncode, 0)
+                        for pid in active:
+                            self.assertFalse(Path(f"/proc/{pid}").exists(), "worker survived host shutdown")
+                finally:
+                    if service.poll() is None:
+                        service.terminate()
+                    service.wait(timeout=5)
 
     @unittest.skipUnless(os.environ.get("VMM_HOST_IO"), "set VMM_HOST_IO to the built Rust worker")
     def test_real_worker_transfers_guest_pty_data_outside_control_loop(self):

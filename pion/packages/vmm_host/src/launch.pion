@@ -182,8 +182,19 @@ fn list_developer(host : Host) -> Result[String, String] {
 }
 
 fn remove_developer(w : World, host : Host, endpoint : Endpoint, id : String) -> Result[String, String] {
-  let _ = stop_developer(w, host, endpoint, id)?
+  let _ = developer_config(host, id)?
   let scope_id = developer_scope(id)
+  let rows = query(host.db, "SELECT b.identity,COALESCE(o.phase,'') FROM boots b LEFT JOIN observations o USING(scope,sandbox) WHERE b.scope=? AND b.sandbox=?", [scope_id, id])?
+  if rows.length() > 0 {
+    if rows[0][1] != "absent" {
+      let _ = typed_dom0(w, endpoint, "Destroy", json::parse(rows[0][0])?)?
+    }
+    let _ = reconcile_after_restart(w, host, endpoint)?
+    let observed = query(host.db, "SELECT phase FROM observations WHERE scope=? AND sandbox=?", [scope_id, id])?
+    if observed.length() != 1 || observed[0][0] != "absent" {
+      return Err("Dom0 has not confirmed the sandbox was destroyed")
+    }
+  }
   let _ = typed_dom0(w, endpoint, "DiscardOverlay", json::JsonValue::JArr([sandbox_key(id), overlay()]))?
   transaction(host.db, fn() {
     let _ = query(host.db, "DELETE FROM boots WHERE scope=? AND sandbox=?", [scope_id, id])?
@@ -214,4 +225,15 @@ fn developer_status(host : Host, id : String) -> Result[String, String] {
     if json::as_str(field(item, "id")?).unwrap_or("") == id { return Ok(json::stringify(item)) }
   }
   Err("Unknown sandbox")
+}
+
+fn remove_volume(w : World, host : Host, endpoint : Endpoint, id : String, volume : String) -> Result[String, String] {
+  if query(host.db, "SELECT name FROM developer_volumes WHERE config=? AND name=?", [id, volume])?.length() != 1 {
+    return Err("Unknown developer volume")
+  }
+  let _ = typed_dom0(w, endpoint, "DiscardVolume", json::JsonValue::JArr([
+    json::JsonValue::JStr(developer_scope(id)), json::JsonValue::JStr(volume),
+  ]))?
+  let _ = query(host.db, "DELETE FROM developer_volumes WHERE config=? AND name=?", [id, volume])?
+  Ok(volume)
 }

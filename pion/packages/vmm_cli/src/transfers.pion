@@ -103,6 +103,9 @@ fn cli_copy(w : World, root : String, args : Array[String]) -> Result[String, St
 }
 
 fn cli_volume(w : World, root : String, args : Array[String]) -> Result[String, String] {
+  if args.length() == 3 && args[0] == "rm" {
+    return vmm_host::call_service(w, root, ["volume-rm", args[1], args[2]])
+  }
   let result = match args.length() {
     4 if args[0] == "export" => local_transfer(w, root, action("volume_export", [
       string_field("sandbox", args[1]), string_field("volume", args[2]),
@@ -111,7 +114,7 @@ fn cli_volume(w : World, root : String, args : Array[String]) -> Result[String, 
       string_field("sandbox", args[1]), string_field("volume", args[2]), string_field("path", args[3]),
       string_field("request", request_key(w)?),
     ]), args[4], true)
-    _ => Err("Usage: volume export ID VOLUME ARCHIVE | volume import ID VOLUME GUEST_PATH ARCHIVE")
+    _ => Err("Usage: volume export ID VOLUME ARCHIVE | volume import ID VOLUME GUEST_PATH ARCHIVE | volume rm ID VOLUME")
   }
   Ok(json::stringify(result?))
 }

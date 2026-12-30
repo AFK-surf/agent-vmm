@@ -3,15 +3,15 @@ import "ioerr"
 import "json"
 import "os"
 
-fn watch_events(w : World, conn : dial::LocalConn, root : String, revision : String) -> Result[String, String] {
+fn watch_events(w : World, conn : Int, root : String, revision : String, forwarded : AtomicInt) -> Result[String, String] {
   if revision != "0" { let _ = positive_number(revision, 9223372036854775807L)? }
   let db = open_db(root + "/vmm.sqlite", true)?
-  let result = read_events(w, conn, db, revision)
+  let result = read_events(w, conn, db, revision, forwarded)
   let _ = unsafe { sqlite3_close(db.handle) }
   result
 }
 
-fn read_events(w : World, conn : dial::LocalConn, db : Database, after : String) -> Result[String, String] {
+fn read_events(w : World, conn : Int, db : Database, after : String, forwarded : AtomicInt) -> Result[String, String] {
   let _ = query(db, "PRAGMA busy_timeout=5000")?
   let mut cursor = after
   while os::terminated_signal(w) == 0 {
@@ -22,11 +22,12 @@ fn read_events(w : World, conn : dial::LocalConn, db : Database, after : String)
         json::field("kind", json::JsonValue::JStr(row[1])),
         json::field("sandbox", json::JsonValue::JStr(row[2])),
       ])
+      forwarded.store(1)
       write_stream_data(w, conn, (json::stringify(event) + "\n").to_bytes())?
       cursor = row[0]
     }
     if rows.length() < 128 {
-      match dial::local_read(w, conn, 1, 250) {
+      match read_socket(conn, 1, 250) {
         Ok(data) if data.length() == 0 => return Ok("")
         Ok(_) => return Err("Unexpected watch stream input")
         Err(e) if ioerr::is_kind(e, ioerr::ErrorKind::TimedOut) => ()
@@ -38,8 +39,8 @@ fn read_events(w : World, conn : dial::LocalConn, db : Database, after : String)
 }
 
 pub fn stream_watch(w : World, root : String, revision : String) -> Result[Unit, String] {
-  let conn = io(dial::local_connect_timeout(w, root + "/vmm.sock", 5000))?
+  let conn = io(dial::unix_connect_timeout(w, root + "/vmm.sock", 5000))?
   let result = receive_output(w, conn, payload("watch", [revision]))
-  dial::local_close(w, conn)
+  close_socket(conn)
   result
 }

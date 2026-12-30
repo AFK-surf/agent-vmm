@@ -2294,6 +2294,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustls",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "vmm-core",
