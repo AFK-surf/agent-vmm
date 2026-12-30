@@ -1,0 +1,25 @@
+import "ioerr"
+
+fn io[T](result : Result[T, ioerr::IoError]) -> Result[T, String] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(error) => Err(error.to_string())
+  }
+}
+
+fn required[T](value : Option[T], error : String) -> Result[T, String] {
+  match value {
+    Some(item) => Ok(item)
+    None => Err(error)
+  }
+}
+
+pub fn str_slice(s : String, start : Int, end : Int) -> String {
+  let b = s.to_bytes()
+  let lo = if start < 0 { 0 } else if start > b.length() { b.length() } else { start }
+  let hi = if end < lo { lo } else if end > b.length() { b.length() } else { end }
+  let n = hi - lo
+  let out = Bytes::new(n)
+  for i in 0..<n { out[i] = b[lo + i] }
+  out.to_string()
+}

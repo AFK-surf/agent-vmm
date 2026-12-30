@@ -1,0 +1,685 @@
+import "json"
+import "os"
+
+fn jstr(s : String) -> json::JsonValue { json::JsonValue::JStr(s) }
+fn jbool(b : Bool) -> json::JsonValue { json::JsonValue::JBool(b) }
+fn jint(n : Int) -> json::JsonValue { json::JsonValue::JInt((n).to_int64()) }
+fn jobj(fields : Array[json::JsonField]) -> json::JsonValue { json::JsonValue::JObj(fields) }
+fn jarr(items : Array[json::JsonValue]) -> json::JsonValue { json::JsonValue::JArr(items) }
+
+fn annotations(read_only : Bool, destructive : Bool) -> json::JsonValue {
+  jobj([
+    json::field("readOnlyHint", jbool(read_only)),
+    json::field("destructiveHint", jbool(destructive)),
+  ])
+}
+
+pub fn mcp_tools_schema(allow_internet : Bool) -> json::JsonValue {
+  let run_props : Array[json::JsonField] = [
+    json::field("image", jobj([json::field("type", jstr("string")), json::field("description", jstr("OCI image reference"))])),
+    json::field("name", jobj([json::field("type", jstr("string")), json::field("description", jstr("Optional instance name"))])),
+    json::field("kind", jobj([
+      json::field("type", jstr("string")),
+      json::field("enum", jarr([jstr("container"), jstr("machine")])),
+      json::field("description", jstr("Instance kind: container (default) or machine")),
+    ])),
+    json::field("command", jobj([
+      json::field("type", jstr("array")),
+      json::field("items", jobj([json::field("type", jstr("string"))])),
+      json::field("description", jstr("Optional command argv for container")),
+    ])),
+    json::field("workdir", jobj([json::field("type", jstr("string"))])),
+    json::field("env", jobj([
+      json::field("type", jstr("object")),
+      json::field("additionalProperties", jobj([json::field("type", jstr("string"))])),
+    ])),
+    json::field("volumes", jobj([
+      json::field("type", jstr("array")),
+      json::field("items", jobj([
+        json::field("type", jstr("object")),
+        json::field("properties", jobj([
+          json::field("name", jobj([json::field("type", jstr("string"))])),
+          json::field("guest_path", jobj([json::field("type", jstr("string"))])),
+          json::field("read_only", jobj([json::field("type", jstr("boolean"))])),
+        ])),
+        json::field("required", jarr([jstr("name"), jstr("guest_path")])),
+        json::field("additionalProperties", jbool(false)),
+      ])),
+      json::field("description", jstr("Named persistent volumes only (no host paths)")),
+    ])),
+    json::field("ports", jobj([
+      json::field("type", jstr("array")),
+      json::field("items", jobj([
+        json::field("type", jstr("object")),
+        json::field("properties", jobj([
+          json::field("host_port", jobj([json::field("type", jstr("integer"))])),
+          json::field("guest_port", jobj([json::field("type", jstr("integer"))])),
+        ])),
+        json::field("required", jarr([jstr("guest_port")])),
+        json::field("additionalProperties", jbool(false)),
+      ])),
+      json::field("description", jstr("Loopback-only (127.0.0.1) port forwards")),
+    ])),
+  ]
+  if allow_internet {
+    run_props.push(json::field("internet", jobj([
+      json::field("type", jstr("boolean")),
+      json::field("default", jbool(false)),
+      json::field("description", jstr("Enable outbound public internet (default false)")),
+    ])))
+  }
+
+  let tool_list = jobj([
+    json::field("name", jstr("vmm_list")),
+    json::field("description", jstr("List reconciled instances, main process exit codes, images, volumes, and bound ports")),
+    json::field("annotations", annotations(true, false)),
+    json::field("inputSchema", jobj([
+      json::field("type", jstr("object")),
+      json::field("properties", jobj([])),
+      json::field("additionalProperties", jbool(false)),
+    ])),
+  ])
+
+  let tool_run = jobj([
+    json::field("name", jstr("vmm_run")),
+    json::field("description", jstr("Create and start a container or machine instance")),
+    json::field("annotations", annotations(false, false)),
+    json::field("inputSchema", jobj([
+      json::field("type", jstr("object")),
+      json::field("properties", jobj(run_props)),
+      json::field("required", jarr([jstr("image")])),
+      json::field("additionalProperties", jbool(false)),
+    ])),
+  ])
+
+  let tool_power = jobj([
+    json::field("name", jstr("vmm_power")),
+    json::field("description", jstr("Reversibly start, stop, or restart an instance while preserving its disk")),
+    json::field("annotations", annotations(false, false)),
+    json::field("inputSchema", jobj([
+      json::field("type", jstr("object")),
+      json::field("properties", jobj([
+        json::field("instance", jobj([json::field("type", jstr("string"))])),
+        json::field("action", jobj([
+          json::field("type", jstr("string")),
+          json::field("enum", jarr([jstr("start"), jstr("stop"), jstr("restart")])),
+        ])),
+      ])),
+      json::field("required", jarr([jstr("instance"), jstr("action")])),
+      json::field("additionalProperties", jbool(false)),
+    ])),
+  ])
+
+  let tool_exec = jobj([
+    json::field("name", jstr("vmm_exec")),
+    json::field("description", jstr("Execute a command inside a running instance via StreamExec")),
+    json::field("annotations", annotations(false, true)),
+    json::field("inputSchema", jobj([
+      json::field("type", jstr("object")),
+      json::field("properties", jobj([
+        json::field("instance", jobj([json::field("type", jstr("string"))])),
+        json::field("argv", jobj([
+          json::field("type", jstr("array")),
+          json::field("items", jobj([json::field("type", jstr("string"))])),
+        ])),
+        json::field("workdir", jobj([json::field("type", jstr("string"))])),
+        json::field("stdin", jobj([json::field("type", jstr("string"))])),
+        json::field("timeout_ms", jobj([json::field("type", jstr("integer"))])),
+      ])),
+      json::field("required", jarr([jstr("instance"), jstr("argv")])),
+      json::field("additionalProperties", jbool(false)),
+    ])),
+  ])
+
+  let tool_logs = jobj([
+    json::field("name", jstr("vmm_logs")),
+    json::field("description", jstr("Read main process logs from an instance via StreamLogs")),
+    json::field("annotations", annotations(true, false)),
+    json::field("inputSchema", jobj([
+      json::field("type", jstr("object")),
+      json::field("properties", jobj([
+        json::field("instance", jobj([json::field("type", jstr("string"))])),
+        json::field("tail_records", jobj([json::field("type", jstr("integer"))])),
+        json::field("after_cursor", jobj([json::field("type", jstr("integer"))])),
+        json::field("since_unix_nanos", jobj([json::field("type", jstr("integer"))])),
+      ])),
+      json::field("required", jarr([jstr("instance")])),
+      json::field("additionalProperties", jbool(false)),
+    ])),
+  ])
+
+  let tool_rm = jobj([
+    json::field("name", jstr("vmm_rm")),
+    json::field("description", jstr("Irreversibly delete a stopped instance (and its disk) or an unattached volume")),
+    json::field("annotations", annotations(false, true)),
+    json::field("inputSchema", jobj([
+      json::field("type", jstr("object")),
+      json::field("properties", jobj([
+        json::field("target", jobj([
+          json::field("type", jstr("string")),
+          json::field("enum", jarr([jstr("instance"), jstr("volume")])),
+        ])),
+        json::field("name", jobj([json::field("type", jstr("string"))])),
+      ])),
+      json::field("required", jarr([jstr("target"), jstr("name")])),
+      json::field("additionalProperties", jbool(false)),
+    ])),
+  ])
+
+  jarr([tool_list, tool_run, tool_power, tool_exec, tool_logs, tool_rm])
+}
+
+fn instance_summary_json(inst : InstanceRecord) -> json::JsonValue {
+  let exit_val = match inst.exit_code {
+    Some(c) => jint(c)
+    None => json::JsonValue::JNull
+  }
+  let ports_arr : Array[json::JsonValue] = []
+  for p in inst.bound_ports {
+    ports_arr.push(jobj([
+      json::field("listen", jstr(p.listen)),
+      json::field("guest_port", jint(p.guest_port)),
+    ]))
+  }
+  jobj([
+    json::field("id", jstr(inst.id)),
+    json::field("name", jstr(inst.name)),
+    json::field("kind", jstr(inst.kind)),
+    json::field("image", jstr(inst.image)),
+    json::field("status", jstr(inst.status)),
+    json::field("exit_code", exit_val),
+    json::field("internet", jbool(inst.internet)),
+    json::field("ports", jarr(ports_arr)),
+  ])
+}
+
+pub fn authorize_mcp_instance(inst : InstanceRecord, allow_internet : Bool) -> Result[Unit, String] {
+  if inst.owner != "mcp" {
+    return Err("Instance '" + inst.name + "' is not owned by MCP")
+  }
+  if inst.internet && !allow_internet {
+    return Err("Instance '" + inst.name + "' has outbound internet enabled, which is prohibited without --allow-internet")
+  }
+  if inst.host_shares.length() > 0 {
+    return Err("Instance '" + inst.name + "' mounts host paths, which is prohibited in MCP mode")
+  }
+  for p in inst.desired_ports {
+    if !p.listen.starts_with("127.0.0.1:") {
+      return Err("Instance '" + inst.name + "' binds non-loopback port '" + p.listen + "', which is prohibited in MCP mode")
+    }
+  }
+  for p in inst.bound_ports {
+    if !p.listen.starts_with("127.0.0.1:") {
+      return Err("Instance '" + inst.name + "' binds non-loopback port '" + p.listen + "', which is prohibited in MCP mode")
+    }
+  }
+  Ok(())
+}
+
+pub fn authorize_mcp_volume(vol : StoredVolume) -> Result[Unit, String] {
+  if vol.owner != "mcp" {
+    return Err("Volume '" + vol.name + "' is not owned by MCP")
+  }
+  Ok(())
+}
+
+fn handle_vmm_list(w : World, endpoint : Endpoint, state_dir : String, allow_internet : Bool) -> Result[json::JsonValue, String] {
+  let state = list_reconciled_state(w, endpoint, state_dir)?
+  let insts : Array[json::JsonValue] = []
+  for inst in state.instances {
+    if authorize_mcp_instance(inst, allow_internet).is_ok() {
+      insts.push(instance_summary_json(inst))
+    }
+  }
+  let imgs : Array[json::JsonValue] = []
+  for img in state.images {
+    imgs.push(jobj([
+      json::field("reference", jstr(img.reference)),
+      json::field("digest", jstr("sha256:" + img.digest_hex)),
+      json::field("physical_bytes", json::JsonValue::JInt((img.physical_bytes).to_int64())),
+    ]))
+  }
+  let vols : Array[json::JsonValue] = []
+  for v in state.volumes {
+    if authorize_mcp_volume(v).is_ok() {
+      vols.push(jobj([
+        json::field("name", jstr(v.name)),
+        json::field("scope_id", jstr(v.scope_id)),
+        json::field("quota_bytes", json::JsonValue::JInt((v.quota_bytes).to_int64())),
+      ]))
+    }
+  }
+  Ok(jobj([
+    json::field("instances", jarr(insts)),
+    json::field("images", jarr(imgs)),
+    json::field("volumes", jarr(vols)),
+  ]))
+}
+
+fn handle_vmm_run(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  registry : String,
+  allow_internet : Bool,
+  args : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  // Enforce physical zero host path and zero bind_host even if a client ignores schema.
+  if json::obj_get(args, "host_path").is_some() || json::obj_get(args, "host_shares").is_some() {
+    return Err("Host path mounts are prohibited in MCP mode")
+  }
+  if json::obj_get(args, "bind_host").is_some() {
+    return Err("Custom bind_host is prohibited in MCP mode; ports bind to 127.0.0.1 only")
+  }
+
+  let requested_internet = match json::obj_get(args, "internet") {
+    Some(v) => required(json::as_bool(v), "internet must be a boolean")?
+    None => false
+  }
+  if requested_internet && !allow_internet {
+    return Err("Outbound internet access is disabled by host (start with 'vmm mcp --allow-internet' to enable)")
+  }
+  let internet = allow_internet && requested_internet
+
+  let image = json_text(args, "image")?
+  let name = match json::obj_get(args, "name") {
+    Some(v) => json::as_str(v).unwrap_or("")
+    None => ""
+  }
+  let kind = match json::obj_get(args, "kind") {
+    Some(v) => json::as_str(v).unwrap_or("container")
+    None => "container"
+  }
+  let command : Option[Array[String]] = match json::obj_get(args, "command") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        let out : Array[String] = []
+        for item in arr { out.push(required(json::as_str(item), "command items must be strings")?) }
+        Some(out)
+      }
+      None => return Err("command must be an array of strings")
+    }
+    None => None
+  }
+  let workdir : Option[String] = match json::obj_get(args, "workdir") {
+    Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+    _ => None
+  }
+
+  let env : Array[(String, String)] = []
+  match json::obj_get(args, "env") {
+    Some(json::JsonValue::JObj(fields)) => {
+      for f in fields {
+        let jval = required(json::as_str(f.value), "env values must be strings")?
+        env.push((f.key, jval))
+      }
+    }
+    Some(json::JsonValue::JNull) | None => ()
+    _ => return Err("env must be an object mapping strings to strings")
+  }
+
+  let mounts : Array[VolumeMountSpec] = []
+  match json::obj_get(args, "volumes") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          if json::obj_get(item, "host_path").is_some() {
+            return Err("Host path mounts are prohibited in MCP mode")
+          }
+          let vname = json_text(item, "name")?
+          if vname.starts_with("/") || vname.contains("..") {
+            return Err("Volume name must be a named volume, not a host path: " + vname)
+          }
+          let gp = json_text(item, "guest_path")?
+          let ro = json::as_bool(json::obj_get(item, "read_only").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+          mounts.push(VolumeMountSpec::{ volume_id: vname, guest_path: gp, read_only: ro })
+        }
+      }
+      None => return Err("volumes must be an array")
+    }
+    None => ()
+  }
+
+  let ports : Array[PortForward] = []
+  match json::obj_get(args, "ports") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          if json::obj_get(item, "bind_host").is_some() || json::obj_get(item, "listen").is_some() {
+            return Err("Custom bind_host/listen is prohibited in MCP mode; 127.0.0.1 is enforced")
+          }
+          let gp = required(json::as_int(json_field(item, "guest_port")?), "guest_port must be an integer")?.to_int()
+          let hp = match json::obj_get(item, "host_port") {
+            Some(hv) => required(json::as_int(hv), "host_port must be an integer")?.to_int()
+            None => 0
+          }
+          if hp < 0 || hp > 65535 || gp <= 0 || gp > 65535 {
+            return Err("Port out of range")
+          }
+          ports.push(PortForward::{ listen: "127.0.0.1:" + hp.to_string(), guest_port: gp })
+        }
+      }
+      None => return Err("ports must be an array")
+    }
+    None => ()
+  }
+
+  let spec = RunSpec::{
+    name,
+    image,
+    kind,
+    internet,
+    offline_pull: !internet,
+    env,
+    entrypoint: None,
+    command,
+    workdir,
+    user: None,
+    mounts,
+    host_shares: [],
+    ports,
+    registry_override: registry,
+    owner: "mcp",
+  }
+  let inst = create_and_run_instance(w, endpoint, state_dir, spec)?
+  Ok(instance_summary_json(inst))
+}
+
+fn handle_vmm_power(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  allow_internet : Bool,
+  args : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let target = json_text(args, "instance")?
+  let action = json_text(args, "action")?
+  let inst = power_instance_checked(w, endpoint, state_dir, target, action, fn(record) {
+    authorize_mcp_instance(record, allow_internet)
+  })?
+  Ok(instance_summary_json(inst))
+}
+
+fn concat_chunks(chunks : Array[Bytes]) -> String {
+  let mut total = 0
+  for c in chunks { total = total + c.length() }
+  let out = Bytes::new(total)
+  let mut off = 0
+  for c in chunks {
+    for i in 0..<c.length() { out[off + i] = c[i] }
+    off = off + c.length()
+  }
+  out.to_string()
+}
+
+fn handle_vmm_exec(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  allow_internet : Bool,
+  args : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let target = json_text(args, "instance")?
+  let argv_val = required(json::as_arr(json_field(args, "argv")?), "argv must be an array")?
+  if argv_val.length() == 0 { return Err("argv must be non-empty") }
+  let argv : Array[String] = []
+  for item in argv_val { argv.push(required(json::as_str(item), "argv elements must be strings")?) }
+  let workdir : Option[String] = match json::obj_get(args, "workdir") {
+    Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+    _ => None
+  }
+  let stdin_str = match json::obj_get(args, "stdin") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  let timeout_ms = match json::obj_get(args, "timeout_ms") {
+    Some(v) => json::as_int(v).unwrap_or(30000L)
+    None => 30000L
+  }
+
+  let state = list_reconciled_state(w, endpoint, state_dir)?
+  let idx = required(find_instance_index(state, target), "Unknown instance: " + target)?
+  let inst = state.instances[idx]
+  authorize_mcp_instance(inst, allow_internet)?
+  if inst.status != "running" && inst.status != "quiesced" {
+    return Err("Instance '" + inst.name + "' is not running")
+  }
+  let stdout_chunks : Array[Bytes] = []
+  let stderr_chunks : Array[Bytes] = []
+  let stdin_bytes = stdin_str.to_bytes()
+  let opts = ExecOptions::{
+    command: ExecCommand::{ argv, env: [], workdir, user: None },
+    stdin: stdin_bytes.length() > 0,
+    tty_rows: 0,
+    tty_cols: 0,
+    use_tty: false,
+    timeout_ms,
+    max_output_bytes: 1048576L,
+  }
+  let res = stream_exec(w, endpoint, inst.boot, opts, stdin_bytes, false, ExecSink::Collect(stdout_chunks, stderr_chunks))?
+  Ok(jobj([
+    json::field("exit_code", jint(res.exit.code)),
+    json::field("timed_out", jbool(res.timed_out)),
+    json::field("stdout_truncated", jbool(res.stdout_truncated)),
+    json::field("stderr_truncated", jbool(res.stderr_truncated)),
+    json::field("oom_killed", jbool(res.oom_killed)),
+    json::field("stdout", jstr(concat_chunks(stdout_chunks))),
+    json::field("stderr", jstr(concat_chunks(stderr_chunks))),
+  ]))
+}
+
+fn handle_vmm_logs(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  allow_internet : Bool,
+  args : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let target = json_text(args, "instance")?
+  let tail_records = match json::obj_get(args, "tail_records") {
+    Some(v) => json::as_int(v).unwrap_or(100L)
+    None => 100L
+  }
+  let after_cursor : Option[Int64] = match json::obj_get(args, "after_cursor") {
+    Some(v) => json::as_int(v)
+    None => None
+  }
+  let since_unix_nanos : Option[Int64] = match json::obj_get(args, "since_unix_nanos") {
+    Some(v) => json::as_int(v)
+    None => None
+  }
+  let state = load_state(w, state_dir)?
+  let idx = required(find_instance_index(state, target), "Unknown instance: " + target)?
+  let inst = state.instances[idx]
+  authorize_mcp_instance(inst, allow_internet)?
+  let records : Array[json::JsonValue] = []
+  let mut dropped_total = 0L
+  let opts = LogsOptions::{ after_cursor, since_unix_nanos, tail_records, follow: false }
+  let end = stream_logs(w, endpoint, inst.boot, opts, fn(rec) {
+    let dropped = rec.dropped_records.to_int64()
+    dropped_total = dropped_total + dropped
+    records.push(jobj([
+      json::field("cursor", json::JsonValue::JInt(rec.cursor.to_int64())),
+      json::field("stream", jstr(if rec.is_stderr { "stderr" } else { "stdout" })),
+      json::field("text", jstr(rec.data.to_string())),
+      json::field("dropped_records", json::JsonValue::JInt(dropped)),
+    ]))
+    Ok(())
+  })?
+  Ok(jobj([
+    json::field("records", jarr(records)),
+    json::field("dropped_records", json::JsonValue::JInt(dropped_total)),
+    json::field("next_cursor", json::JsonValue::JInt(end.next_cursor.to_int64())),
+    json::field("ended", jbool(end.ended)),
+  ]))
+}
+
+fn handle_vmm_rm(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  allow_internet : Bool,
+  args : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let target = json_text(args, "target")?
+  let name = json_text(args, "name")?
+  match target {
+    "instance" => {
+      let id = remove_existing_instance_checked(w, endpoint, state_dir, name, false, fn(record) {
+        authorize_mcp_instance(record, allow_internet)
+      })?
+      Ok(jobj([json::field("removed_instance", jstr(id))]))
+    }
+    "volume" => {
+      let vname = remove_existing_volume_checked(w, endpoint, state_dir, name, fn(vol) {
+        authorize_mcp_volume(vol)
+      })?
+      Ok(jobj([json::field("removed_volume", jstr(vname))]))
+    }
+    _ => Err("Invalid target: expected 'instance' or 'volume'")
+  }
+}
+
+fn rpc_result(id : json::JsonValue, result : json::JsonValue) -> String {
+  json::stringify(jobj([
+    json::field("jsonrpc", jstr("2.0")),
+    json::field("id", id),
+    json::field("result", result),
+  ]))
+}
+
+fn rpc_error(id : json::JsonValue, code : Int, message : String) -> String {
+  json::stringify(jobj([
+    json::field("jsonrpc", jstr("2.0")),
+    json::field("id", id),
+    json::field("error", jobj([
+      json::field("code", jint(code)),
+      json::field("message", jstr(message)),
+    ])),
+  ]))
+}
+
+fn tool_ok(id : json::JsonValue, data : json::JsonValue) -> String {
+  rpc_result(id, jobj([
+    json::field("content", jarr([jobj([
+      json::field("type", jstr("text")),
+      json::field("text", jstr(json::stringify(data))),
+    ])])),
+    json::field("isError", jbool(false)),
+  ]))
+}
+
+fn tool_err(id : json::JsonValue, msg : String) -> String {
+  rpc_result(id, jobj([
+    json::field("content", jarr([jobj([
+      json::field("type", jstr("text")),
+      json::field("text", jstr(msg)),
+    ])])),
+    json::field("isError", jbool(true)),
+  ]))
+}
+
+pub fn mcp_handle_line(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  registry : String,
+  allow_internet : Bool,
+  line : String,
+) -> Option[String] {
+  let trimmed = line.trim()
+  if trimmed == "" { return None }
+  let msg = match json::parse(trimmed) {
+    Ok(v) => v
+    Err(e) => return Some(rpc_error(json::JsonValue::JNull, -32700, "Parse error: " + e))
+  }
+  let id_opt = json::obj_get(msg, "id")
+  let method = match json::obj_get(msg, "method") {
+    Some(v) => json::as_str(v).unwrap_or("")
+    None => ""
+  }
+  // Notifications without an id do not receive responses.
+  let id = match id_opt {
+    Some(v) => v
+    None => return None
+  }
+  match method {
+    "initialize" => Some(rpc_result(id, jobj([
+      json::field("protocolVersion", jstr("2024-11-05")),
+      json::field("capabilities", jobj([json::field("tools", jobj([]))])),
+      json::field("serverInfo", jobj([
+        json::field("name", jstr("vmm-mcp")),
+        json::field("version", jstr("0.1.0")),
+      ])),
+    ])))
+    "ping" => Some(rpc_result(id, jobj([])))
+    "tools/list" => Some(rpc_result(id, jobj([
+      json::field("tools", mcp_tools_schema(allow_internet)),
+    ])))
+    "tools/call" => {
+      let params = match json::obj_get(msg, "params") {
+        Some(p) => p
+        None => return Some(rpc_error(id, -32602, "Missing params"))
+      }
+      let tool_name = match json::obj_get(params, "name") {
+        Some(v) => json::as_str(v).unwrap_or("")
+        None => ""
+      }
+      let args = json::obj_get(params, "arguments").unwrap_or(jobj([]))
+      let res : Result[json::JsonValue, String] = match tool_name {
+        "vmm_list" => handle_vmm_list(w, endpoint, state_dir, allow_internet)
+        "vmm_run" => handle_vmm_run(w, endpoint, state_dir, registry, allow_internet, args)
+        "vmm_power" => handle_vmm_power(w, endpoint, state_dir, allow_internet, args)
+        "vmm_exec" => handle_vmm_exec(w, endpoint, state_dir, allow_internet, args)
+        "vmm_logs" => handle_vmm_logs(w, endpoint, state_dir, allow_internet, args)
+        "vmm_rm" => handle_vmm_rm(w, endpoint, state_dir, allow_internet, args)
+        _ => return Some(rpc_error(id, -32601, "Unknown tool: " + tool_name))
+      }
+      match res {
+        Ok(data) => Some(tool_ok(id, data))
+        Err(err) => Some(tool_err(id, err))
+      }
+    }
+    _ => Some(rpc_error(id, -32601, "Method not found: " + method))
+  }
+}
+
+pub fn mcp_serve(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  registry : String,
+  allow_internet : Bool,
+) -> Result[Int, String] {
+  let mut buf = ""
+  while os::terminated_signal(w) == 0 {
+    match os::stdin_read(w, 65536) {
+      Ok(Some(chunk)) => {
+        buf = buf + chunk.to_string()
+        while true {
+          let nl = find_char(buf, "\n")
+          if nl < 0 { break }
+          let line = str_slice(buf, 0, nl)
+          buf = str_slice(buf, nl + 1, buf.length())
+          match mcp_handle_line(w, endpoint, state_dir, registry, allow_internet, line) {
+            Some(reply) => {
+              let _ = os::stdout_write_str(w, reply + "\n")
+            }
+            None => ()
+          }
+        }
+      }
+      Ok(None) => {
+        if buf.trim() != "" {
+          match mcp_handle_line(w, endpoint, state_dir, registry, allow_internet, buf) {
+            Some(reply) => { let _ = os::stdout_write_str(w, reply + "\n") }
+            None => ()
+          }
+        }
+        break
+      }
+      Err(e) => return Err("MCP stdin read error: " + e.to_string())
+    }
+  }
+  Ok(0)
+}

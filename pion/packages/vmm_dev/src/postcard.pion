@@ -1,0 +1,298 @@
+// Guest v2 Postcard frame encoder/decoder matching crates/vmm-guest-proto.
+
+pub let MAX_GUEST_FRAME : Int = 1048576
+pub let MAX_GUEST_CHUNK : Int = 65536
+
+pub enum GuestSignal {
+  Term
+  Kill
+  IntSig
+  Hup
+  Quit
+  Usr1
+  Usr2
+}
+
+pub struct ExecExit {
+  pub code : Int
+  pub signal : Option[Int]
+}
+
+pub struct ExecResult {
+  pub exit : ExecExit
+  pub timed_out : Bool
+  pub stdout_truncated : Bool
+  pub stderr_truncated : Bool
+  pub oom_killed : Bool
+  pub memory_peak_bytes : Option[UInt64]
+}
+
+pub struct LogRecord {
+  pub cursor : UInt64
+  pub timestamp_unix_nanos : Int64
+  pub is_stderr : Bool
+  pub data : Bytes
+  pub dropped_records : UInt64
+}
+
+pub struct LogsEnd {
+  pub next_cursor : UInt64
+  pub ended : Bool
+}
+
+pub struct RpcError {
+  pub code : Int
+  pub message : String
+}
+
+pub enum GuestReply {
+  Exec(ExecResult)
+  Logs(LogsEnd)
+}
+
+pub enum ServerFrame {
+  Stdout(Bytes)
+  Stderr(Bytes)
+  Data(Bytes)
+  Log(LogRecord)
+  Keepalive
+  DoneOk(GuestReply)
+  DoneErr(RpcError)
+}
+
+fn push_varint(buf : Array[Byte], v : UInt64) -> Unit {
+  let mut x = v
+  while true {
+    let low = (x & 0x7fUL).to_int64().to_int()
+    x = x >> 7UL
+    if x == 0UL {
+      buf.push(low.to_byte())
+      return
+    }
+    buf.push((low | 0x80).to_byte())
+  }
+}
+
+fn to_bytes_array(arr : Array[Byte]) -> Bytes {
+  let out = Bytes::new(arr.length())
+  for i in 0..<arr.length() { out[i] = arr[i] }
+  out
+}
+
+pub fn encode_client_data(data : Bytes) -> Result[Bytes, String] {
+  if data.length() > MAX_GUEST_CHUNK { return Err("Exec data chunk exceeds 64 KiB") }
+  let buf : Array[Byte] = []
+  push_varint(buf, 1UL)
+  push_varint(buf, data.length().to_int64().to_uint64())
+  for i in 0..<data.length() { buf.push(data[i]) }
+  Ok(to_bytes_array(buf))
+}
+
+pub fn encode_client_end() -> Bytes {
+  let out = Bytes::new(1)
+  out[0] = 2.to_byte()
+  out
+}
+
+pub fn encode_client_signal(sig : GuestSignal) -> Bytes {
+  let idx = match sig {
+    GuestSignal::Term => 0UL
+    GuestSignal::Kill => 1UL
+    GuestSignal::IntSig => 2UL
+    GuestSignal::Hup => 3UL
+    GuestSignal::Quit => 4UL
+    GuestSignal::Usr1 => 5UL
+    GuestSignal::Usr2 => 6UL
+  }
+  let buf : Array[Byte] = []
+  push_varint(buf, 3UL)
+  push_varint(buf, idx)
+  to_bytes_array(buf)
+}
+
+pub fn encode_client_resize(rows : Int, cols : Int) -> Result[Bytes, String] {
+  if rows < 0 || rows > 65535 || cols < 0 || cols > 65535 {
+    return Err("Invalid TTY dimensions")
+  }
+  let buf : Array[Byte] = []
+  push_varint(buf, 4UL)
+  push_varint(buf, rows.to_int64().to_uint64())
+  push_varint(buf, cols.to_int64().to_uint64())
+  Ok(to_bytes_array(buf))
+}
+
+struct Reader {
+  data : Bytes
+  mut pos : Int
+}
+
+fn read_u8(r : Reader) -> Result[Int, String] {
+  if r.pos >= r.data.length() { return Err("Unexpected end of Postcard frame") }
+  let b = r.data[r.pos].to_int()
+  r.pos = r.pos + 1
+  Ok(b)
+}
+
+fn read_bool(r : Reader) -> Result[Bool, String] {
+  match read_u8(r)? {
+    0 => Ok(false)
+    1 => Ok(true)
+    _ => Err("Invalid Postcard bool")
+  }
+}
+
+fn read_varint(r : Reader) -> Result[UInt64, String] {
+  let mut result : UInt64 = 0UL
+  let mut shift : UInt64 = 0UL
+  while shift < 64UL {
+    let b = read_u8(r)?
+    if shift == 63UL && b > 1 { return Err("Postcard varint overflow") }
+    let part = (b & 0x7f).to_int64().to_uint64()
+    result = result | (part << shift)
+    if (b & 0x80) == 0 { return Ok(result) }
+    shift = shift + 7UL
+  }
+  Err("Postcard varint overflow")
+}
+
+fn unzigzag_i64(u : UInt64) -> Int64 {
+  let half = (u >> 1UL).to_int64()
+  if (u & 1UL) == 0UL { half } else { -half - 1L }
+}
+
+fn read_i64(r : Reader) -> Result[Int64, String] {
+  Ok(unzigzag_i64(read_varint(r)?))
+}
+
+fn read_i32(r : Reader) -> Result[Int, String] {
+  let v = unzigzag_i64(read_varint(r)?)
+  if v < -2147483648L || v > 2147483647L {
+    return Err("Postcard i32 out of range")
+  }
+  Ok(v.to_int())
+}
+
+fn read_bytes(r : Reader) -> Result[Bytes, String] {
+  let raw_n = read_varint(r)?
+  if raw_n > MAX_GUEST_FRAME.to_int64().to_uint64() {
+    return Err("Postcard byte slice exceeds frame limit")
+  }
+  let n = raw_n.to_int64().to_int()
+  if n < 0 || r.pos + n > r.data.length() { return Err("Invalid Postcard byte slice length") }
+  let out = Bytes::new(n)
+  for i in 0..<n { out[i] = r.data[r.pos + i] }
+  r.pos = r.pos + n
+  Ok(out)
+}
+
+fn read_string(r : Reader) -> Result[String, String] {
+  Ok(read_bytes(r)?.to_string())
+}
+
+fn read_opt_i32(r : Reader) -> Result[Option[Int], String] {
+  match read_u8(r)? {
+    0 => Ok(None)
+    1 => Ok(Some(read_i32(r)?))
+    _ => Err("Invalid Postcard Option<i32>")
+  }
+}
+
+fn read_opt_u64(r : Reader) -> Result[Option[UInt64], String] {
+  match read_u8(r)? {
+    0 => Ok(None)
+    1 => Ok(Some(read_varint(r)?))
+    _ => Err("Invalid Postcard Option<u64>")
+  }
+}
+
+fn decode_exec_result(r : Reader) -> Result[ExecResult, String] {
+  let code = read_i32(r)?
+  let signal = read_opt_i32(r)?
+  let timed_out = read_bool(r)?
+  let stdout_truncated = read_bool(r)?
+  let stderr_truncated = read_bool(r)?
+  let oom_killed = read_bool(r)?
+  let memory_peak_bytes = read_opt_u64(r)?
+  Ok(ExecResult::{
+    exit: ExecExit::{ code, signal },
+    timed_out,
+    stdout_truncated,
+    stderr_truncated,
+    oom_killed,
+    memory_peak_bytes,
+  })
+}
+
+fn decode_logs_end(r : Reader) -> Result[LogsEnd, String] {
+  let next_cursor = read_varint(r)?
+  let ended = read_bool(r)?
+  Ok(LogsEnd::{ next_cursor, ended })
+}
+
+pub fn decode_server_frame(body : Bytes) -> Result[ServerFrame, String] {
+  let r = Reader::{ data: body, pos: 0 }
+  let tag = read_varint(r)?
+  let frame = match tag {
+    0UL => ServerFrame::Stdout(read_bytes(r)?)
+    1UL => ServerFrame::Stderr(read_bytes(r)?)
+    2UL => ServerFrame::Data(read_bytes(r)?)
+    3UL => {
+      let cursor = read_varint(r)?
+      let ts = read_i64(r)?
+      let stream = read_varint(r)?
+      if stream > 1UL { return Err("Invalid LogStream variant") }
+      let data = read_bytes(r)?
+      let dropped = read_varint(r)?
+      ServerFrame::Log(LogRecord::{
+        cursor,
+        timestamp_unix_nanos: ts,
+        is_stderr: stream == 1UL,
+        data,
+        dropped_records: dropped,
+      })
+    }
+    4UL => ServerFrame::Keepalive
+    5UL => {
+      let res_tag = read_u8(r)?
+      if res_tag == 0 {
+        let reply_tag = read_varint(r)?
+        if reply_tag == 2UL {
+          ServerFrame::DoneOk(GuestReply::Exec(decode_exec_result(r)?))
+        } else if reply_tag == 14UL {
+          ServerFrame::DoneOk(GuestReply::Logs(decode_logs_end(r)?))
+        } else {
+          return Err("Unsupported Guest Reply variant: " + reply_tag.to_int64().to_string())
+        }
+      } else if res_tag == 1 {
+        let code_u = read_varint(r)?
+        if code_u > 11UL { return Err("Invalid RpcError code") }
+        let message = read_string(r)?
+        ServerFrame::DoneErr(RpcError::{ code: code_u.to_int64().to_int(), message })
+      } else {
+        return Err("Invalid Postcard Result tag")
+      }
+    }
+    _ => return Err("Unknown ServerFrame tag")
+  }
+  if r.pos != r.data.length() {
+    return Err("Trailing bytes in Postcard ServerFrame")
+  }
+  Ok(frame)
+}
+
+pub fn error_code_name(code : Int) -> String {
+  match code {
+    0 => "Unauthenticated"
+    1 => "UnsupportedVersion"
+    2 => "InvalidArgument"
+    3 => "NotFound"
+    4 => "AlreadyExists"
+    5 => "PathEscape"
+    6 => "PermissionDenied"
+    7 => "FailedPrecondition"
+    8 => "Unavailable"
+    9 => "ResourceExhausted"
+    10 => "DeadlineExceeded"
+    _ => "Internal"
+  }
+}

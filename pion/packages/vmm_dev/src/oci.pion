@@ -1,0 +1,566 @@
+import "fetch"
+import "fs"
+import "json"
+import "rand"
+
+pub struct ImageRef {
+  pub canonical : String
+  pub registry : String
+  pub repository : String
+  pub reference : String
+}
+
+pub struct ImageConfigDefaults {
+  pub entrypoint : Array[String]
+  pub cmd : Array[String]
+  pub env : Array[String]
+  pub workdir : String
+  pub user : String
+}
+
+pub struct PulledImageFile {
+  pub reference : String
+  pub manifest_digest_hex : String
+  pub manifest_digest : Array[Int]
+  pub temp_dir : String
+  pub tar_path : String
+  pub tar_size : Int64
+  pub defaults : ImageConfigDefaults
+}
+
+fn find_char(s : String, target : String) -> Int {
+  let b = s.to_bytes()
+  let t = target.to_bytes()[0]
+  for i in 0..<b.length() {
+    if b[i] == t { return i }
+  }
+  -1
+}
+
+fn rfind_char(s : String, target : String) -> Int {
+  let b = s.to_bytes()
+  let t = target.to_bytes()[0]
+  let mut idx = -1
+  for i in 0..<b.length() {
+    if b[i] == t { idx = i }
+  }
+  idx
+}
+
+pub fn parse_image_ref(raw : String) -> Result[ImageRef, String] {
+  let s = raw.trim()
+  if s == "" { return Err("Image reference cannot be empty") }
+
+  let at = find_char(s, "@")
+  let (before_at, digest_ref) = if at >= 0 {
+    (str_slice(s, 0, at), Some(str_slice(s, at + 1, s.length())))
+  } else {
+    (s, None)
+  }
+
+  let slash = find_char(before_at, "/")
+  let (registry, repo_and_tag) = if slash < 0 {
+    ("registry-1.docker.io", "library/" + before_at)
+  } else {
+    let first = str_slice(before_at, 0, slash)
+    let rest = str_slice(before_at, slash + 1, before_at.length())
+    if first.contains(".") || first.contains(":") || first == "localhost" {
+      let reg = if first == "docker.io" || first == "index.docker.io" {
+        "registry-1.docker.io"
+      } else {
+        first
+      }
+      let repo = if reg == "registry-1.docker.io" && !rest.contains("/") {
+        "library/" + rest
+      } else {
+        rest
+      }
+      (reg, repo)
+    } else {
+      ("registry-1.docker.io", before_at)
+    }
+  }
+
+  let colon = rfind_char(repo_and_tag, ":")
+  let last_slash = rfind_char(repo_and_tag, "/")
+  let (repository, reference) = match digest_ref {
+    Some(dig) => {
+      // Strip optional :tag from repo:tag@sha256:... so repository path is clean.
+      let repo_clean = if colon > last_slash { str_slice(repo_and_tag, 0, colon) } else { repo_and_tag }
+      (repo_clean, dig)
+    }
+    None => {
+      if colon > last_slash {
+        (str_slice(repo_and_tag, 0, colon), str_slice(repo_and_tag, colon + 1, repo_and_tag.length()))
+      } else {
+        (repo_and_tag, "latest")
+      }
+    }
+  }
+
+  if repository == "" || reference == "" {
+    return Err("Invalid image reference: " + raw)
+  }
+  let canonical = if digest_ref.is_some() {
+    registry + "/" + repository + "@" + reference
+  } else {
+    registry + "/" + repository + ":" + reference
+  }
+  Ok(ImageRef::{ canonical, registry, repository, reference })
+}
+
+fn registry_base_url(registry : String, override_url : String) -> String {
+  if override_url != "" {
+    if override_url.ends_with("/") { str_slice(override_url, 0, override_url.length() - 1) } else { override_url }
+  } else if registry.starts_with("http://") || registry.starts_with("https://") {
+    registry
+  } else if registry.starts_with("localhost") || registry.starts_with("127.0.0.1") {
+    "http://" + registry
+  } else {
+    "https://" + registry
+  }
+}
+
+fn parse_bearer_param(header : String, key : String) -> Option[String] {
+  let needle = key + "=\""
+  let hb = header.to_bytes()
+  let nb = needle.to_bytes()
+  if nb.length() > hb.length() { return None }
+  for i in 0..<(hb.length() - nb.length() + 1) {
+    let mut matched = true
+    for j in 0..<nb.length() {
+      if hb[i + j] != nb[j] {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      let start = i + nb.length()
+      let mut end = start
+      while end < hb.length() && hb[end] != 34.to_byte() { end = end + 1 }
+      return Some(str_slice(header, start, end))
+    }
+  }
+  None
+}
+
+fn make_request(url : String, accept : String, token : Option[String]) -> Result[fetch::Request, String] {
+  let req = fetch::request("GET", url)
+  if url.starts_with("http://") { fetch::allow_http(req) }
+  fetch::follow_redirects(req, 5)
+  if accept != "" {
+    match fetch::set_header(req, "Accept", accept) {
+      Ok(_) => ()
+      Err(e) => return Err(e.to_string())
+    }
+  }
+  match token {
+    Some(tok) => match fetch::set_bearer(req, tok) {
+      Ok(_) => ()
+      Err(e) => return Err(e.to_string())
+    }
+    None => ()
+  }
+  Ok(req)
+}
+
+fn fetch_with_auth(w : World, url : String, accept : String, token : Option[String]) -> Result[fetch::Response, String] {
+  let req = make_request(url, accept, token)?
+  match fetch::send(w, req) {
+    Ok(resp) => Ok(resp)
+    Err(e) => Err("HTTP request failed for " + url + ": " + e.to_string())
+  }
+}
+
+fn acquire_bearer_token(w : World, www_auth : String) -> Result[String, String] {
+  let realm = required(parse_bearer_param(www_auth, "realm"), "Missing Bearer realm in WWW-Authenticate")?
+  let mut url = realm
+  let mut sep = if url.contains("?") { "&" } else { "?" }
+  match parse_bearer_param(www_auth, "service") {
+    Some(svc) => {
+      url = url + sep + "service=" + svc
+      sep = "&"
+    }
+    None => ()
+  }
+  match parse_bearer_param(www_auth, "scope") {
+    Some(sc) => { url = url + sep + "scope=" + sc }
+    None => ()
+  }
+  let resp = fetch_with_auth(w, url, "application/json", None)?
+  if resp.status < 200 || resp.status >= 300 {
+    return Err("Registry auth failed with HTTP " + resp.status.to_string())
+  }
+  let parsed = json::parse(fetch::text(resp))?
+  match json::obj_get(parsed, "token") {
+    Some(v) => required(json::as_str(v), "Invalid auth token")
+    None => match json::obj_get(parsed, "access_token") {
+      Some(v) => required(json::as_str(v), "Invalid access_token")
+      None => Err("Registry auth response missing token")
+    }
+  }
+}
+
+fn registry_get(w : World, url : String, accept : String, token_box : Array[String]) -> Result[fetch::Response, String] {
+  let current = if token_box.length() > 0 { Some(token_box[0]) } else { None }
+  let resp = fetch_with_auth(w, url, accept, current)?
+  if resp.status == 401 {
+    let www = required(fetch::header(resp, "www-authenticate"), "Registry returned 401 without WWW-Authenticate")?
+    let tok = acquire_bearer_token(w, www)?
+    if token_box.length() == 0 { token_box.push(tok) } else { token_box[0] = tok }
+    let retry = fetch_with_auth(w, url, accept, Some(tok))?
+    if retry.status < 200 || retry.status >= 300 {
+      return Err("Registry GET " + url + " failed with HTTP " + retry.status.to_string())
+    }
+    return Ok(retry)
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err("Registry GET " + url + " failed with HTTP " + resp.status.to_string())
+  }
+  Ok(resp)
+}
+
+// Streams a blob directly to disk with incremental SHA-256 (bypasses 64 MiB in-memory response limit).
+fn stream_blob_to_file(
+  w : World,
+  url : String,
+  dest_path : String,
+  expected_digest : String,
+  token_box : Array[String],
+) -> Result[(String, Int64), String] {
+  if !expected_digest.starts_with("sha256:") {
+    return Err("Unsupported digest algorithm for blob: " + expected_digest)
+  }
+  let want = str_slice(expected_digest, 7, expected_digest.length())
+  let mut attempt = 0
+  while attempt < 2 {
+    attempt = attempt + 1
+    let current = if token_box.length() > 0 { Some(token_box[0]) } else { None }
+    let req = make_request(url, "", current)?
+    let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, truncate: true, mode: 0x180 }
+    let f = io(fs::open(w, dest_path, opts))?
+    let hasher = sha256_new()
+    let mut written = 0L
+    let resp_res = fetch::send_stream(w, req, fn(chunk) {
+      sha256_update(hasher, chunk)
+      written = written + chunk.length().to_int64()
+      io(fs::write_all(w, f, chunk))
+    })
+    let _ = fs::close(w, f)
+    match resp_res {
+      Ok(resp) if resp.status == 401 && attempt == 1 => {
+        let www = required(fetch::header(resp, "www-authenticate"), "Registry returned 401 without WWW-Authenticate")?
+        let tok = acquire_bearer_token(w, www)?
+        if token_box.length() == 0 { token_box.push(tok) } else { token_box[0] = tok }
+      }
+      Ok(resp) if resp.status >= 200 && resp.status < 300 => {
+        let got = sha256_finalize_hex(hasher)
+        if got != want {
+          return Err("SHA-256 mismatch for blob: expected " + want + ", got " + got)
+        }
+        return Ok((got, written))
+      }
+      Ok(resp) => return Err("Registry blob GET " + url + " failed with HTTP " + resp.status.to_string())
+      Err(e) => return Err("Streaming download failed for " + url + ": " + e.to_string())
+    }
+  }
+  Err("Registry blob download failed after auth retry")
+}
+
+fn verify_sha256_digest(expected : String, body : Bytes, label : String) -> Result[String, String] {
+  if !expected.starts_with("sha256:") {
+    return Err("Unsupported digest algorithm for " + label + ": " + expected)
+  }
+  let want = str_slice(expected, 7, expected.length())
+  let got = sha256_hex(body)
+  if got != want {
+    return Err("SHA-256 mismatch for " + label + ": expected " + want + ", got " + got)
+  }
+  Ok(got)
+}
+
+fn select_arm64_manifest(manifests : Array[json::JsonValue]) -> Result[(String, String), String] {
+  for entry in manifests {
+    match json::obj_get(entry, "platform") {
+      Some(plat) => {
+        let os_name = json::as_str(json::obj_get(plat, "os").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+        let arch = json::as_str(json::obj_get(plat, "architecture").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+        if os_name == "linux" && arch == "arm64" {
+          let dig = json_text(entry, "digest")?
+          let mt = json::as_str(json::obj_get(entry, "mediaType").unwrap_or(json::JsonValue::JNull)).unwrap_or("application/vnd.oci.image.manifest.v1+json")
+          return Ok((dig, mt))
+        }
+      }
+      None => ()
+    }
+  }
+  Err("No linux/arm64 manifest found in image index")
+}
+
+fn json_str_list(obj : json::JsonValue, key : String) -> Array[String] {
+  let out : Array[String] = []
+  match json::obj_get(obj, key) {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          match json::as_str(item) {
+            Some(s) => out.push(s)
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  out
+}
+
+fn parse_config_defaults(config_bytes : Bytes) -> ImageConfigDefaults {
+  let empty = ImageConfigDefaults::{ entrypoint: [], cmd: [], env: [], workdir: "", user: "" }
+  let parsed = match json::parse(config_bytes.to_string()) {
+    Ok(v) => v
+    Err(_) => return empty
+  }
+  let cfg = match json::obj_get(parsed, "config") {
+    Some(v) => v
+    None => return empty
+  }
+  ImageConfigDefaults::{
+    entrypoint: json_str_list(cfg, "Entrypoint"),
+    cmd: json_str_list(cfg, "Cmd"),
+    env: json_str_list(cfg, "Env"),
+    workdir: json::as_str(json::obj_get(cfg, "WorkingDir").unwrap_or(json::JsonValue::JNull)).unwrap_or(""),
+    user: json::as_str(json::obj_get(cfg, "User").unwrap_or(json::JsonValue::JNull)).unwrap_or(""),
+  }
+}
+
+// POSIX ustar tar writer streaming directly to a file.
+fn write_octal(header : Bytes, offset : Int, width : Int, value : Int64) -> Unit {
+  let mut v = value
+  let mut i = width - 2
+  header[offset + width - 1] = 0.to_byte()
+  while i >= 0 {
+    header[offset + i] = (48 + (v & 7L).to_int()).to_byte()
+    v = v >> 3L
+    i = i - 1
+  }
+}
+
+fn write_ascii(buf : Bytes, offset : Int, s : String, max_len : Int) -> Unit {
+  let b = s.to_bytes()
+  let n = if b.length() < max_len { b.length() } else { max_len }
+  for i in 0..<n { buf[offset + i] = b[i] }
+}
+
+fn make_tar_header(name : String, size : Int64) -> Bytes {
+  let hdr = Bytes::new(512)
+  write_ascii(hdr, 0, name, 100)
+  write_octal(hdr, 100, 8, 420L)
+  write_octal(hdr, 108, 8, 0L)
+  write_octal(hdr, 116, 8, 0L)
+  write_octal(hdr, 124, 12, size)
+  write_octal(hdr, 136, 12, 0L)
+  for i in 148..<156 { hdr[i] = 32.to_byte() }
+  hdr[156] = 48.to_byte()
+  write_ascii(hdr, 257, "ustar", 6)
+  hdr[263] = 48.to_byte()
+  hdr[264] = 48.to_byte()
+  let mut sum = 0L
+  for i in 0..<512 { sum = sum + hdr[i].to_int().to_int64() }
+  write_octal(hdr, 148, 7, sum)
+  hdr[155] = 32.to_byte()
+  hdr
+}
+
+fn write_tar_bytes_entry(w : World, out_file : fs::File, name : String, data : Bytes) -> Result[Int64, String] {
+  let size = data.length().to_int64()
+  io(fs::write_all(w, out_file, make_tar_header(name, size)))?
+  if data.length() > 0 { io(fs::write_all(w, out_file, data))? }
+  let pad = ((512L - (size % 512L)) % 512L).to_int()
+  if pad > 0 { io(fs::write_all(w, out_file, Bytes::new(pad)))? }
+  Ok(512L + size + pad.to_int64())
+}
+
+fn write_tar_file_entry(w : World, out_file : fs::File, name : String, src_path : String, size : Int64) -> Result[Int64, String] {
+  io(fs::write_all(w, out_file, make_tar_header(name, size)))?
+  let src = io(fs::open_read_nofollow(w, src_path))?
+  let mut copied = 0L
+  while true {
+    match fs::read(w, src, 65536) {
+      Ok(fs::ReadChunk::Data(chunk)) => {
+        if chunk.length() == 0 { break }
+        match fs::write_all(w, out_file, chunk) {
+          Ok(_) => copied = copied + chunk.length().to_int64()
+          Err(e) => {
+            let _ = fs::close(w, src)
+            return Err(e.to_string())
+          }
+        }
+      }
+      Ok(fs::ReadChunk::Eof) => break
+      Err(e) => {
+        let _ = fs::close(w, src)
+        return Err(e.to_string())
+      }
+    }
+  }
+  let _ = fs::close(w, src)
+  if copied != size { return Err("Blob file size changed during tar assembly") }
+  let pad = ((512L - (size % 512L)) % 512L).to_int()
+  if pad > 0 { io(fs::write_all(w, out_file, Bytes::new(pad)))? }
+  Ok(512L + size + pad.to_int64())
+}
+
+pub fn cleanup_pull_dir(w : World, dir : String) -> Unit {
+  if dir == "" { return }
+  match fs::read_dir(w, dir) {
+    Ok(entries) => {
+      for entry in entries {
+        let _ = fs::remove_file(w, dir + "/" + entry.name)
+      }
+    }
+    Err(_) => ()
+  }
+  let _ = fs::remove_dir(w, dir)
+}
+
+pub fn pull_image_to_tar_file(
+  w : World,
+  state_dir : String,
+  raw_ref : String,
+  registry_override : String,
+) -> Result[PulledImageFile, String] {
+  let img_ref = parse_image_ref(raw_ref)?
+  let base = registry_base_url(img_ref.registry, registry_override)
+  let accept = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+  let token_box : Array[String] = []
+
+  let manifest_url = base + "/v2/" + img_ref.repository + "/manifests/" + img_ref.reference
+  let resp = registry_get(w, manifest_url, accept, token_box)?
+  let mut manifest_bytes = resp.body
+
+  // Verify top-level manifest/index digest against pinned @sha256:... or Docker-Content-Digest.
+  if img_ref.reference.starts_with("sha256:") {
+    let _ = verify_sha256_digest(img_ref.reference, manifest_bytes, "top-level manifest")?
+  } else {
+    match fetch::header(resp, "docker-content-digest") {
+      Some(dcd) if dcd.trim() != "" => {
+        let _ = verify_sha256_digest(dcd.trim(), manifest_bytes, "Docker-Content-Digest")?
+      }
+      _ => ()
+    }
+  }
+
+  let mut parsed = json::parse(manifest_bytes.to_string())?
+  let mut media_type = json::as_str(json::obj_get(parsed, "mediaType").unwrap_or(json::JsonValue::JNull)).unwrap_or("application/vnd.oci.image.manifest.v1+json")
+  let mut manifest_hex = ""
+
+  match json::obj_get(parsed, "manifests") {
+    Some(list_val) => {
+      let arr = required(json::as_arr(list_val), "Invalid image index manifests")?
+      let (child_digest, child_mt) = select_arm64_manifest(arr)?
+      let child_url = base + "/v2/" + img_ref.repository + "/manifests/" + child_digest
+      let child_resp = registry_get(w, child_url, child_mt + ", application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json", token_box)?
+      manifest_bytes = child_resp.body
+      manifest_hex = verify_sha256_digest(child_digest, manifest_bytes, "arm64 manifest")?
+      parsed = json::parse(manifest_bytes.to_string())?
+      media_type = json::as_str(json::obj_get(parsed, "mediaType").unwrap_or(json::JsonValue::JNull)).unwrap_or(child_mt)
+    }
+    None => {
+      manifest_hex = sha256_hex(manifest_bytes)
+    }
+  }
+
+  let temp_dir = state_dir + "/tmp-pull-" + io(rand::random_hex(w, 6))?
+  io(fs::create_dir_all(w, temp_dir))?
+
+  let res = assemble_pulled_image(w, base, img_ref, token_box, temp_dir, manifest_hex, media_type, manifest_bytes, parsed)
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => {
+      cleanup_pull_dir(w, temp_dir)
+      Err(e)
+    }
+  }
+}
+
+fn assemble_pulled_image(
+  w : World,
+  base : String,
+  img_ref : ImageRef,
+  token_box : Array[String],
+  temp_dir : String,
+  manifest_hex : String,
+  media_type : String,
+  manifest_bytes : Bytes,
+  parsed : json::JsonValue,
+) -> Result[PulledImageFile, String] {
+  let cfg_obj = json_field(parsed, "config")?
+  let cfg_digest = json_text(cfg_obj, "digest")?
+  let cfg_url = base + "/v2/" + img_ref.repository + "/blobs/" + cfg_digest
+  let cfg_path = temp_dir + "/config.blob"
+  let (cfg_hex, cfg_size) = stream_blob_to_file(w, cfg_url, cfg_path, cfg_digest, token_box)?
+  let cfg_bytes = io(fs::read_file(w, cfg_path))?
+  let defaults = parse_config_defaults(cfg_bytes)
+
+  let blob_files : Array[(String, String, Int64)] = [(cfg_hex, cfg_path, cfg_size)]
+  let seen : Map[String, Bool] = Map::new()
+  seen.set(cfg_hex, true)
+
+  let layers = required(json::as_arr(json_field(parsed, "layers")?), "Manifest missing layers")?
+  let mut idx = 0
+  for layer in layers {
+    let layer_digest = json_text(layer, "digest")?
+    let layer_url = base + "/v2/" + img_ref.repository + "/blobs/" + layer_digest
+    let layer_path = temp_dir + "/layer-" + idx.to_string() + ".blob"
+    idx = idx + 1
+    let (layer_hex, layer_size) = stream_blob_to_file(w, layer_url, layer_path, layer_digest, token_box)?
+    if !seen.get(layer_hex).unwrap_or(false) {
+      seen.set(layer_hex, true)
+      blob_files.push((layer_hex, layer_path, layer_size))
+    }
+  }
+
+  let tar_path = temp_dir + "/image.tar"
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, truncate: true, mode: 0x180 }
+  let out_file = io(fs::open(w, tar_path, opts))?
+  let mut total_size = 0L
+
+  let write_res : Result[Int64, String] = (fn() {
+    let mut n = 0L
+    n = n + write_tar_bytes_entry(w, out_file, "oci-layout", "{\"imageLayoutVersion\":\"1.0.0\"}".to_bytes())?
+    let index_obj = json::JsonValue::JObj([
+      json::field("schemaVersion", json::JsonValue::JInt(2L)),
+      json::field("manifests", json::JsonValue::JArr([
+        json::JsonValue::JObj([
+          json::field("mediaType", json::JsonValue::JStr(media_type)),
+          json::field("digest", json::JsonValue::JStr("sha256:" + manifest_hex)),
+          json::field("size", json::JsonValue::JInt(manifest_bytes.length().to_int64())),
+        ]),
+      ])),
+    ])
+    n = n + write_tar_bytes_entry(w, out_file, "index.json", json::stringify(index_obj).to_bytes())?
+    n = n + write_tar_bytes_entry(w, out_file, "blobs/sha256/" + manifest_hex, manifest_bytes)?
+    for entry in blob_files {
+      let (hex, path, size) = entry
+      n = n + write_tar_file_entry(w, out_file, "blobs/sha256/" + hex, path, size)?
+    }
+    io(fs::write_all(w, out_file, Bytes::new(1024)))?
+    n = n + 1024L
+    Ok(n)
+  })()
+  let _ = fs::close(w, out_file)
+  total_size = write_res?
+
+  let digest_ints = digest_hex_to_ints(manifest_hex)?
+  Ok(PulledImageFile::{
+    reference: img_ref.canonical,
+    manifest_digest_hex: manifest_hex,
+    manifest_digest: digest_ints,
+    temp_dir,
+    tar_path,
+    tar_size: total_size,
+    defaults,
+  })
+}

@@ -1,2 +1,2 @@
 [workspace]
-members = ["packages/vmm_host", "packages/vmm_cli"]
+members = ["packages/vmm_host", "packages/vmm_cli", "packages/vmm_dev", "packages/vmm"]
