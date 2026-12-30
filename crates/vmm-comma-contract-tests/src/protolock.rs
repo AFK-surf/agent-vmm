@@ -1,7 +1,6 @@
-//! The pinned protobuf surface of agent-vmm and the names Cue depends on.
+//! The protobuf surface of agent-vmm and the names Cue depends on.
 //!
-//! The protobuf sources in `golden_vectors/proto_pinned/` retain the contract.
-//! [`parse_tree`] reads both source trees and [`compare`] reports differences.
+//! [`parse_tree`] reads protobuf source trees under `api/` and [`compare`] reports differences.
 //! Additions are compatible; removals, renumbering, type or label changes and
 //! streaming changes are not.
 

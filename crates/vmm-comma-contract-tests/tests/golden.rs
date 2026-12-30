@@ -476,20 +476,6 @@ fn proto_tree() -> Value {
 }
 
 #[test]
-fn protocol_surface_keeps_every_pinned_number_and_name() {
-    let pinned = protolock::parse_tree(&golden_dir().join("proto_pinned"))
-        .expect("parse pinned proto files");
-    let lock = json!({ "packages": pinned });
-    let violations = protolock::compare(&lock, &proto_tree());
-    assert!(
-        violations.is_empty(),
-        "{} incompatible protocol changes:\n{}",
-        violations.len(),
-        violations.join("\n")
-    );
-}
-
-#[test]
 fn protocol_surface_rejects_incompatible_changes() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("api.proto");

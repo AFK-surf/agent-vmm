@@ -58,9 +58,8 @@ jobs:
         run: |
           export AGENT_VMM_GUEST_MANIFEST_DIGEST
           AGENT_VMM_GUEST_MANIFEST_DIGEST=$(sha256sum "$AGENT_VMM_GUEST_BUNDLE/manifest.json" | cut -d ' ' -f 1)
-          cargo build --locked --release --target aarch64-unknown-linux-gnu -p agent-vmm -p agent-vmm-data
+          cargo build --locked --release --target aarch64-unknown-linux-gnu -p agent-vmm
           export AGENT_VMM_HOST_BIN="$PWD/target/aarch64-unknown-linux-gnu/release/agent-vmm"
-          export AGENT_VMM_DATA_WORKER="$PWD/target/aarch64-unknown-linux-gnu/release/agent-vmm-data"
           build/host-linux/package.sh
           export AGENT_VMM_LINUX_RELEASE_DIR="$RUNNER_TEMP/host-package"
           mkdir "$AGENT_VMM_LINUX_RELEASE_DIR"

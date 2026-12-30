@@ -76,18 +76,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-vmm-data"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde_json",
- "tempfile",
- "tokio",
- "vmm-data",
- "zeroize",
-]
-
-[[package]]
 name = "agent-vmm-host"
 version = "0.1.0"
 dependencies = [

@@ -53,7 +53,7 @@ if [ "$phase" != sign ]; then
 		cd "$repo"
 		cargo build --locked --release --target "$target" \
 			-p agent-vmm-host -p agent-vmm-carrier -p agent-vmm-lifecycle \
-			-p agent-vmm -p agent-vmm-data
+			-p agent-vmm
 		cargo rustc --locked --release --target "$target" -p agent-vmm-service-executor -- \
 			-C link-arg=-Wl,-dead_strip_dylibs
 		if [ "${AGENT_VMM_PACKAGE_E2E:-}" = 1 ]; then
@@ -69,7 +69,7 @@ if [ "$phase" != sign ]; then
 		cp "$guest/$artifact" "$resources/Guest/$artifact"
 	done
 	cp "$CARGO_TARGET_DIR/$target/release/agent-vmm-host" "$host"
-	for helper in agent-vmm-carrier agent-vmm-lifecycle agent-vmm agent-vmm-service-executor agent-vmm-data; do
+	for helper in agent-vmm-carrier agent-vmm-lifecycle agent-vmm agent-vmm-service-executor; do
 		cp "$CARGO_TARGET_DIR/$target/release/$helper" "$helpers/$helper"
 	done
 	for binary in "$host" "$helpers/agent-vmm-lifecycle"; do
@@ -92,7 +92,7 @@ if [ "$phase" != sign ]; then
 	fi
 	cp "$repo/LICENSE" "$repo/NOTICE" "$resources/"
 	set -- -o "$resources/THIRD_PARTY_NOTICES" -licenses "$repo/third_party/licenses" -cargo-target "$target"
-	for crate in bins/agent-vmm-host bins/agent-vmm-carrier bins/agent-vmm-lifecycle bins/agent-vmm bins/agent-vmm-service-executor bins/agent-vmm-data; do
+	for crate in bins/agent-vmm-host bins/agent-vmm-carrier bins/agent-vmm-lifecycle bins/agent-vmm bins/agent-vmm-service-executor; do
 		set -- "$@" -cargo-manifest "$repo/$crate/Cargo.toml"
 	done
 	(cd "$repo" && cargo run --locked -p xtask -- notices "$@")
@@ -102,7 +102,7 @@ if [ "$phase" != sign ]; then
 fi
 
 test -x "$host"
-for helper in agent-vmm-carrier agent-vmm-lifecycle agent-vmm agent-vmm-service-executor agent-vmm-data; do
+for helper in agent-vmm-carrier agent-vmm-lifecycle agent-vmm agent-vmm-service-executor; do
 	test -x "$helpers/$helper"
 done
 executor_links=$(otool -L "$helpers/agent-vmm-service-executor")
@@ -132,7 +132,7 @@ if [ "$build_profile" = release ] && [ -n "$profile" ]; then
 	set -- --entitlements "$repo/build/host/keychain.entitlements.plist"
 fi
 codesign --force --sign "$identity" --options runtime --entitlements "$repo/build/host/vz.entitlements.plist" "$helpers/agent-vmm-carrier"
-for helper in agent-vmm-lifecycle agent-vmm-data agent-vmm agent-vmm-service-executor; do
+for helper in agent-vmm-lifecycle agent-vmm agent-vmm-service-executor; do
 	codesign --force --sign "$identity" --options runtime "$helpers/$helper"
 done
 codesign --force --sign "$identity" --options runtime "$@" "$product"
