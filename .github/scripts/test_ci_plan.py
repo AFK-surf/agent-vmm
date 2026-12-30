@@ -173,9 +173,9 @@ class GitAndReusePlanTest(unittest.TestCase):
             self.keys.reg_key("linux-x64"): [
                 {"key": self.keys.reg_key("linux-x64"), "ref": "refs/heads/main", "last_accessed_at": ts}
             ],
-            self.keys.target_prefix("linux-x64"): [
+            self.keys.target_key("linux-x64"): [
                 {
-                    "key": self.keys.target_prefix("linux-x64") + "abc123",
+                    "key": self.keys.target_key("linux-x64"),
                     "ref": "refs/heads/main",
                     "last_accessed_at": ts,
                 }
@@ -183,16 +183,16 @@ class GitAndReusePlanTest(unittest.TestCase):
             self.keys.reg_key("macos-arm64"): [
                 {"key": self.keys.reg_key("macos-arm64"), "ref": "refs/heads/main", "last_accessed_at": ts}
             ],
-            self.keys.target_prefix("macos-arm64"): [
+            self.keys.target_key("macos-arm64"): [
                 {
-                    "key": self.keys.target_prefix("macos-arm64") + "abc123",
+                    "key": self.keys.target_key("macos-arm64"),
                     "ref": "refs/heads/main",
                     "last_accessed_at": ts,
                 }
             ],
-            self.keys.guest_stamp_prefix(): [
+            self.keys.guest_key(): [
                 {
-                    "key": self.keys.guest_stamp_prefix() + "abc123",
+                    "key": self.keys.guest_key(),
                     "ref": "refs/heads/main",
                     "last_accessed_at": ts,
                 }
@@ -200,9 +200,9 @@ class GitAndReusePlanTest(unittest.TestCase):
             self.keys.reg_key("linux-arm64"): [
                 {"key": self.keys.reg_key("linux-arm64"), "ref": "refs/heads/main", "last_accessed_at": ts}
             ],
-            self.keys.target_prefix("linux-arm64"): [
+            self.keys.target_key("linux-arm64"): [
                 {
-                    "key": self.keys.target_prefix("linux-arm64") + "abc123",
+                    "key": self.keys.target_key("linux-arm64"),
                     "ref": "refs/heads/main",
                     "last_accessed_at": ts,
                 }
@@ -583,6 +583,55 @@ class GitAndReusePlanTest(unittest.TestCase):
                 head_sha=self.base_sha,
             )
             self.assertEqual(res["run"], {"guest": True})
+
+    def test_push_main_ignores_legacy_sha_suffixed_cache_key(self) -> None:
+        _write(self.repo, "crates/vmm-core/src/lib.rs", "pub fn ok() -> i32 { 1 }\n")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "fix(core): return i32 (#42)")
+        merge_sha = _git(self.repo, "rev-parse", "HEAD")
+        tree_sha = _git(self.repo, "rev-parse", "HEAD^{tree}")
+
+        ts = (self.now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        legacy_caches = {
+            self.keys.guest_key(): [
+                {
+                    "key": self.keys.guest_key() + "-deadbeef",
+                    "ref": "refs/heads/main",
+                    "last_accessed_at": ts,
+                }
+            ],
+            self.keys.reg_key("linux-arm64"): [
+                {"key": self.keys.reg_key("linux-arm64"), "ref": "refs/heads/main", "last_accessed_at": ts}
+            ],
+            self.keys.target_key("linux-arm64"): [
+                {
+                    "key": self.keys.target_key("linux-arm64") + "-deadbeef",
+                    "ref": "refs/heads/main",
+                    "last_accessed_at": ts,
+                }
+            ],
+        }
+        api = self._make_api(
+            merge_sha=merge_sha,
+            pr_head_sha="e" * 40,
+            pr_tree_sha=tree_sha,
+            check_conclusions={ci_plan.CHECK_RUN_NAMES["guest"]: "success"},
+            caches=legacy_caches,
+        )
+        res = ci_plan.plan_workflow(
+            repo_root=self.repo,
+            workflow="extended-ci",
+            event_name="push",
+            ref="refs/heads/main",
+            base_sha=self.base_sha,
+            head_sha=merge_sha,
+            repository="AFK-surf/agent-vmm",
+            api_get=api,
+            now=self.now,
+        )
+        self.assertFalse(res["reused"]["guest"])
+        self.assertTrue(res["run"]["guest"])
+        self.assertIn("missing main cache", res["reuse_notes"]["guest"])
 
     def test_cache_key_changes_when_guest_or_cargo_inputs_change(self) -> None:
         before = ci_plan.compute_cache_keys(self.repo)

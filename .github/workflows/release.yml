@@ -60,7 +60,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/buildx-cache
-          key: guest-buildkit-arm64-${{ steps.cache-keys.outputs.guest_hash }}-${{ github.sha }}
+          key: guest-buildkit-arm64-${{ steps.cache-keys.outputs.guest_hash }}
           restore-keys: |
             guest-buildkit-arm64-${{ steps.cache-keys.outputs.guest_hash }}-
             guest-buildkit-arm64-
@@ -171,7 +171,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/macos-ci
-          key: cargo-target-macos-arm64-1.96.0-${{ steps.cache-keys.outputs.cargo_target_hash }}-${{ github.sha }}
+          key: cargo-target-macos-arm64-1.96.0-${{ steps.cache-keys.outputs.cargo_target_hash }}
           restore-keys: |
             cargo-target-macos-arm64-1.96.0-${{ steps.cache-keys.outputs.cargo_target_hash }}-
             cargo-target-macos-arm64-1.96.0-

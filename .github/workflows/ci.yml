@@ -51,6 +51,9 @@ jobs:
     if: needs.plan.outputs.run_rust == 'true'
     runs-on: ${{ vars.AGENT_VMM_RUNNER_LINUX || 'ubuntu-24.04' }}
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: bufbuild/buf-action@8c6a16e16f12ba20b6470afa9c2ba9b5ba8c97c3 # v1
@@ -83,7 +86,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: cargo-target-linux-x64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
+          key: cargo-target-linux-x64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}
           restore-keys: |
             cargo-target-linux-x64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-
             cargo-target-linux-x64-1.96.0-
@@ -107,7 +110,29 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: cargo-target-linux-x64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
+          key: cargo-target-linux-x64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}
+      - name: Prune superseded Cargo caches
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (needs.plan.outputs.cargo_reg_hash != '' || needs.plan.outputs.cargo_target_hash != '')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_REG_HASH: ${{ needs.plan.outputs.cargo_reg_hash }}
+          CARGO_TARGET_HASH: ${{ needs.plan.outputs.cargo_target_hash }}
+        run: |
+          rc=0
+          if [ -n "$CARGO_TARGET_HASH" ]; then
+            python3 .github/scripts/prune_caches.py \
+              --prefix cargo-target-linux-x64- \
+              --keep 1 \
+              --keep-key "cargo-target-linux-x64-1.96.0-$CARGO_TARGET_HASH" || rc=1
+          fi
+          if [ -n "$CARGO_REG_HASH" ]; then
+            python3 .github/scripts/prune_caches.py \
+              --prefix cargo-reg-linux-x64- \
+              --keep 2 \
+              --keep-key "cargo-reg-linux-x64-1.96.0-$CARGO_REG_HASH" || rc=1
+          fi
+          exit "$rc"
 
   pion:
     name: Pion VMM Host / Linux
@@ -115,6 +140,9 @@ jobs:
     if: needs.plan.outputs.run_pion == 'true'
     runs-on: ${{ vars.AGENT_VMM_RUNNER_LINUX || 'ubuntu-24.04' }}
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install SQLite development package
@@ -162,6 +190,18 @@ jobs:
         with:
           path: ${{ runner.temp }}/pion-toolchain
           key: ${{ needs.plan.outputs.pion_key }}
+      - name: Prune superseded Pion toolchain caches
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AGENT_VMM_PION_TOOLCHAIN == '' && needs.plan.outputs.pion_key != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PION_KEY: ${{ needs.plan.outputs.pion_key }}
+        run: |
+          python3 .github/scripts/prune_caches.py \
+            --prefix pion-toolchain- \
+            --suffix -linux-x64 \
+            --keep 2 \
+            --keep-key "$PION_KEY"
 
   linux-arm64:
     name: Protocol and workflows / Linux arm64
@@ -207,6 +247,9 @@ jobs:
     if: needs.plan.outputs.run_macos == 'true'
     runs-on: ${{ vars.AGENT_VMM_RUNNER_MACOS || 'macos-15' }}
     timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/macos-ci
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -235,7 +278,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/macos-ci
-          key: cargo-target-macos-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
+          key: cargo-target-macos-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}
           restore-keys: |
             cargo-target-macos-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-
             cargo-target-macos-arm64-1.96.0-
@@ -261,4 +304,26 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/macos-ci
-          key: cargo-target-macos-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
+          key: cargo-target-macos-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}
+      - name: Prune superseded Cargo caches
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (needs.plan.outputs.cargo_reg_hash != '' || needs.plan.outputs.cargo_target_hash != '')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_REG_HASH: ${{ needs.plan.outputs.cargo_reg_hash }}
+          CARGO_TARGET_HASH: ${{ needs.plan.outputs.cargo_target_hash }}
+        run: |
+          rc=0
+          if [ -n "$CARGO_TARGET_HASH" ]; then
+            python3 .github/scripts/prune_caches.py \
+              --prefix cargo-target-macos-arm64- \
+              --keep 1 \
+              --keep-key "cargo-target-macos-arm64-1.96.0-$CARGO_TARGET_HASH" || rc=1
+          fi
+          if [ -n "$CARGO_REG_HASH" ]; then
+            python3 .github/scripts/prune_caches.py \
+              --prefix cargo-reg-macos-arm64- \
+              --keep 2 \
+              --keep-key "cargo-reg-macos-arm64-1.96.0-$CARGO_REG_HASH" || rc=1
+          fi
+          exit "$rc"
