@@ -6,7 +6,7 @@ extern "C" fn socket_close(fd : Int) -> Int = "close"
 extern "C" fn socket_shutdown(fd : Int) -> Int = "vmm_socket_shutdown"
 extern "C" fn socket_end_input(fd : Int) -> Int = "vmm_socket_end_input"
 extern "C" fn socket_end_output(fd : Int) -> Int = "vmm_socket_end_output"
-extern "C" fn socket_disconnected(fd : Int, timeout : Int) -> Int = "vmm_socket_disconnected"
+extern "C" fn socket_disconnected(fd : Int) -> Int = "vmm_socket_disconnected"
 
 // dial::unix_* returns close-on-exec descriptors. The stream owner closes the
 // descriptor after both directions join. Cancellation only shuts it down.
@@ -40,4 +40,4 @@ fn close_socket(fd : Int) -> Unit { let _ = unsafe { socket_close(fd) } }
 fn shutdown_socket(fd : Int) -> Unit { let _ = unsafe { socket_shutdown(fd) } }
 fn end_socket_input(fd : Int) -> Unit { let _ = unsafe { socket_end_input(fd) } }
 fn end_socket_output(fd : Int) -> Unit { let _ = unsafe { socket_end_output(fd) } }
-fn disconnected(fd : Int, timeout : Int) -> Bool { unsafe { socket_disconnected(fd, timeout) != 0 } }
+fn disconnected(fd : Int) -> Bool { unsafe { socket_disconnected(fd) != 0 } }

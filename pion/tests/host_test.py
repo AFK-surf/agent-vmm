@@ -651,8 +651,7 @@ class HostTest(unittest.TestCase):
                         service.terminate()
                     service.wait(timeout=5)
 
-    @unittest.skipUnless(sys.platform.startswith("linux") and os.environ.get("VMM_HOST_IO"),
-                         "requires Linux procfs and the built Rust worker")
+    @unittest.skipUnless(os.environ.get("VMM_HOST_IO"), "set VMM_HOST_IO to the built Rust worker")
     def test_abandoned_guest_streams_reap_workers_and_free_slots(self):
         dom0 = self.dom0()
         with socket.socket() as guest:
@@ -682,22 +681,25 @@ class HostTest(unittest.TestCase):
                                 pass
                         return result
 
-                    deadline = time.monotonic() + 5
-                    while children() and time.monotonic() < deadline:
-                        time.sleep(0.02)
-                    self.assertEqual(children(), set(), "leaked or unreaped worker")
+                    if sys.platform.startswith("linux"):
+                        deadline = time.monotonic() + 5
+                        while children() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertEqual(children(), set(), "leaked or unreaped worker")
 
                     # The worker remains blocked on the Guest when the host is stopped.
                     with closing(self.start_exec_stream(interactive=True)), closing(guest.accept()[0]) as peer:
                         peer.settimeout(5)
                         self.assertEqual(read_payload(peer)[0], 0)
-                        active = children()
-                        self.assertEqual(len(active), 1)
+                        if sys.platform.startswith("linux"):
+                            active = children()
+                            self.assertEqual(len(active), 1)
                         service.terminate()
                         service.wait(timeout=5)
                         self.assertEqual(service.returncode, 0)
-                        for pid in active:
-                            self.assertFalse(Path(f"/proc/{pid}").exists(), "worker survived host shutdown")
+                        if sys.platform.startswith("linux"):
+                            for pid in active:
+                                self.assertFalse(Path(f"/proc/{pid}").exists(), "worker survived host shutdown")
                 finally:
                     if service.poll() is None:
                         service.terminate()

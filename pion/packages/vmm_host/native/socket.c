@@ -13,9 +13,9 @@ int vmm_socket_end_output(int fd) {
     return shutdown(fd, SHUT_WR);
 }
 
-/* A read EOF can be a write half-close. HUP and ERR report loss of the connection. */
-int vmm_socket_disconnected(int fd, int timeout_ms) {
-    struct pollfd socket = {.fd = fd, .events = 0};
-    return poll(&socket, 1, timeout_ms) > 0 &&
+/* A read EOF can be a write half-close. XNU needs an interest mask to report HUP. */
+int vmm_socket_disconnected(int fd) {
+    struct pollfd socket = {.fd = fd, .events = POLLOUT};
+    return poll(&socket, 1, 0) > 0 &&
            (socket.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
 }

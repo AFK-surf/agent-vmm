@@ -163,7 +163,7 @@ fn relay_guest(w : World, conn : Int, plan : WorkerPlan, forwarded : AtomicInt) 
 fn await_guest(w : World, conn : Int, complete : Channel[Result[Unit, String]]) -> Result[Unit, String] {
   while os::terminated_signal(w) == 0 {
     if let Ok(Some(result)) = complete.recv_timeout(50L) { return result }
-    if disconnected(conn, 0) { return Err("Stream client disconnected") }
+    if disconnected(conn) { return Err("Stream client disconnected") }
   }
   Err("Host stopped")
 }
