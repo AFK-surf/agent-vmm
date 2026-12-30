@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM alpine:3.24 AS tools
 RUN apk add --no-cache binutils ca-certificates coreutils cpio curl file findutils grep gzip jq libgcc python3 squashfs-tools tar xz
 WORKDIR /src
@@ -35,21 +36,24 @@ RUN --mount=type=cache,id=agent-vmm-l4h-downloads,target=/var/cache/l4h-download
     --mount=type=cache,id=agent-vmm-l4h-build,target=/l4h-build-cache,sharing=locked \
     bash /usr/local/bin/guest-l4h-build "$BUILD_PROFILE"
 
-FROM rust:1.96.0-alpine AS compile
-RUN apk add --no-cache build-base ca-certificates git linux-headers musl-dev perl protobuf-dev
+FROM rust:1.96.0-alpine AS compile-deps
+RUN apk add --no-cache build-base ca-certificates git linux-headers musl-dev perl
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY --parents Cargo.toml Cargo.lock .cargo/ xtask/Cargo.toml bins/*/Cargo.toml crates/*/Cargo.toml ./
+COPY build/guest/compile-deps.sh /usr/local/bin/guest-compile-deps
+RUN sh /usr/local/bin/guest-compile-deps
+
+FROM compile-deps AS compile
 COPY xtask/ xtask/
-COPY .cargo/ .cargo/
-COPY crates/ crates/
-COPY bins/ bins/
+COPY bins/l4h-dom0d/ bins/l4h-dom0d/
+COPY bins/vmm-guest-init/ bins/vmm-guest-init/
+COPY crates/vmm-core/ crates/vmm-core/
+COPY crates/vmm-dom0/ crates/vmm-dom0/
+COPY crates/vmm-guest-proto/ crates/vmm-guest-proto/
+COPY crates/vmm-l4hctl/ crates/vmm-l4hctl/
 COPY third_party/licenses/ third_party/licenses/
-COPY api/ api/
 COPY build/guest/compile.sh /usr/local/bin/guest-compile
-RUN --mount=type=cache,id=agent-vmm-guest-rust-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=agent-vmm-guest-rust-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=agent-vmm-guest-rust-target,target=/src/target,sharing=locked \
-    sh /usr/local/bin/guest-compile
+RUN sh /usr/local/bin/guest-compile
 
 FROM tools AS assembly
 COPY --from=compile /usr/local/bin/xtask /usr/local/bin/

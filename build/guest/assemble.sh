@@ -185,15 +185,15 @@ PY
 sh /usr/local/bin/guest-smoke "$root"
 find "$root" -exec touch -h -d @0 {} +
 find "$root" -printf '%p 0\n' | LC_ALL=C sort >"$work/squashfs.sort"
+processors=$(nproc)
+[ "$processors" -le 8 ] || processors=8
 if [ "$profile" = development ]; then
-  processors=$(nproc)
-  [ "$processors" -le 8 ] || processors=8
-  mksquashfs "$root" "$bundle/rootfs.squashfs" -noappend -all-root -all-time 0 -mkfs-time 0 -comp zstd -Xcompression-level 1 -b 1M -sort "$work/squashfs.sort" -processors "$processors"
+  mksquashfs "$root" "$bundle/rootfs.squashfs" -noappend -reproducible -all-root -all-time 0 -mkfs-time 0 -comp zstd -Xcompression-level 1 -b 1M -sort "$work/squashfs.sort" -processors "$processors"
   rootfs_compressor=zstd
   rootfs_dictionary=0
   rootfs_filter=none
 else
-  mksquashfs "$root" "$bundle/rootfs.squashfs" -noappend -all-root -all-time 0 -mkfs-time 0 -comp xz -b 1M -Xdict-size 1M -Xbcj arm64 -sort "$work/squashfs.sort" -processors 1
+  mksquashfs "$root" "$bundle/rootfs.squashfs" -noappend -reproducible -all-root -all-time 0 -mkfs-time 0 -comp xz -b 1M -Xdict-size 1M -Xbcj arm64 -sort "$work/squashfs.sort" -processors "$processors"
   rootfs_compressor=xz
   rootfs_dictionary=1048576
   rootfs_filter=arm64-bcj

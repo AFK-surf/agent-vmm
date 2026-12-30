@@ -69,7 +69,7 @@ class CacheKeys:
         return f"cargo-target-{platform}-{self.rust_version}-{self.cargo_target_hash}-"
 
     def guest_stamp_prefix(self) -> str:
-        return f"guest-buildkit-stamp-arm64-{self.guest_hash}-"
+        return f"guest-buildkit-arm64-{self.guest_hash}-"
 
     def required_for_scope(self, scope: str) -> list[CacheSpec]:
         if scope == "protocol":
@@ -133,6 +133,8 @@ def compute_cache_keys(
     cargo_target_hash = _hash_files(repo_root, CARGO_INPUT_FILES)
 
     guest_files: list[str] = list(CARGO_INPUT_FILES)
+    if (repo_root / ".dockerignore").is_file():
+        guest_files.append(".dockerignore")
     guest_dir = repo_root / "build" / "guest"
     if guest_dir.is_dir():
         for path in sorted(guest_dir.rglob("*")):
@@ -200,6 +202,7 @@ def classify_path(raw_path: str) -> set[str]:
     if path in (
         ".github/workflows/cla.yml",
         ".github/workflows/lifecycle-models.yml",
+        ".github/workflows/release.yml",
     ):
         return {"protocol"}
     if path.startswith(".github/scripts/"):
@@ -238,7 +241,7 @@ def classify_path(raw_path: str) -> set[str]:
         return {"guest"}
     if path.startswith("build/host/"):
         return {"macos"}
-    if path.startswith("build/guest/") or path.startswith("build/host-linux/"):
+    if path == ".dockerignore" or path.startswith("build/guest/") or path.startswith("build/host-linux/"):
         return {"guest"}
 
     # Fail closed for scripts/, new top-level files, or any unrecognized path.

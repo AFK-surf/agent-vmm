@@ -112,6 +112,14 @@ class PathClassificationTest(unittest.TestCase):
             {"protocol"},
         )
         self.assertEqual(
+            ci_plan.classify_path(".github/workflows/release.yml"),
+            {"protocol"},
+        )
+        self.assertEqual(
+            ci_plan.classify_path(".dockerignore"),
+            {"guest"},
+        )
+        self.assertEqual(
             ci_plan.classify_path(".github/workflows/ci.yml"),
             set(ci_plan.CI_SCOPES),
         )
