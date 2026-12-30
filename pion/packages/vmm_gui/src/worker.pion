@@ -28,6 +28,7 @@ pub enum VmmCmd {
   ClearComposeReview(Int)
   LoadComposeFile(Int, String)
   LaunchCompose(Int, Int, String)
+  PrepareForUpdateRestart
 }
 
 pub enum VmmEvent {
@@ -45,6 +46,7 @@ pub enum VmmEvent {
   PortsUncertain(String, String)
   PortsConfirmed(String, String)
   ModalClose(ModalKind, Int)
+  ReadyForUpdateRestart
 }
 
 pub fn should_flush_log_batch(pending_len : Int, first_pending_ms : Int64, now_ms : Int64) -> Bool {
@@ -866,6 +868,12 @@ pub fn NativeWorker::handle(
       self.stop_logs()
     }
 
+    VmmCmd::PrepareForUpdateRestart => {
+      self.stop_streams()
+      let _ = vmm_dev::stop_managed_carrier(self.world, self.endpoint)
+      emit(VmmEvent::ReadyForUpdateRestart)
+    }
+
     _ => ()
   }
 }
@@ -923,5 +931,6 @@ pub fn handle_cmd_test(cmd : VmmCmd, emit : (VmmEvent) -> Unit) -> Unit {
     VmmCmd::LaunchCompose(req_gen, rid, _approved_json) => {
       emit(VmmEvent::ComposeLaunchSucceeded(req_gen, rid, "test", 1))
     }
+    VmmCmd::PrepareForUpdateRestart => emit(VmmEvent::ReadyForUpdateRestart)
   }
 }

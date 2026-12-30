@@ -177,8 +177,10 @@ jobs:
         with:
           version: 1.69.0
           setup_only: true
-      - name: Test CI planner
-        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: Test CI planner and release scripts
+        run: |
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Lint workflows
         run: |
           case "$(uname -m)" in

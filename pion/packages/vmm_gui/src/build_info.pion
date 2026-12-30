@@ -1,0 +1,16 @@
+/// Build and update-channel metadata stamped by `scripts/publish-pion-release.py package-build`.
+/// Local development defaults live here; release packaging temporarily stamps production values.
+
+pub let BUILD_VERSION : String = "0.1.0-dev"
+
+pub let BUILD_NUMBER : Int64 = 0L
+
+pub let BUILD_COMMIT : String = "dev"
+
+pub let BUILD_CHANNEL : String = "nightly"
+
+pub let UPDATE_BASE_URL : String = "https://cue-release.afk.surf/agent-vmm"
+
+pub let UPDATER_ED25519_PUBLIC_KEY : String = ""
+
+pub let UPDATER_ED25519_NEXT_PUBLIC_KEY : String = ""

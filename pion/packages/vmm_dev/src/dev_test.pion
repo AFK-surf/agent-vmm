@@ -722,3 +722,65 @@ test "compose_up_with_hooks enforces strict allow_replace=false conflict rejecti
   let _ = fs::remove_dir(w, state_dir)
   let _ = fs::remove_dir(w, root)
 }
+
+test "vmm_dev: bundled carrier discovery and managed argv" (w : World) {
+  assert(
+    find_app_contents_dir("/Applications/Agent VMM.app/Contents/MacOS/agent-vmm-gui") == Some("/Applications/Agent VMM.app/Contents"),
+    "GUI binary resolves enclosing .app/Contents",
+  )
+  assert(
+    find_app_contents_dir("/Applications/Agent VMM.app/Contents/Resources/bin/vmm") == Some("/Applications/Agent VMM.app/Contents"),
+    "CLI binary inside Resources/bin resolves enclosing .app/Contents",
+  )
+  assert(
+    find_app_contents_dir("/usr/local/bin/vmm") == None,
+    "standalone binary outside .app returns None",
+  )
+  assert(parse_positive_pid("12345\n") == Some(12345), "parses positive pid")
+  assert(parse_positive_pid("0\n") == None && parse_positive_pid("-5\n") == None && parse_positive_pid("1\n") == None, "rejects pid <= 1")
+
+  let argv = managed_carrier_argv(
+    "/Applications/Agent VMM.app/Contents/Helpers/agent-vmm-carrier",
+    "/Applications/Agent VMM.app/Contents/Resources/Guest",
+    "/tmp/state/carrier",
+    "/tmp/state/carrier/carrier.sock",
+    DEFAULT_MANAGED_CARRIER_CPUS,
+    DEFAULT_MANAGED_CARRIER_MEMORY_BYTES,
+  )
+  assert(argv.length() == 13, "managed carrier argv has 13 elements")
+  assert(argv[0] == "/Applications/Agent VMM.app/Contents/Helpers/agent-vmm-carrier", "argv[0] is carrier binary")
+  assert(argv[10] == "4" && argv[12] == "4294967296", "default quota is 4 vCPU / 4 GiB")
+
+  // Real filesystem discovery via symlinked CLI binary
+  let root = "/tmp/vmm-dev-bundle-discover-" + os::getuid(w).to_string()
+  let contents = root + "/Agent VMM.app/Contents"
+  let _ = fs::create_dir_all(w, contents + "/Helpers")
+  let _ = fs::create_dir_all(w, contents + "/Resources/Guest")
+  let _ = fs::create_dir_all(w, contents + "/Resources/bin")
+  let _ = fs::write_file(w, contents + "/Helpers/agent-vmm-carrier", "stub".to_bytes())
+  let _ = fs::write_file(w, contents + "/Resources/Guest/manifest.json", "{}".to_bytes())
+  let _ = fs::write_file(w, contents + "/Resources/bin/vmm", "stub".to_bytes())
+  let cli_link = root + "/vmm-link"
+  let _ = fs::remove_file(w, cli_link)
+  let _ = fs::symlink(w, contents + "/Resources/bin/vmm", cli_link)
+
+  match discover_bundled_carrier_from_exe(w, cli_link) {
+    Some((bin, guest)) => {
+      assert(bin.ends_with("/Agent VMM.app/Contents/Helpers/agent-vmm-carrier"), "resolved symlink to carrier helper")
+      assert(guest.ends_with("/Agent VMM.app/Contents/Resources/Guest"), "resolved symlink to Guest bundle")
+    }
+    None => assert(false, "symlinked vmm CLI must discover bundled carrier and Guest")
+  }
+
+  let _ = fs::remove_file(w, cli_link)
+  let _ = fs::remove_file(w, contents + "/Resources/bin/vmm")
+  let _ = fs::remove_file(w, contents + "/Resources/Guest/manifest.json")
+  let _ = fs::remove_file(w, contents + "/Helpers/agent-vmm-carrier")
+  let _ = fs::remove_dir(w, contents + "/Resources/bin")
+  let _ = fs::remove_dir(w, contents + "/Resources/Guest")
+  let _ = fs::remove_dir(w, contents + "/Resources")
+  let _ = fs::remove_dir(w, contents + "/Helpers")
+  let _ = fs::remove_dir(w, contents)
+  let _ = fs::remove_dir(w, root + "/Agent VMM.app")
+  let _ = fs::remove_dir(w, root)
+}

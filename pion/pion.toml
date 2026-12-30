@@ -2,4 +2,4 @@
 members = ["packages/vmm_host", "packages/vmm_cli", "packages/vmm_dev", "packages/vmm", "packages/vmm_gui"]
 
 [native]
-allow_deps = ["halt", "hostapi"]
+allow_deps = ["halt", "hostapi", "crypto_accel"]

@@ -1525,7 +1525,10 @@ pub fn default_endpoint(w : World, state_dir : String) -> Endpoint {
     }
     _ => match env_lookup(w, "VMM_DOM0_SOCK") {
       Some(sock) if sock != "" => Endpoint::Linux(sock)
-      _ => Endpoint::Linux(state_dir + "/dom0.sock")
+      _ => match discover_bundled_carrier(w) {
+        Some(_) => Endpoint::Carrier(state_dir + "/carrier/carrier.lock", state_dir + "/carrier/carrier.sock")
+        None => Endpoint::Linux(state_dir + "/dom0.sock")
+      }
     }
   }
 }

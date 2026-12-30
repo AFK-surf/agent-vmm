@@ -16,6 +16,13 @@ rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52"
 subdir = "packages/color"
 
 [[package]]
+name = "crypto"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:crypto-v0.8.12"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+subdir = "packages/crypto"
+
+[[package]]
 name = "dmath"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:dmath-v0.1.1"
@@ -84,6 +91,20 @@ git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:d745a162375d4764c5c1a615e5ebe12c585f9b52"
 rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52"
 subdir = "packages/ui"
+
+[[package]]
+name = "updater"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:d745a162375d4764c5c1a615e5ebe12c585f9b52"
+rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52"
+subdir = "packages/updater"
+
+[[package]]
+name = "updater"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:updater-v0.3.10"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+subdir = "packages/updater"
 
 [[package]]
 name = "url"

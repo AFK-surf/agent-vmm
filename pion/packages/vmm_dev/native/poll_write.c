@@ -1,6 +1,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int fcntl_retry(int fd, int cmd, int arg) {
@@ -8,6 +10,18 @@ static int fcntl_retry(int fd, int cmd, int arg) {
         int rc = fcntl(fd, cmd, arg);
         if (rc >= 0 || errno != EINTR) return rc;
     }
+}
+
+/* Enforce 0700 private directory permissions required by agent-vmm-carrier. */
+int vmm_dev_chmod_private(const char *path) {
+    if (!path || !*path) return -1;
+    return chmod(path, 0700);
+}
+
+/* Send SIGTERM to a single verified positive PID (> 1) to stop a managed carrier. */
+int vmm_dev_sigterm_pid(int pid) {
+    if (pid <= 1) return -1;
+    return kill((pid_t)pid, SIGTERM);
 }
 
 /* Polls fd for POLLOUT up to timeout_ms, then performs a single non-blocking

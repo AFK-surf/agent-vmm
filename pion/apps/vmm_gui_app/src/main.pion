@@ -1,9 +1,11 @@
 // Native desktop entry point for vmm-gui (macOS / Linux).
 // Dual-thread architecture: render thread owns UI tree & signals;
-// background OS thread owns `World` and talks directly to `vmm_dev` (`dom0` / `carrier`).
+// background OS threads own `World` for `vmm_dev` (`dom0` / `carrier`) and `updater::serve_updates`.
 
 import "host"
+import "hostapi"
 import "ui"
+import "updater"
 import "view"
 import "vmm_dev"
 import "vmm_gui"
@@ -14,6 +16,10 @@ pub fn main(world : World) -> Int {
   let app = vmm_gui::VmmAppModel::empty(dark=initial_dark)
   let theme_fn = if initial_dark { vmm_gui::vmm_ui_theme_dark } else { vmm_gui::vmm_ui_theme_light }
   let (worker, ctx) : (ui::Worker[vmm_gui::VmmCmd, vmm_gui::VmmEvent], ui::WorkerCtx[vmm_gui::VmmCmd, vmm_gui::VmmEvent]) = ui::Worker::pair()
+  let (update_worker, update_ctx) : (ui::Worker[updater::UpdateCommand, updater::UpdateEvent], ui::WorkerCtx[updater::UpdateCommand, updater::UpdateEvent]) = ui::Worker::pair()
+
+  let update_ctrl = updater::UpdateController::new(update_worker, vmm_gui::default_update_config())
+  app.updater = Some(update_ctrl)
 
   scope(world, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
@@ -26,14 +32,22 @@ pub fn main(world : World) -> Int {
       nw.stop_streams()
     })
 
+    spawn(s, fn() -> Unit {
+      updater::serve_updates(world, update_ctx)
+    })
+
     // Immediately hydrate real reconciled state from dom0 / carrier on startup.
     worker.send(vmm_gui::VmmCmd::RefreshState)
 
     ui::run(
       "vmm",
-      fn(root : view::View) -> Unit { vmm_gui::vmm_gui_root(root, app, worker) },
+      fn(root : view::View) -> Unit {
+        vmm_gui::vmm_gui_root(root, app, worker)
+        hostapi::update_mark_ready()
+      },
       theme=theme_fn,
     )
+    update_worker.close()
     worker.close()
   })
   0

@@ -6,6 +6,7 @@ import "json"
 import "signals"
 import "terminal"
 import "ui"
+import "updater"
 import "vmm_dev"
 
 pub let MAX_LOG_LINES : Int = 5000
@@ -198,6 +199,8 @@ pub struct VmmAppModel {
   pub port_lan : signals::Signal[Bool]
   pub mcp_tools : Array[McpToolInfo]
   pub mcp_clients : Array[McpClientInfo]
+  pub mut updater : Option[updater::UpdateController]
+  pub update_restarting : signals::Signal[Bool]
 }
 
 pub fn default_mcp_tools() -> Array[McpToolInfo] {
@@ -378,6 +381,8 @@ pub fn VmmAppModel::empty(dark~ : Bool = false) -> VmmAppModel {
     port_lan: signals::signal(false),
     mcp_tools: default_mcp_tools(),
     mcp_clients: default_mcp_clients(),
+    updater: None,
+    update_restarting: signals::signal(false),
   }
 }
 
