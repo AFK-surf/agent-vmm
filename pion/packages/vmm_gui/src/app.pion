@@ -181,6 +181,10 @@ pub fn bind_worker_events(app : VmmAppModel, worker : ui::Worker[VmmCmd, VmmEven
           None => app.update_restarting.set(false)
         }
       }
+      VmmEvent::UpdateRestartBlocked(msg) => {
+        app.update_restarting.set(false)
+        app.show_toast(msg, is_error=true)
+      }
     }
   })
 }

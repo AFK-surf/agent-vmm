@@ -70,8 +70,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-      - name: Record job start
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Resolve release metadata
         id: meta
         env:
@@ -268,7 +266,7 @@ jobs:
           PION_RELEASE_PUBKEY: ${{ vars.PION_RELEASE_PUBKEY }}
           PION_RELEASE_PREV_PUBKEY: ${{ vars.PION_RELEASE_PREV_PUBKEY }}
         run: |
-          python3 -B scripts/publish-pion-release.py publish \
+          JOB_START_EPOCH=$(date +%s) python3 -B scripts/publish-pion-release.py publish \
             --target macos-arm64 \
             --channel "${{ steps.meta.outputs.channel }}" \
             --version "${{ steps.meta.outputs.version }}" \

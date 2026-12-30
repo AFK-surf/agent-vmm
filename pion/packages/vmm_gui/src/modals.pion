@@ -268,7 +268,10 @@ fn preferences_modal(
                 button(slot, th, fn() { "重启并安装" }, kind=ButtonKind::Primary, small=true, fn() {
                   if !app.update_restarting.untracked() {
                     app.update_restarting.set(true)
-                    let _ = worker.send(VmmCmd::PrepareForUpdateRestart)
+                    if !worker.send(VmmCmd::PrepareForUpdateRestart) {
+                      app.update_restarting.set(false)
+                      app.show_toast("后台工作线程已关闭，请重启应用后重试", is_error=true)
+                    }
                   }
                 })
               } else {

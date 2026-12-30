@@ -22,9 +22,9 @@ class PublishPionReleaseTests(unittest.TestCase):
     def test_build_release_config(self):
         cfg = MOD.build_release_config(
             {
-                "AGENT_VMM_R2_ENDPOINT": "https://0367b0648b476f564267fd6f4c2d515e.r2.cloudflarestorage.com/",
+                "AGENT_VMM_R2_ENDPOINT": "https://example.r2.cloudflarestorage.com/",
                 "AGENT_VMM_R2_BUCKET": "cue-release",
-                "AGENT_VMM_R2_PREFIX": "agent-vmm",
+                "AGENT_VMM_R2_PREFIX": "",
                 "AGENT_VMM_UPDATE_BASE_URL": "https://cue-release.afk.surf/agent-vmm/",
             },
             "nightly",
@@ -118,7 +118,7 @@ class PublishPionReleaseTests(unittest.TestCase):
                 "PION_RELEASE_PUBKEY": VALID_PUBKEY,
                 "AGENT_VMM_R2_ACCESS_KEY_ID": "ak",
                 "AGENT_VMM_R2_SECRET_ACCESS_KEY": "sk",
-                "AGENT_VMM_R2_ENDPOINT": "https://0367b0648b476f564267fd6f4c2d515e.r2.cloudflarestorage.com",
+                "AGENT_VMM_R2_ENDPOINT": "https://example.r2.cloudflarestorage.com",
                 "AGENT_VMM_R2_BUCKET": "cue-release",
                 "AGENT_VMM_R2_PREFIX": "agent-vmm",
                 "AGENT_VMM_UPDATE_BASE_URL": "https://cue-release.afk.surf/agent-vmm",

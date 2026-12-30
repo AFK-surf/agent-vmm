@@ -106,7 +106,7 @@ def build_release_config(env, channel, target):
     base_url = https_base_url(env.get("AGENT_VMM_UPDATE_BASE_URL") or DEFAULT_UPDATE_BASE_URL)
     if not bucket:
         raise ValueError("missing AGENT_VMM_R2_BUCKET")
-    base_prefix = normalize_r2_prefix(env.get("AGENT_VMM_R2_PREFIX", "agent-vmm"))
+    base_prefix = normalize_r2_prefix(env.get("AGENT_VMM_R2_PREFIX") or "agent-vmm")
     prefix = f"{base_prefix}/{channel}" if base_prefix else channel
     _, _, kind = TARGETS[target]
     return {

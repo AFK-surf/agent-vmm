@@ -47,6 +47,7 @@ pub enum VmmEvent {
   PortsConfirmed(String, String)
   ModalClose(ModalKind, Int)
   ReadyForUpdateRestart
+  UpdateRestartBlocked(String)
 }
 
 pub fn should_flush_log_batch(pending_len : Int, first_pending_ms : Int64, now_ms : Int64) -> Bool {
@@ -870,8 +871,11 @@ pub fn NativeWorker::handle(
 
     VmmCmd::PrepareForUpdateRestart => {
       self.stop_streams()
-      let _ = vmm_dev::stop_managed_carrier(self.world, self.endpoint)
-      emit(VmmEvent::ReadyForUpdateRestart)
+      if vmm_dev::stop_managed_carrier(self.world, self.endpoint) {
+        emit(VmmEvent::ReadyForUpdateRestart)
+      } else {
+        emit(VmmEvent::UpdateRestartBlocked("未能停止旧版虚拟机进程，请先停止运行中的虚拟机后再重试"))
+      }
     }
 
     _ => ()

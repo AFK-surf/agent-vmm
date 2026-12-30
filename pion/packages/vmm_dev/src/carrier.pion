@@ -136,12 +136,18 @@ fn ensure_private_dir(w : World, dir : String) -> Result[Unit, String] {
 }
 
 /// Ensure the carrier behind `(lock_path, sock_path)` is alive. If it is not running and a
-/// bundled `agent-vmm-carrier` + `Guest` directory is available, spawn it on demand with
-/// restrained default quotas (4 vCPU / 4 GiB unless overridden via env) and wait for readiness.
+/// bundled `agent-vmm-carrier` + `Guest` directory is available, serialize startup via
+/// `with_state_lock`, spawn it on demand with restrained default quotas (4 vCPU / 4 GiB unless
+/// overridden via env), and wait for readiness.
 pub fn ensure_carrier_running(w : World, lock_path : String, sock_path : String) -> Result[Unit, String] {
   match carrier_alive(w, lock_path) {
     Ok(_) => return Ok(())
     Err(initial_err) => {
+      // Do not hijack an explicitly configured external carrier socket.
+      match env_lookup(w, "VMM_CARRIER_SOCK") {
+        Some(v) if v != "" => return Err(initial_err)
+        _ => ()
+      }
       let (carrier_bin, guest_dir) = match discover_bundled_carrier(w) {
         Some(pair) => pair
         None => return Err(initial_err)
@@ -163,31 +169,37 @@ pub fn ensure_carrier_running(w : World, lock_path : String, sock_path : String)
         Some(v) if v != "" => v
         _ => DEFAULT_MANAGED_CARRIER_MEMORY_BYTES
       }
-      let args = managed_carrier_argv(carrier_bin, guest_dir, instance_dir, sock_path, cpus, mem)
-      let options = proc::SpawnOptions::{
-        ..proc::spawn_options(),
-        stdin: proc::Stdio::Null,
-        stdout: proc::Stdio::Null,
-        stderr: proc::Stdio::Null,
-      }
-      let pid = io(proc::spawn_detached(w, args, options))?
-      let pid_file = instance_dir + "/carrier.pid"
-      let _ = fs::write_file(w, pid_file, (pid.to_string() + "\n").to_bytes())
-
-      let deadline = proc::monotonic_ms(w) + 5000L
-      while proc::monotonic_ms(w) < deadline {
+      with_state_lock(w, instance_dir, fn() {
+        // Re-check inside lock so concurrent GUI/CLI callers never double-spawn or clobber carrier.pid.
         if carrier_alive(w, lock_path).is_ok() {
-          match fs::lstat(w, sock_path) {
-            Ok(_) => return Ok(())
-            Err(_) => ()
+          return Ok(())
+        }
+        let args = managed_carrier_argv(carrier_bin, guest_dir, instance_dir, sock_path, cpus, mem)
+        let options = proc::SpawnOptions::{
+          ..proc::spawn_options(),
+          stdin: proc::Stdio::Null,
+          stdout: proc::Stdio::Null,
+          stderr: proc::Stdio::Null,
+        }
+        let pid = io(proc::spawn_detached(w, args, options))?
+        let pid_file = instance_dir + "/carrier.pid"
+        let _ = fs::write_file(w, pid_file, (pid.to_string() + "\n").to_bytes())
+
+        let deadline = proc::monotonic_ms(w) + 5000L
+        while proc::monotonic_ms(w) < deadline {
+          if carrier_alive(w, lock_path).is_ok() {
+            match fs::lstat(w, sock_path) {
+              Ok(_) => return Ok(())
+              Err(_) => ()
+            }
           }
+          if os::terminated_signal(w) != 0 {
+            return Err("Interrupted while waiting for agent-vmm-carrier")
+          }
+          let _ = os::wait_terminated(w, 50)
         }
-        if os::terminated_signal(w) != 0 {
-          return Err("Interrupted while waiting for agent-vmm-carrier")
-        }
-        let _ = os::wait_terminated(w, 50)
-      }
-      Err("Timed out waiting for bundled agent-vmm-carrier to start")
+        Err("Timed out waiting for bundled agent-vmm-carrier to start")
+      })
     }
   }
 }

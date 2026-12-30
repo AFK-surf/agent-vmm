@@ -38,6 +38,7 @@ gui_app="$bundle_dir/Agent VMM.app"
 test -d "$gui_app"
 test -x "$gui_app/Contents/MacOS/agent-vmm-gui"
 test -x "$gui_app/Contents/Helpers/agent-vmm-carrier"
+test -x "$gui_app/Contents/Helpers/agent-vmm-updater"
 test -x "$gui_app/Contents/Resources/bin/vmm"
 
 echo "==> Installing Agent VMM.app..."
