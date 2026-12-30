@@ -1,0 +1,616 @@
+import "fs"
+import "os"
+import "term"
+
+fn parse_int_strict(s : String) -> Result[Int, String] {
+  let b = s.to_bytes()
+  if b.length() == 0 { return Err("Expected integer, got empty string") }
+  let mut neg = false
+  let mut start = 0
+  if b[0] == 45.to_byte() {
+    neg = true
+    start = 1
+    if b.length() == 1 { return Err("Invalid integer: " + s) }
+  }
+  let mut acc = 0L
+  for i in start..<b.length() {
+    let c = b[i].to_int()
+    if c < 48 || c > 57 { return Err("Invalid integer: " + s) }
+    acc = acc * 10L + (c - 48).to_int64()
+  }
+  Ok(if neg { (-acc).to_int() } else { acc.to_int() })
+}
+
+fn split_by_colon(s : String) -> Array[String] {
+  let parts : Array[String] = []
+  let b = s.to_bytes()
+  let mut start = 0
+  for i in 0..<b.length() {
+    if b[i] == 58.to_byte() {
+      parts.push(str_slice(s, start, i))
+      start = i + 1
+    }
+  }
+  parts.push(str_slice(s, start, b.length()))
+  parts
+}
+
+pub fn parse_port_spec(w : World, spec : String) -> Result[PortForward, String] {
+  let parts = split_by_colon(spec)
+  if parts.length() == 2 {
+    let host_port = parse_int_strict(parts[0])?
+    let guest_port = parse_int_strict(parts[1])?
+    if host_port < 0 || host_port > 65535 || guest_port <= 0 || guest_port > 65535 {
+      return Err("Port out of range in -p " + spec)
+    }
+    let _ = os::stderr_write_str(
+      w,
+      "note: binding port " + host_port.to_string() + " on 127.0.0.1 (loopback-only)\n",
+    )
+    Ok(PortForward::{ listen: "127.0.0.1:" + host_port.to_string(), guest_port })
+  } else if parts.length() == 3 {
+    let bind = parts[0]
+    if bind != "127.0.0.1" {
+      return Err("Non-loopback bind host '" + bind + "' is not supported yet; bind to 127.0.0.1 (or omit host to default to 127.0.0.1)")
+    }
+    let host_port = parse_int_strict(parts[1])?
+    let guest_port = parse_int_strict(parts[2])?
+    if host_port < 0 || host_port > 65535 || guest_port <= 0 || guest_port > 65535 {
+      return Err("Port out of range in -p " + spec)
+    }
+    Ok(PortForward::{ listen: "127.0.0.1:" + host_port.to_string(), guest_port })
+  } else {
+    Err("Invalid port mapping '" + spec + "': expected [127.0.0.1:]host_port:guest_port")
+  }
+}
+
+fn parse_env_flag(w : World, spec : String) -> Result[Option[(String, String)], String] {
+  let eq = find_char(spec, "=")
+  if eq >= 0 {
+    let k = str_slice(spec, 0, eq)
+    if k == "" { return Err("Invalid env flag: " + spec) }
+    let v = str_slice(spec, eq + 1, spec.length())
+    Ok(Some((k, v)))
+  } else {
+    if spec == "" { return Err("Invalid env flag") }
+    match env_lookup(w, spec) {
+      Some(v) => Ok(Some((spec, v)))
+      None => Ok(None)
+    }
+  }
+}
+
+fn is_host_path_source(src : String) -> Bool {
+  src.starts_with("/") || src.starts_with("./") || src.starts_with("../") || src.starts_with("~/") || src == "." || src == ".."
+}
+
+fn resolve_host_source(w : World, src : String) -> Result[String, String] {
+  let expanded = if src.starts_with("~/") {
+    let home = io(os::home_dir(w))?
+    home + str_slice(src, 1, src.length())
+  } else {
+    src
+  }
+  io(fs::canonicalize_existing(w, expanded))
+}
+
+fn parse_volume_flag(
+  w : World,
+  spec : String,
+  mounts : Array[VolumeMountSpec],
+  host_shares : Array[HostShareSpec],
+) -> Result[Unit, String] {
+  let parts = split_by_colon(spec)
+  if parts.length() < 2 || parts.length() > 3 {
+    return Err("Invalid -v spec '" + spec + "': expected <host_dir|vol_name>:<guest_path>[:ro|:rw]")
+  }
+  let src = parts[0]
+  let guest_path = parts[1]
+  if src == "" || !guest_path.starts_with("/") {
+    return Err("Invalid -v spec '" + spec + "': guest_path must be absolute")
+  }
+  let read_only = if parts.length() == 3 {
+    match parts[2] {
+      "ro" => true
+      "rw" => false
+      other => return Err("Invalid mount mode '" + other + "': expected ro or rw")
+    }
+  } else {
+    false
+  }
+  if is_host_path_source(src) {
+    let abs = resolve_host_source(w, src)?
+    let share_id = "share-" + str_slice(sha256_hex(abs.to_bytes()), 0, 12)
+    host_shares.push(HostShareSpec::{ share_id, host_path: abs, guest_path, read_only })
+  } else {
+    mounts.push(VolumeMountSpec::{ volume_id: src, guest_path, read_only })
+  }
+  Ok(())
+}
+
+fn format_ports(ports : Array[PortForward]) -> String {
+  if ports.length() == 0 { return "-" }
+  let mut out = ""
+  for i in 0..<ports.length() {
+    if i > 0 { out = out + "," }
+    out = out + ports[i].listen + "->" + ports[i].guest_port.to_string()
+  }
+  out
+}
+
+fn cmd_run(w : World, endpoint : Endpoint, state_dir : String, registry : String, args : Array[String]) -> Result[Int, String] {
+  let mut name = ""
+  let mut kind = "container"
+  let mut offline = false
+  let mut workdir : Option[String] = None
+  let mut user : Option[String] = None
+  let mut entrypoint : Option[Array[String]] = None
+  let env : Array[(String, String)] = []
+  let mounts : Array[VolumeMountSpec] = []
+  let host_shares : Array[HostShareSpec] = []
+  let ports : Array[PortForward] = []
+  let positional : Array[String] = []
+
+  let mut i = 0
+  let mut after_dash = false
+  while i < args.length() {
+    let a = args[i]
+    if after_dash {
+      positional.push(a)
+      i = i + 1
+      continue
+    }
+    if a == "--" {
+      after_dash = true
+      i = i + 1
+      continue
+    }
+    if positional.length() > 0 {
+      positional.push(a)
+      i = i + 1
+      continue
+    }
+    match a {
+      "-n" | "--name" if i + 1 < args.length() => {
+        name = args[i + 1]
+        i = i + 2
+      }
+      "--kind" if i + 1 < args.length() => {
+        kind = args[i + 1]
+        i = i + 2
+      }
+      "--offline" => {
+        offline = true
+        i = i + 1
+      }
+      "-e" | "--env" if i + 1 < args.length() => {
+        match parse_env_flag(w, args[i + 1])? {
+          Some(pair) => env.push(pair)
+          None => ()
+        }
+        i = i + 2
+      }
+      "-v" | "--volume" if i + 1 < args.length() => {
+        parse_volume_flag(w, args[i + 1], mounts, host_shares)?
+        i = i + 2
+      }
+      "-p" | "--publish" if i + 1 < args.length() => {
+        ports.push(parse_port_spec(w, args[i + 1])?)
+        i = i + 2
+      }
+      "-w" | "--workdir" if i + 1 < args.length() => {
+        workdir = Some(args[i + 1])
+        i = i + 2
+      }
+      "-u" | "--user" if i + 1 < args.length() => {
+        user = Some(args[i + 1])
+        i = i + 2
+      }
+      "--entrypoint" if i + 1 < args.length() => {
+        entrypoint = Some([args[i + 1]])
+        i = i + 2
+      }
+      _ if a.starts_with("-") => return Err("Unknown flag for vmm run: " + a)
+      _ => {
+        positional.push(a)
+        i = i + 1
+      }
+    }
+  }
+
+  if positional.length() == 0 {
+    return Err("Usage: vmm run [-n name] [--kind container|machine] [--offline] [-e K=V] [-v src:dst] [-p port:port] <image> [-- <cmd...>]")
+  }
+  let image = positional[0]
+  let cmd : Option[Array[String]] = if positional.length() > 1 {
+    let arr : Array[String] = []
+    for j in 1..<positional.length() { arr.push(positional[j]) }
+    Some(arr)
+  } else {
+    None
+  }
+
+  let spec = RunSpec::{
+    name,
+    image,
+    kind,
+    internet: !offline,
+    offline_pull: offline,
+    env,
+    entrypoint,
+    command: cmd,
+    workdir,
+    user,
+    mounts,
+    host_shares,
+    ports,
+    registry_override: registry,
+    owner: "cli",
+  }
+  let inst = create_and_run_instance(w, endpoint, state_dir, spec)?
+  io_println(w, inst.id + " (" + inst.name + ") " + inst.kind + " " + inst.status + " ports=" + format_ports(inst.bound_ports))
+  Ok(0)
+}
+
+fn cmd_ps(w : World, endpoint : Endpoint, state_dir : String) -> Result[Int, String] {
+  let state = list_reconciled_state(w, endpoint, state_dir)?
+  io_println(w, "ID\tNAME\tKIND\tSTATUS\tEXIT\tPORTS\tIMAGE")
+  for inst in state.instances {
+    let exit_str = match inst.exit_code {
+      Some(c) => c.to_string()
+      None => "-"
+    }
+    io_println(
+      w,
+      inst.id + "\t" + inst.name + "\t" + inst.kind + "\t" + inst.status + "\t" + exit_str + "\t" + format_ports(inst.bound_ports) + "\t" + inst.image,
+    )
+  }
+  Ok(0)
+}
+
+fn cmd_logs(w : World, endpoint : Endpoint, state_dir : String, args : Array[String]) -> Result[Int, String] {
+  let mut follow = false
+  let mut tail_records = 0L
+  let mut target = ""
+  let mut i = 0
+  while i < args.length() {
+    match args[i] {
+      "-f" | "--follow" => {
+        follow = true
+        i = i + 1
+      }
+      "--tail" if i + 1 < args.length() => {
+        tail_records = parse_int_strict(args[i + 1])?.to_int64()
+        i = i + 2
+      }
+      a if a.starts_with("-") => return Err("Unknown flag for vmm logs: " + a)
+      a => {
+        target = a
+        i = i + 1
+      }
+    }
+  }
+  if target == "" { return Err("Usage: vmm logs [-f] [--tail N] <instance>") }
+  let state = load_state(w, state_dir)?
+  let idx = required(find_instance_index(state, target), "Unknown instance: " + target)?
+  let inst = state.instances[idx]
+  let opts = LogsOptions::{ after_cursor: None, since_unix_nanos: None, tail_records, follow }
+  let mut dropped_total = 0L
+  let _ = stream_logs(w, endpoint, inst.boot, opts, fn(rec) {
+    dropped_total = dropped_total + rec.dropped_records.to_int64()
+    if rec.is_stderr {
+      io(os::stderr_write(w, rec.data))
+    } else {
+      io(os::stdout_write(w, rec.data))
+    }
+  })?
+  if dropped_total > 0L {
+    io(os::stderr_write_str(w, "warning: " + dropped_total.to_string() + " log records dropped\n"))?
+  }
+  Ok(0)
+}
+
+fn cmd_exec(w : World, endpoint : Endpoint, state_dir : String, args : Array[String]) -> Result[Int, String] {
+  let mut interactive = false
+  let mut use_tty = false
+  let mut workdir : Option[String] = None
+  let mut user : Option[String] = None
+  let mut timeout_ms = 0L
+  let env : Array[String] = []
+  let mut target = ""
+  let argv : Array[String] = []
+  let mut after_dash = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if after_dash {
+      argv.push(a)
+      i = i + 1
+      continue
+    }
+    if a == "--" {
+      after_dash = true
+      i = i + 1
+      continue
+    }
+    if target != "" {
+      argv.push(a)
+      i = i + 1
+      continue
+    }
+    match a {
+      "-i" => { interactive = true; i = i + 1 }
+      "-t" => { use_tty = true; i = i + 1 }
+      "-it" | "-ti" => { interactive = true; use_tty = true; i = i + 1 }
+      "-w" | "--workdir" if i + 1 < args.length() => { workdir = Some(args[i + 1]); i = i + 2 }
+      "-u" | "--user" if i + 1 < args.length() => { user = Some(args[i + 1]); i = i + 2 }
+      "-e" | "--env" if i + 1 < args.length() => {
+        match parse_env_flag(w, args[i + 1])? {
+          Some((k, v)) => env.push(k + "=" + v)
+          None => ()
+        }
+        i = i + 2
+      }
+      "--timeout-ms" if i + 1 < args.length() => {
+        timeout_ms = parse_int_strict(args[i + 1])?.to_int64()
+        i = i + 2
+      }
+      _ if a.starts_with("-") => return Err("Unknown flag for vmm exec: " + a)
+      _ => { target = a; i = i + 1 }
+    }
+  }
+  if target == "" || argv.length() == 0 {
+    return Err("Usage: vmm exec [-it] [-w dir] [-e K=V] <instance> -- <cmd...>")
+  }
+  let state = list_reconciled_state(w, endpoint, state_dir)?
+  let idx = required(find_instance_index(state, target), "Unknown instance: " + target)?
+  let inst = state.instances[idx]
+  if inst.status != "running" && inst.status != "quiesced" {
+    return Err("Instance '" + inst.name + "' is not running (status: " + inst.status + ")")
+  }
+  let (rows, cols) = if use_tty {
+    match term::size(w, 0) {
+      Some(sz) => (sz.rows, sz.cols)
+      None => (24, 80)
+    }
+  } else {
+    (0, 0)
+  }
+  let opts = ExecOptions::{
+    command: ExecCommand::{ argv, env, workdir, user },
+    stdin: interactive,
+    tty_rows: rows,
+    tty_cols: cols,
+    use_tty,
+    timeout_ms,
+    max_output_bytes: 0L,
+  }
+  let res = stream_exec(w, endpoint, inst.boot, opts, Bytes::new(0), interactive, ExecSink::Stdio)?
+  if res.stdout_truncated || res.stderr_truncated {
+    let _ = os::stderr_write_str(w, "warning: command output was truncated by guest limit\n")
+  }
+  Ok(res.exit.code)
+}
+
+fn cmd_cp(w : World, endpoint : Endpoint, state_dir : String, args : Array[String]) -> Result[Int, String] {
+  if args.length() != 2 { return Err("Usage: vmm cp <host_path> <id>:<guest_path> | vmm cp <id>:<guest_path> <host_path>") }
+  let src = args[0]
+  let dst = args[1]
+  let src_colon = find_char(src, ":")
+  let dst_colon = find_char(dst, ":")
+  if (src_colon >= 0) == (dst_colon >= 0) {
+    return Err("Exactly one of <src> or <dst> must be <instance>:<guest_path>")
+  }
+  let state = list_reconciled_state(w, endpoint, state_dir)?
+  if dst_colon >= 0 {
+    let target = str_slice(dst, 0, dst_colon)
+    let guest_path = str_slice(dst, dst_colon + 1, dst.length())
+    let idx = required(find_instance_index(state, target), "Unknown instance: " + target)?
+    let inst = state.instances[idx]
+    let data = io(fs::read_file(w, src))?
+    let opts = ExecOptions::{
+      command: ExecCommand::{ argv: ["/bin/sh", "-c", "cat > \"$1\"", "vmm-cp", guest_path], env: [], workdir: None, user: None },
+      stdin: true,
+      tty_rows: 0,
+      tty_cols: 0,
+      use_tty: false,
+      timeout_ms: 60000L,
+      max_output_bytes: 0L,
+    }
+    let out_sink : Array[Bytes] = []
+    let err_sink : Array[Bytes] = []
+    let res = stream_exec(w, endpoint, inst.boot, opts, data, false, ExecSink::Collect(out_sink, err_sink))?
+    for b in err_sink { io(os::stderr_write(w, b))? }
+    if res.exit.code != 0 { return Err("vmm cp upload failed with exit " + res.exit.code.to_string()) }
+    Ok(0)
+  } else {
+    let target = str_slice(src, 0, src_colon)
+    let guest_path = str_slice(src, src_colon + 1, src.length())
+    let idx = required(find_instance_index(state, target), "Unknown instance: " + target)?
+    let inst = state.instances[idx]
+    let chunks : Array[Bytes] = []
+    let err_sink : Array[Bytes] = []
+    let opts = ExecOptions::{
+      command: ExecCommand::{ argv: ["/bin/cat", guest_path], env: [], workdir: None, user: None },
+      stdin: false,
+      tty_rows: 0,
+      tty_cols: 0,
+      use_tty: false,
+      timeout_ms: 60000L,
+      max_output_bytes: 0L,
+    }
+    let res = stream_exec(w, endpoint, inst.boot, opts, Bytes::new(0), false, ExecSink::Collect(chunks, err_sink))?
+    for b in err_sink { io(os::stderr_write(w, b))? }
+    if res.exit.code != 0 { return Err("vmm cp download failed with exit " + res.exit.code.to_string()) }
+    let mut total = 0
+    for c in chunks { total = total + c.length() }
+    let out = Bytes::new(total)
+    let mut off = 0
+    for c in chunks {
+      for j in 0..<c.length() { out[off + j] = c[j] }
+      off = off + c.length()
+    }
+    io(fs::write_file(w, dst, out))?
+    Ok(0)
+  }
+}
+
+fn cmd_images(w : World, state_dir : String) -> Result[Int, String] {
+  let state = load_state(w, state_dir)?
+  io_println(w, "REFERENCE\tDIGEST\tSIZE")
+  for img in state.images {
+    io_println(w, img.reference + "\tsha256:" + str_slice(img.digest_hex, 0, 12) + "\t" + img.physical_bytes.to_string())
+  }
+  Ok(0)
+}
+
+fn cmd_volumes(w : World, endpoint : Endpoint, state_dir : String, args : Array[String]) -> Result[Int, String] {
+  if args.length() == 2 && args[0] == "rm" {
+    let removed = remove_existing_volume(w, endpoint, state_dir, args[1])?
+    io_println(w, "removed " + removed)
+    return Ok(0)
+  }
+  let state = load_state(w, state_dir)?
+  io_println(w, "NAME\tSCOPE\tQUOTA_BYTES")
+  for vol in state.volumes {
+    io_println(w, vol.name + "\t" + vol.scope_id + "\t" + vol.quota_bytes.to_string())
+  }
+  Ok(0)
+}
+
+fn slice_args(args : Array[String], start : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in start..<args.length() { out.push(args[i]) }
+  out
+}
+
+fn usage_text() -> String {
+  "Usage: vmm [--state-dir DIR] [--dom0-sock SOCK | --carrier-sock SOCK --carrier-lock LOCK] [--registry URL] <command>\n" +
+  "Commands:\n" +
+  "  run [options] <image> [-- <cmd...>]   Run container or machine (default: PublicInternet; --offline disables egress & pull; -p binds 127.0.0.1 only)\n" +
+  "  ps                                    List instances reconciled with dom0 Inspect/InspectExit\n" +
+  "  logs [-f] [--tail N] <id>             Stream logs via Guest StreamLogs\n" +
+  "  exec [-it] <id> -- <cmd...>           Execute command via Guest StreamExec\n" +
+  "  sh <id>                               Interactive shell alias (vmm exec -it <id> -- /bin/sh)\n" +
+  "  start <id>                            Start or restart a stopped/exited instance\n" +
+  "  stop [-f] <id>                        Stop an instance (preserves disk)\n" +
+  "  rm [-f] <id>                          Irreversibly remove a stopped instance and its disk\n" +
+  "  images                                List locally cached images\n" +
+  "  volumes [rm <name>]                   List or remove unused persistent volumes\n" +
+  "  cp <src> <dst>                        Copy files between host and instance\n" +
+  "  mcp [--allow-internet]                Start 6-tool stdio JSON-RPC MCP server\n"
+}
+
+pub fn cli_main(w : World) -> Int {
+  let _ = os::install_terminate_handler(w)
+  let args = world_args(w)
+  let mut state_dir = default_state_dir(w)
+  let mut dom0_sock = ""
+  let mut carrier_sock = ""
+  let mut carrier_lock = ""
+  let mut registry = env_lookup(w, "VMM_REGISTRY_URL").unwrap_or("")
+
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--state-dir" if i + 1 < args.length() => { state_dir = args[i + 1]; i = i + 2 }
+      "--dom0-sock" if i + 1 < args.length() => { dom0_sock = args[i + 1]; i = i + 2 }
+      "--carrier-sock" if i + 1 < args.length() => { carrier_sock = args[i + 1]; i = i + 2 }
+      "--carrier-lock" if i + 1 < args.length() => { carrier_lock = args[i + 1]; i = i + 2 }
+      "--registry" if i + 1 < args.length() => { registry = args[i + 1]; i = i + 2 }
+      _ => break
+    }
+  }
+
+  if i >= args.length() || args[i] == "-h" || args[i] == "--help" {
+    io_println(w, usage_text())
+    return 0
+  }
+
+  let endpoint = if carrier_sock != "" {
+    Endpoint::Carrier(carrier_lock, carrier_sock)
+  } else if dom0_sock != "" {
+    Endpoint::Linux(dom0_sock)
+  } else {
+    default_endpoint(w, state_dir)
+  }
+
+  let cmd = args[i]
+  let rest = slice_args(args, i + 1)
+  let result : Result[Int, String] = match cmd {
+    "run" => cmd_run(w, endpoint, state_dir, registry, rest)
+    "ps" => cmd_ps(w, endpoint, state_dir)
+    "logs" => cmd_logs(w, endpoint, state_dir, rest)
+    "exec" => cmd_exec(w, endpoint, state_dir, rest)
+    "sh" => {
+      if rest.length() != 1 {
+        Err("Usage: vmm sh <instance>")
+      } else {
+        cmd_exec(w, endpoint, state_dir, ["-it", rest[0], "--", "/bin/sh"])
+      }
+    }
+    "start" => {
+      if rest.length() != 1 {
+        Err("Usage: vmm start <instance>")
+      } else {
+        match start_existing_instance(w, endpoint, state_dir, rest[0]) {
+          Ok(inst) => {
+            io_println(w, inst.id + " (" + inst.name + ") " + inst.status + " ports=" + format_ports(inst.bound_ports))
+            Ok(0)
+          }
+          Err(e) => Err(e)
+        }
+      }
+    }
+    "stop" => {
+      let mut force = false
+      let mut target = ""
+      for a in rest {
+        if a == "-f" || a == "--force" { force = true } else { target = a }
+      }
+      if target == "" {
+        Err("Usage: vmm stop [-f] <instance>")
+      } else {
+        match stop_existing_instance(w, endpoint, state_dir, target, force) {
+          Ok(inst) => { io_println(w, inst.id + " stopped"); Ok(0) }
+          Err(e) => Err(e)
+        }
+      }
+    }
+    "rm" => {
+      let mut force = false
+      let mut target = ""
+      for a in rest {
+        if a == "-f" || a == "--force" { force = true } else { target = a }
+      }
+      if target == "" {
+        Err("Usage: vmm rm [-f] <instance>")
+      } else {
+        match remove_existing_instance(w, endpoint, state_dir, target, force) {
+          Ok(id) => { io_println(w, "removed " + id); Ok(0) }
+          Err(e) => Err(e)
+        }
+      }
+    }
+    "images" => cmd_images(w, state_dir)
+    "volumes" => cmd_volumes(w, endpoint, state_dir, rest)
+    "cp" => cmd_cp(w, endpoint, state_dir, rest)
+    "mcp" => {
+      let mut allow_internet = false
+      for a in rest {
+        if a == "--allow-internet" { allow_internet = true }
+        else { return { let _ = os::stderr_write_str(w, "Unknown flag for vmm mcp: " + a + "\n"); 1 } }
+      }
+      mcp_serve(w, endpoint, state_dir, registry, allow_internet)
+    }
+    _ => Err("Unknown command '" + cmd + "'\n" + usage_text())
+  }
+
+  match result {
+    Ok(code) => code
+    Err(err) => {
+      write_stderr_bounded(w, "error: " + err + "\n", 500L)
+      1
+    }
+  }
+}

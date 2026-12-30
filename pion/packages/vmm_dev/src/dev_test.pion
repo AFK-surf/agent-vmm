@@ -1,0 +1,136 @@
+import "json"
+
+fn ok_or_panic[T](r : Result[T, String]) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("unexpected error: " + e)
+  }
+}
+
+fn some_or_panic[T](o : Option[T]) -> T {
+  match o {
+    Some(v) => v
+    None => panic("unexpected None")
+  }
+}
+
+test "sha256 one-shot and streaming match RFC 6234 vectors" {
+  let empty = sha256_hex("".to_bytes())
+  assert(empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty sha256")
+  let abc = sha256_hex("abc".to_bytes())
+  assert(abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "abc sha256")
+  let two_block_str = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+  let two_block = sha256_hex(two_block_str.to_bytes())
+  assert(two_block == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "two-block sha256")
+
+  let h = sha256_new()
+  sha256_update(h, "abcdbcdecdefdefg".to_bytes())
+  sha256_update(h, "efghfghighijhijk".to_bytes())
+  sha256_update(h, "ijkljklmklmnlmnomnopnopq".to_bytes())
+  assert(sha256_finalize_hex(h) == two_block, "streaming sha256 matches one-shot")
+}
+
+test "postcard encodes client frames and strictly decodes server frames" {
+  let data_frame = ok_or_panic(encode_client_data("hi".to_bytes()))
+  assert(data_frame.length() == 4, "data frame len")
+  assert(data_frame[0].to_int() == 1 && data_frame[1].to_int() == 2, "data tag/len")
+
+  let end_frame = encode_client_end()
+  assert(end_frame.length() == 1 && end_frame[0].to_int() == 2, "end frame")
+
+  let kill_frame = encode_client_signal(GuestSignal::Kill)
+  assert(kill_frame.length() == 2 && kill_frame[0].to_int() == 3 && kill_frame[1].to_int() == 1, "kill frame")
+
+  let resize_frame = ok_or_panic(encode_client_resize(24, 80))
+  assert(resize_frame.length() == 3 && resize_frame[0].to_int() == 4 && resize_frame[1].to_int() == 24 && resize_frame[2].to_int() == 80, "resize frame")
+
+  let exec_done = Bytes::new(10)
+  exec_done[0] = 5.to_byte()
+  exec_done[1] = 0.to_byte()
+  exec_done[2] = 2.to_byte()
+  match ok_or_panic(decode_server_frame(exec_done)) {
+    ServerFrame::DoneOk(GuestReply::Exec(res)) => {
+      assert(res.exit.code == 0, "exit code 0")
+      assert(res.timed_out == false, "not timed out")
+    }
+    _ => assert(false, "expected DoneOk(Exec)")
+  }
+
+  // Reply::Logs = 14 accepted
+  let logs_done = Bytes::new(5)
+  logs_done[0] = 5.to_byte()
+  logs_done[1] = 0.to_byte()
+  logs_done[2] = 14.to_byte()
+  logs_done[3] = 7.to_byte()
+  logs_done[4] = 1.to_byte()
+  match ok_or_panic(decode_server_frame(logs_done)) {
+    ServerFrame::DoneOk(GuestReply::Logs(end)) => {
+      assert(end.next_cursor.to_int64() == 7L, "next cursor 7")
+      assert(end.ended == true, "ended true")
+    }
+    _ => assert(false, "expected DoneOk(Logs)")
+  }
+
+  // Variant 13 (WorkspaceExport) must be rejected for Logs
+  let bad_logs = Bytes::new(5)
+  bad_logs[0] = 5.to_byte()
+  bad_logs[1] = 0.to_byte()
+  bad_logs[2] = 13.to_byte()
+  bad_logs[3] = 7.to_byte()
+  bad_logs[4] = 1.to_byte()
+  assert(decode_server_frame(bad_logs).is_err(), "variant 13 rejected")
+
+  // Trailing byte must be rejected
+  let trailing = Bytes::new(6)
+  for i in 0..<5 { trailing[i] = logs_done[i] }
+  trailing[5] = 0.to_byte()
+  assert(decode_server_frame(trailing).is_err(), "trailing bytes rejected")
+
+  // ErrorCode 11 (Internal) accepted; 12 rejected
+  let err_ok = Bytes::new(4)
+  err_ok[0] = 5.to_byte()
+  err_ok[1] = 1.to_byte()
+  err_ok[2] = 11.to_byte()
+  err_ok[3] = 0.to_byte()
+  assert(decode_server_frame(err_ok).is_ok(), "ErrorCode 11 accepted")
+
+  let err_bad = Bytes::new(4)
+  err_bad[0] = 5.to_byte()
+  err_bad[1] = 1.to_byte()
+  err_bad[2] = 12.to_byte()
+  err_bad[3] = 0.to_byte()
+  assert(decode_server_frame(err_bad).is_err(), "ErrorCode 12 rejected")
+}
+
+test "parse_image_ref handles docker hub, custom registries, and tag@digest" {
+  let pg = ok_or_panic(parse_image_ref("postgres:17"))
+  assert(pg.registry == "registry-1.docker.io", "pg registry")
+  assert(pg.repository == "library/postgres", "pg repo")
+  assert(pg.reference == "17", "pg tag")
+
+  let pinned = ok_or_panic(parse_image_ref("postgres:17@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+  assert(pinned.registry == "registry-1.docker.io", "pinned registry")
+  assert(pinned.repository == "library/postgres", "pinned repo strips :17 tag")
+  assert(pinned.reference == "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "pinned digest")
+
+  let ghcr = ok_or_panic(parse_image_ref("ghcr.io/afk-surf/demo:v2@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+  assert(ghcr.registry == "ghcr.io", "ghcr registry")
+  assert(ghcr.repository == "afk-surf/demo", "ghcr repo strips :v2 tag")
+  assert(ghcr.reference == "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "ghcr digest")
+}
+
+test "mcp schema enforces 6 tools and physical host boundaries" {
+  let offline_tools = mcp_tools_schema(false)
+  let offline_str = json::stringify(offline_tools)
+  assert(some_or_panic(json::as_arr(offline_tools)).length() == 6, "6 tools offline")
+  assert(!offline_str.contains("\"internet\""), "no internet offline")
+  assert(!offline_str.contains("host_path"), "no host_path offline")
+  assert(!offline_str.contains("bind_host"), "no bind_host offline")
+
+  let online_tools = mcp_tools_schema(true)
+  let online_str = json::stringify(online_tools)
+  assert(some_or_panic(json::as_arr(online_tools)).length() == 6, "6 tools online")
+  assert(online_str.contains("\"internet\""), "has internet online")
+  assert(!online_str.contains("host_path"), "no host_path online")
+  assert(!online_str.contains("bind_host"), "no bind_host online")
+}

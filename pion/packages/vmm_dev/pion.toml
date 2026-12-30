@@ -1,0 +1,18 @@
+[package]
+name = "vmm_dev"
+version = "0.1.0"
+
+[dependencies]
+ioerr = { std = true }
+fs = { std = true }
+dial = { std = true }
+fetch = { std = true }
+json = { std = true }
+os = { std = true }
+proc = { std = true }
+rand = { std = true }
+term = { std = true }
+thread = { std = true }
+
+[link]
+c_sources = ["native/poll_write.c"]

@@ -1,0 +1,5 @@
+import "vmm_dev"
+
+pub fn main(w : World) -> Int {
+  vmm_dev::cli_main(w)
+}

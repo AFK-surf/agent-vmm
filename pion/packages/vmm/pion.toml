@@ -1,0 +1,6 @@
+[package]
+name = "vmm"
+version = "0.1.0"
+
+[dependencies]
+vmm_dev = { path = "../vmm_dev" }

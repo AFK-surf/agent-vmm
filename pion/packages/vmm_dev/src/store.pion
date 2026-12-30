@@ -1,0 +1,1302 @@
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+import "rand"
+
+pub let DEFAULT_SCOPE_ID : String = "dev-local"
+pub let DEFAULT_DISK_QUOTA : Int64 = 4294967296L
+pub let DEFAULT_VOLUME_QUOTA : Int64 = 2147483648L
+pub let DEFAULT_LOG_LIMIT : Int64 = 16777216L
+
+pub struct CachedImage {
+  pub reference : String
+  pub canonical : String
+  pub digest_hex : String
+  pub extent_id : String
+  pub physical_bytes : Int64
+  pub entrypoint : Array[String]
+  pub cmd : Array[String]
+  pub env : Array[String]
+  pub workdir : String
+  pub user : String
+}
+
+pub struct StoredVolume {
+  pub name : String
+  pub scope_id : String
+  pub quota_bytes : Int64
+  pub owner_uid : Int
+  pub owner_gid : Int
+  pub mode : Int
+  pub owner : String
+}
+
+pub struct VolumeMountSpec {
+  pub volume_id : String
+  pub guest_path : String
+  pub read_only : Bool
+}
+
+pub struct HostShareSpec {
+  pub share_id : String
+  pub host_path : String
+  pub guest_path : String
+  pub read_only : Bool
+}
+
+pub struct InstanceRecord {
+  pub id : String
+  pub name : String
+  pub kind : String
+  pub image : String
+  pub manifest_digest_hex : String
+  pub extent_id : String
+  pub physical_bytes : Int64
+  pub scope_id : String
+  pub generation_id : String
+  pub overlay_extent : String
+  pub internet : Bool
+  pub env : Array[(String, String)]
+  pub entrypoint : Option[Array[String]]
+  pub command : Option[Array[String]]
+  pub workdir : Option[String]
+  pub user : Option[String]
+  pub mounts : Array[VolumeMountSpec]
+  pub host_shares : Array[HostShareSpec]
+  pub desired_ports : Array[PortForward]
+  pub mut bound_ports : Array[PortForward]
+  pub mut boot : BootIdentity
+  pub mut status : String
+  pub mut exit_code : Option[Int]
+  pub mut vm_id : String
+  pub owner : String
+}
+
+pub struct DevState {
+  pub images : Array[CachedImage]
+  pub volumes : Array[StoredVolume]
+  pub instances : Array[InstanceRecord]
+}
+
+pub struct RunSpec {
+  pub name : String
+  pub image : String
+  pub kind : String
+  pub internet : Bool
+  pub offline_pull : Bool
+  pub env : Array[(String, String)]
+  pub entrypoint : Option[Array[String]]
+  pub command : Option[Array[String]]
+  pub workdir : Option[String]
+  pub user : Option[String]
+  pub mounts : Array[VolumeMountSpec]
+  pub host_shares : Array[HostShareSpec]
+  pub ports : Array[PortForward]
+  pub registry_override : String
+  pub owner : String
+}
+
+fn empty_state() -> DevState {
+  DevState::{ images: [], volumes: [], instances: [] }
+}
+
+fn state_file_path(state_dir : String) -> String {
+  state_dir + "/dev-state.json"
+}
+
+fn ensure_state_dir(w : World, state_dir : String) -> Result[Unit, String] {
+  match fs::lstat(w, state_dir) {
+    Ok(_) => Ok(())
+    Err(e) if ioerr::is_not_found(e) => io(fs::create_dir_all(w, state_dir))
+    Err(e) => Err(e.to_string())
+  }
+}
+
+pub fn with_state_lock[T](w : World, state_dir : String, op : () -> Result[T, String]) -> Result[T, String] {
+  ensure_state_dir(w, state_dir)?
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, mode: 0x180 }
+  let lock = io(fs::open(w, state_dir + "/dev-state.lock", opts))?
+  let deadline = proc::monotonic_ms(w) + 15000L
+  let mut acquired = false
+  while !acquired {
+    match fs::try_lock_whole(w, lock) {
+      Ok(true) => acquired = true
+      Ok(false) => {
+        if proc::monotonic_ms(w) >= deadline {
+          let _ = fs::close(w, lock)
+          return Err("Timed out acquiring developer state lock")
+        }
+        let _ = os::wait_terminated(w, 25)
+      }
+      Err(e) => {
+        let _ = fs::close(w, lock)
+        return Err(e.to_string())
+      }
+    }
+  }
+  let res = op()
+  let _ = fs::unlock(w, lock)
+  let _ = fs::close(w, lock)
+  res
+}
+
+fn str_arr_field(obj : json::JsonValue, key : String) -> Array[String] {
+  let out : Array[String] = []
+  match json::obj_get(obj, key) {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          match json::as_str(item) {
+            Some(s) => out.push(s)
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  out
+}
+
+fn opt_str_arr_field(obj : json::JsonValue, key : String) -> Option[Array[String]] {
+  match json::obj_get(obj, key) {
+    Some(json::JsonValue::JNull) => None
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        let out : Array[String] = []
+        for item in arr {
+          match json::as_str(item) {
+            Some(s) => out.push(s)
+            None => ()
+          }
+        }
+        Some(out)
+      }
+      None => None
+    }
+    None => None
+  }
+}
+
+fn opt_str_field(obj : json::JsonValue, key : String) -> Option[String] {
+  match json::obj_get(obj, key) {
+    Some(json::JsonValue::JStr(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn opt_int_field(obj : json::JsonValue, key : String) -> Option[Int] {
+  match json::obj_get(obj, key) {
+    Some(v) => match json::as_int(v) {
+      Some(n) => Some(n.to_int())
+      None => None
+    }
+    None => None
+  }
+}
+
+fn parse_cached_image(jval : json::JsonValue) -> Result[CachedImage, String] {
+  Ok(CachedImage::{
+    reference: json_text(jval, "reference")?,
+    canonical: json_text(jval, "canonical")?,
+    digest_hex: json_text(jval, "digest_hex")?,
+    extent_id: json_text(jval, "extent_id")?,
+    physical_bytes: required(json::as_int(json_field(jval, "physical_bytes")?), "Invalid physical_bytes")?,
+    entrypoint: str_arr_field(jval, "entrypoint"),
+    cmd: str_arr_field(jval, "cmd"),
+    env: str_arr_field(jval, "env"),
+    workdir: json::as_str(json::obj_get(jval, "workdir").unwrap_or(json::JsonValue::JNull)).unwrap_or(""),
+    user: json::as_str(json::obj_get(jval, "user").unwrap_or(json::JsonValue::JNull)).unwrap_or(""),
+  })
+}
+
+fn encode_cached_image(img : CachedImage) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("reference", json::JsonValue::JStr(img.reference)),
+    json::field("canonical", json::JsonValue::JStr(img.canonical)),
+    json::field("digest_hex", json::JsonValue::JStr(img.digest_hex)),
+    json::field("extent_id", json::JsonValue::JStr(img.extent_id)),
+    json::field("physical_bytes", json::JsonValue::JInt(img.physical_bytes)),
+    json::field("entrypoint", str_array_to_json(img.entrypoint)),
+    json::field("cmd", str_array_to_json(img.cmd)),
+    json::field("env", str_array_to_json(img.env)),
+    json::field("workdir", json::JsonValue::JStr(img.workdir)),
+    json::field("user", json::JsonValue::JStr(img.user)),
+  ])
+}
+
+fn parse_stored_volume(jval : json::JsonValue) -> Result[StoredVolume, String] {
+  Ok(StoredVolume::{
+    name: json_text(jval, "name")?,
+    scope_id: json_text(jval, "scope_id")?,
+    quota_bytes: required(json::as_int(json_field(jval, "quota_bytes")?), "Invalid quota_bytes")?,
+    owner_uid: json::as_int(json::obj_get(jval, "owner_uid").unwrap_or(json::JsonValue::JNull)).unwrap_or(0L).to_int(),
+    owner_gid: json::as_int(json::obj_get(jval, "owner_gid").unwrap_or(json::JsonValue::JNull)).unwrap_or(0L).to_int(),
+    mode: json::as_int(json::obj_get(jval, "mode").unwrap_or(json::JsonValue::JNull)).unwrap_or(493L).to_int(),
+    owner: json::as_str(json::obj_get(jval, "owner").unwrap_or(json::JsonValue::JNull)).unwrap_or("cli"),
+  })
+}
+
+fn encode_stored_volume(vol : StoredVolume) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr(vol.name)),
+    json::field("scope_id", json::JsonValue::JStr(vol.scope_id)),
+    json::field("quota_bytes", json::JsonValue::JInt(vol.quota_bytes)),
+    json::field("owner_uid", json::JsonValue::JInt(vol.owner_uid.to_int64())),
+    json::field("owner_gid", json::JsonValue::JInt(vol.owner_gid.to_int64())),
+    json::field("mode", json::JsonValue::JInt(vol.mode.to_int64())),
+    json::field("owner", json::JsonValue::JStr(vol.owner)),
+  ])
+}
+
+fn parse_env_pairs(jval : json::JsonValue) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match json::obj_get(jval, "env") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          match json::as_arr(item) {
+            Some(pair) if pair.length() == 2 => {
+              let k = json::as_str(pair[0]).unwrap_or("")
+              let vl = json::as_str(pair[1]).unwrap_or("")
+              if k != "" { out.push((k, vl)) }
+            }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  out
+}
+
+fn parse_mounts(jval : json::JsonValue) -> Array[VolumeMountSpec] {
+  let out : Array[VolumeMountSpec] = []
+  match json::obj_get(jval, "mounts") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          let vid = json::as_str(json::obj_get(item, "volume_id").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+          let gp = json::as_str(json::obj_get(item, "guest_path").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+          let ro = json::as_bool(json::obj_get(item, "read_only").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+          if vid != "" && gp != "" { out.push(VolumeMountSpec::{ volume_id: vid, guest_path: gp, read_only: ro }) }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  out
+}
+
+fn parse_host_shares(jval : json::JsonValue) -> Array[HostShareSpec] {
+  let out : Array[HostShareSpec] = []
+  match json::obj_get(jval, "host_shares") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          let sid = json::as_str(json::obj_get(item, "share_id").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+          let hp = json::as_str(json::obj_get(item, "host_path").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+          let gp = json::as_str(json::obj_get(item, "guest_path").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+          let ro = json::as_bool(json::obj_get(item, "read_only").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+          if sid != "" && hp != "" && gp != "" {
+            out.push(HostShareSpec::{ share_id: sid, host_path: hp, guest_path: gp, read_only: ro })
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  out
+}
+
+fn parse_ports_field(jval : json::JsonValue, key : String) -> Array[PortForward] {
+  let out : Array[PortForward] = []
+  match json::obj_get(jval, key) {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          let listen = json::as_str(json::obj_get(item, "listen").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+          let gp = json::as_int(json::obj_get(item, "guest_port").unwrap_or(json::JsonValue::JNull)).unwrap_or(0L).to_int()
+          if listen != "" && gp > 0 { out.push(PortForward::{ listen, guest_port: gp }) }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  out
+}
+
+fn parse_instance(jval : json::JsonValue) -> Result[InstanceRecord, String] {
+  Ok(InstanceRecord::{
+    id: json_text(jval, "id")?,
+    name: json_text(jval, "name")?,
+    kind: json_text(jval, "kind")?,
+    image: json_text(jval, "image")?,
+    manifest_digest_hex: json_text(jval, "manifest_digest_hex")?,
+    extent_id: json_text(jval, "extent_id")?,
+    physical_bytes: required(json::as_int(json_field(jval, "physical_bytes")?), "Invalid physical_bytes")?,
+    scope_id: json_text(jval, "scope_id")?,
+    generation_id: json_text(jval, "generation_id")?,
+    overlay_extent: json_text(jval, "overlay_extent")?,
+    internet: json::as_bool(json::obj_get(jval, "internet").unwrap_or(json::JsonValue::JNull)).unwrap_or(false),
+    env: parse_env_pairs(jval),
+    entrypoint: opt_str_arr_field(jval, "entrypoint"),
+    command: opt_str_arr_field(jval, "command"),
+    workdir: opt_str_field(jval, "workdir"),
+    user: opt_str_field(jval, "user"),
+    mounts: parse_mounts(jval),
+    host_shares: parse_host_shares(jval),
+    desired_ports: parse_ports_field(jval, "desired_ports"),
+    bound_ports: parse_ports_field(jval, "bound_ports"),
+    boot: parse_boot(json_field(jval, "boot")?)?,
+    status: json_text(jval, "status")?,
+    exit_code: opt_int_field(jval, "exit_code"),
+    vm_id: json::as_str(json::obj_get(jval, "vm_id").unwrap_or(json::JsonValue::JNull)).unwrap_or(""),
+    owner: json::as_str(json::obj_get(jval, "owner").unwrap_or(json::JsonValue::JNull)).unwrap_or("cli"),
+  })
+}
+
+fn encode_ports(ports : Array[PortForward]) -> json::JsonValue {
+  let arr : Array[json::JsonValue] = []
+  for p in ports {
+    arr.push(json::JsonValue::JObj([
+      json::field("listen", json::JsonValue::JStr(p.listen)),
+      json::field("guest_port", json::JsonValue::JInt(p.guest_port.to_int64())),
+    ]))
+  }
+  json::JsonValue::JArr(arr)
+}
+
+fn encode_opt_str_arr(v : Option[Array[String]]) -> json::JsonValue {
+  match v {
+    Some(arr) => str_array_to_json(arr)
+    None => json::JsonValue::JNull
+  }
+}
+
+fn encode_instance(inst : InstanceRecord) -> json::JsonValue {
+  let env_arr : Array[json::JsonValue] = []
+  for pair in inst.env {
+    let (k, v) = pair
+    env_arr.push(json::JsonValue::JArr([json::JsonValue::JStr(k), json::JsonValue::JStr(v)]))
+  }
+  let mnt_arr : Array[json::JsonValue] = []
+  for m in inst.mounts {
+    mnt_arr.push(json::JsonValue::JObj([
+      json::field("volume_id", json::JsonValue::JStr(m.volume_id)),
+      json::field("guest_path", json::JsonValue::JStr(m.guest_path)),
+      json::field("read_only", json::JsonValue::JBool(m.read_only)),
+    ]))
+  }
+  let hs_arr : Array[json::JsonValue] = []
+  for h in inst.host_shares {
+    hs_arr.push(json::JsonValue::JObj([
+      json::field("share_id", json::JsonValue::JStr(h.share_id)),
+      json::field("host_path", json::JsonValue::JStr(h.host_path)),
+      json::field("guest_path", json::JsonValue::JStr(h.guest_path)),
+      json::field("read_only", json::JsonValue::JBool(h.read_only)),
+    ]))
+  }
+  let exit_json = match inst.exit_code {
+    Some(c) => json::JsonValue::JInt(c.to_int64())
+    None => json::JsonValue::JNull
+  }
+  json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(inst.id)),
+    json::field("name", json::JsonValue::JStr(inst.name)),
+    json::field("kind", json::JsonValue::JStr(inst.kind)),
+    json::field("image", json::JsonValue::JStr(inst.image)),
+    json::field("manifest_digest_hex", json::JsonValue::JStr(inst.manifest_digest_hex)),
+    json::field("extent_id", json::JsonValue::JStr(inst.extent_id)),
+    json::field("physical_bytes", json::JsonValue::JInt(inst.physical_bytes)),
+    json::field("scope_id", json::JsonValue::JStr(inst.scope_id)),
+    json::field("generation_id", json::JsonValue::JStr(inst.generation_id)),
+    json::field("overlay_extent", json::JsonValue::JStr(inst.overlay_extent)),
+    json::field("internet", json::JsonValue::JBool(inst.internet)),
+    json::field("env", json::JsonValue::JArr(env_arr)),
+    json::field("entrypoint", encode_opt_str_arr(inst.entrypoint)),
+    json::field("command", encode_opt_str_arr(inst.command)),
+    json::field("workdir", opt_str_to_json(inst.workdir)),
+    json::field("user", opt_str_to_json(inst.user)),
+    json::field("mounts", json::JsonValue::JArr(mnt_arr)),
+    json::field("host_shares", json::JsonValue::JArr(hs_arr)),
+    json::field("desired_ports", encode_ports(inst.desired_ports)),
+    json::field("bound_ports", encode_ports(inst.bound_ports)),
+    json::field("boot", boot_to_json(inst.boot)),
+    json::field("status", json::JsonValue::JStr(inst.status)),
+    json::field("exit_code", exit_json),
+    json::field("vm_id", json::JsonValue::JStr(inst.vm_id)),
+    json::field("owner", json::JsonValue::JStr(inst.owner)),
+  ])
+}
+
+pub fn load_state(w : World, state_dir : String) -> Result[DevState, String] {
+  let path = state_file_path(state_dir)
+  let raw = match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(e) if ioerr::is_not_found(e) => return Ok(empty_state())
+    Err(e) => return Err(e.to_string())
+  }
+  let parsed = json::parse(raw)?
+  let images : Array[CachedImage] = []
+  match json::obj_get(parsed, "images") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => { for item in arr { images.push(parse_cached_image(item)?) } }
+      None => ()
+    }
+    None => ()
+  }
+  let volumes : Array[StoredVolume] = []
+  match json::obj_get(parsed, "volumes") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => { for item in arr { volumes.push(parse_stored_volume(item)?) } }
+      None => ()
+    }
+    None => ()
+  }
+  let instances : Array[InstanceRecord] = []
+  match json::obj_get(parsed, "instances") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => { for item in arr { instances.push(parse_instance(item)?) } }
+      None => ()
+    }
+    None => ()
+  }
+  Ok(DevState::{ images, volumes, instances })
+}
+
+pub fn save_state(w : World, state_dir : String, state : DevState) -> Result[Unit, String] {
+  ensure_state_dir(w, state_dir)?
+  let img_arr : Array[json::JsonValue] = []
+  for img in state.images { img_arr.push(encode_cached_image(img)) }
+  let vol_arr : Array[json::JsonValue] = []
+  for vol in state.volumes { vol_arr.push(encode_stored_volume(vol)) }
+  let inst_arr : Array[json::JsonValue] = []
+  for inst in state.instances { inst_arr.push(encode_instance(inst)) }
+  let root = json::JsonValue::JObj([
+    json::field("version", json::JsonValue::JInt(1L)),
+    json::field("images", json::JsonValue::JArr(img_arr)),
+    json::field("volumes", json::JsonValue::JArr(vol_arr)),
+    json::field("instances", json::JsonValue::JArr(inst_arr)),
+  ])
+  let tmp = state_dir + "/dev-state.json.tmp." + io(rand::random_hex(w, 6))?
+  io(fs::write_file(w, tmp, json::stringify(root).to_bytes()))?
+  io(fs::rename(w, tmp, state_file_path(state_dir)))
+}
+
+pub fn find_instance_index(state : DevState, query : String) -> Option[Int] {
+  for i in 0..<state.instances.length() {
+    let inst = state.instances[i]
+    if inst.id == query || inst.name == query { return Some(i) }
+  }
+  None
+}
+
+pub fn reconcile_state(w : World, endpoint : Endpoint, state : DevState) -> Result[Unit, String] {
+  let live = inspect(w, endpoint)?
+  for i in 0..<state.instances.length() {
+    let inst = state.instances[i]
+    let mut found : Option[LiveVm] = None
+    for vm in live {
+      match vm.boot {
+        Some(b) if boot_equals(b, inst.boot) => {
+          found = Some(vm)
+          break
+        }
+        _ => ()
+      }
+    }
+    match found {
+      Some(vm) if vm.state == "verified" => {
+        inst.status = if vm.quiesced { "quiesced" } else { "running" }
+        inst.vm_id = vm.vm_id
+        inst.exit_code = None
+      }
+      Some(vm) => {
+        // retiring / unverified must NOT be treated as running.
+        inst.status = vm.state
+        inst.vm_id = vm.vm_id
+      }
+      None => {
+        if inst.status == "unknown" || inst.status == "starting" {
+          // in_flight_unknown: never treat InspectExit=Missing/null as confirmed_stopped
+          // because a queued Start waiting on a volume lock also reports Missing.
+          // Only explicit Exit code or explicit Destroy(old_boot) exits unknown.
+          match inspect_exit(w, endpoint, inst.boot) {
+            Ok(Some(code)) => {
+              inst.status = "exited"
+              inst.exit_code = Some(code)
+              inst.bound_ports = []
+            }
+            _ => {
+              inst.status = "unknown"
+            }
+          }
+        } else if inst.status == "running" || inst.status == "quiesced" || inst.status == "retiring" || inst.status == "unverified" {
+          match inspect_exit(w, endpoint, inst.boot) {
+            Ok(Some(code)) => {
+              inst.status = "exited"
+              inst.exit_code = Some(code)
+              inst.bound_ports = []
+            }
+            Ok(None) => {
+              inst.status = "stopped"
+              inst.exit_code = None
+              inst.bound_ports = []
+            }
+            Err(_) => {
+              inst.status = "unknown"
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+pub fn list_reconciled_state(w : World, endpoint : Endpoint, state_dir : String) -> Result[DevState, String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    reconcile_state(w, endpoint, state)?
+    save_state(w, state_dir, state)?
+    Ok(state)
+  })
+}
+
+fn find_cached_image(state : DevState, raw_ref : String, canonical : String) -> Option[CachedImage] {
+  for img in state.images {
+    if img.reference == raw_ref || img.canonical == canonical || img.digest_hex == raw_ref {
+      return Some(img)
+    }
+  }
+  None
+}
+
+fn upsert_cached_image(state : DevState, img : CachedImage) -> Unit {
+  for i in 0..<state.images.length() {
+    if state.images[i].canonical == img.canonical || state.images[i].reference == img.reference {
+      state.images[i] = img
+      return
+    }
+  }
+  state.images.push(img)
+}
+
+// Performs OCI pull/tar/StageImage/Install OUTSIDE dev-state.lock so slow network I/O
+// never blocks concurrent ps/stop/exec operations. Unconditionally cleans up temp pull dir.
+pub fn resolve_image_unlocked(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  raw_ref : String,
+  offline_pull : Bool,
+  registry_override : String,
+) -> Result[CachedImage, String] {
+  let parsed = parse_image_ref(raw_ref)?
+  let cached_opt = with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    Ok(find_cached_image(state, raw_ref, parsed.canonical))
+  })?
+
+  match cached_opt {
+    Some(cached) => {
+      let digest_ints = digest_hex_to_ints(cached.digest_hex)?
+      let installed = image_installed(w, endpoint, digest_ints)?
+      if installed {
+        let art = install_image(w, endpoint, digest_ints, "", 0L)?
+        let updated = CachedImage::{ ..cached, extent_id: art.extent_id, physical_bytes: art.physical_bytes }
+        let _ = with_state_lock(w, state_dir, fn() {
+          let st = load_state(w, state_dir)?
+          upsert_cached_image(st, updated)
+          save_state(w, state_dir, st)
+        })?
+        return Ok(updated)
+      }
+      if offline_pull {
+        return Err("Image '" + raw_ref + "' is not installed in dom0 and offline mode disables registry pull")
+      }
+    }
+    None => {
+      if offline_pull {
+        return Err("Image '" + raw_ref + "' is not in local cache and offline mode disables registry pull")
+      }
+    }
+  }
+
+  let pulled = pull_image_to_tar_file(w, state_dir, raw_ref, registry_override)?
+  let artifact_res : Result[ImageArtifact, String] = match image_installed(w, endpoint, pulled.manifest_digest) {
+    Ok(true) => install_image(w, endpoint, pulled.manifest_digest, "", 0L)
+    Ok(false) => stage_and_install_oci_tar_file(w, endpoint, pulled.manifest_digest, pulled.tar_path, pulled.tar_size)
+    Err(e) => Err(e)
+  }
+  cleanup_pull_dir(w, pulled.temp_dir)
+  let artifact = artifact_res?
+  let cached = CachedImage::{
+    reference: raw_ref,
+    canonical: pulled.reference,
+    digest_hex: pulled.manifest_digest_hex,
+    extent_id: artifact.extent_id,
+    physical_bytes: artifact.physical_bytes,
+    entrypoint: pulled.defaults.entrypoint,
+    cmd: pulled.defaults.cmd,
+    env: pulled.defaults.env,
+    workdir: pulled.defaults.workdir,
+    user: pulled.defaults.user,
+  }
+  let _ = with_state_lock(w, state_dir, fn() {
+    let st = load_state(w, state_dir)?
+    upsert_cached_image(st, cached)
+    save_state(w, state_dir, st)
+  })?
+  Ok(cached)
+}
+
+fn build_volume_json(vol : StoredVolume) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("scope_id", json::JsonValue::JStr(vol.scope_id)),
+    json::field("volume_id", json::JsonValue::JStr(vol.name)),
+    json::field("quota_bytes", json::JsonValue::JInt(vol.quota_bytes)),
+    json::field("used_bytes", json::JsonValue::JInt(0L)),
+    json::field("owner_uid", json::JsonValue::JInt(vol.owner_uid.to_int64())),
+    json::field("owner_gid", json::JsonValue::JInt(vol.owner_gid.to_int64())),
+    json::field("mode", json::JsonValue::JInt(vol.mode.to_int64())),
+    json::field("key_id", json::JsonValue::JNull),
+  ])
+}
+
+fn ensure_volume(w : World, endpoint : Endpoint, state : DevState, name : String, owner : String) -> Result[StoredVolume, String] {
+  for v in state.volumes {
+    if v.name == name {
+      if owner == "mcp" && v.owner != "mcp" {
+        return Err("Volume '" + name + "' is not owned by MCP")
+      }
+      return Ok(v)
+    }
+  }
+  let vol = StoredVolume::{
+    name,
+    scope_id: DEFAULT_SCOPE_ID,
+    quota_bytes: DEFAULT_VOLUME_QUOTA,
+    owner_uid: 0,
+    owner_gid: 0,
+    mode: 493,
+    owner,
+  }
+  allocate_volume(w, endpoint, build_volume_json(vol))?
+  state.volumes.push(vol)
+  Ok(vol)
+}
+
+fn collect_all_host_shares(state : DevState, extra : Array[HostShareSpec]) -> Array[(String, String)] {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[(String, String)] = []
+  for inst in state.instances {
+    for hs in inst.host_shares {
+      if !seen.get(hs.share_id).unwrap_or(false) {
+        seen.set(hs.share_id, true)
+        out.push((hs.share_id, hs.host_path))
+      }
+    }
+  }
+  for hs in extra {
+    if !seen.get(hs.share_id).unwrap_or(false) {
+      seen.set(hs.share_id, true)
+      out.push((hs.share_id, hs.host_path))
+    }
+  }
+  out
+}
+
+fn build_start_payload(
+  inst : InstanceRecord,
+  volumes : Array[StoredVolume],
+  token_bytes : Bytes,
+) -> Result[json::JsonValue, String] {
+  let digest_ints = digest_hex_to_ints(inst.manifest_digest_hex)?
+  let token_ints : Array[Int] = []
+  for i in 0..<token_bytes.length() { token_ints.push(token_bytes[i].to_int()) }
+
+  let env_fields : Array[json::JsonField] = []
+  for pair in inst.env {
+    let (k, v) = pair
+    env_fields.push(json::field(k, json::JsonValue::JStr(v)))
+  }
+  let mnt_arr : Array[json::JsonValue] = []
+  for m in inst.mounts {
+    mnt_arr.push(json::JsonValue::JObj([
+      json::field("volume_id", json::JsonValue::JStr(m.volume_id)),
+      json::field("guest_path", json::JsonValue::JStr(m.guest_path)),
+      json::field("access", json::JsonValue::JStr(if m.read_only { "ReadOnly" } else { "ReadWrite" })),
+    ]))
+  }
+  let hs_arr : Array[json::JsonValue] = []
+  for h in inst.host_shares {
+    hs_arr.push(json::JsonValue::JObj([
+      json::field("share_id", json::JsonValue::JStr(h.share_id)),
+      json::field("guest_path", json::JsonValue::JStr(h.guest_path)),
+      json::field("read_only", json::JsonValue::JBool(h.read_only)),
+    ]))
+  }
+  let vol_arr : Array[json::JsonValue] = []
+  for v in volumes { vol_arr.push(build_volume_json(v)) }
+
+  let key_json = json::JsonValue::JObj([
+    json::field("scope_id", json::JsonValue::JStr(inst.scope_id)),
+    json::field("sandbox_id", json::JsonValue::JStr(inst.id)),
+    json::field("generation_id", json::JsonValue::JStr(inst.generation_id)),
+  ])
+  let overlay_json = json::JsonValue::JObj([
+    json::field("extent_id", json::JsonValue::JStr(inst.overlay_extent)),
+    json::field("quota_bytes", json::JsonValue::JInt(DEFAULT_DISK_QUOTA)),
+    json::field("used_bytes", json::JsonValue::JInt(0L)),
+  ])
+  let def_json = json::JsonValue::JObj([
+    json::field("key", key_json),
+    json::field("image_reference", json::JsonValue::JStr(inst.image)),
+    json::field("manifest_digest", int_array_to_json(digest_ints)),
+    json::field("read_only_root", json::JsonValue::JBool(false)),
+    json::field("root_overlay", overlay_json),
+    json::field("pids_max", json::JsonValue::JNull),
+    json::field("mounts", json::JsonValue::JArr(mnt_arr)),
+    json::field("host_shares", json::JsonValue::JArr(hs_arr)),
+    json::field("entrypoint", encode_opt_str_arr(inst.entrypoint)),
+    json::field("command", encode_opt_str_arr(inst.command)),
+    json::field("workdir", opt_str_to_json(inst.workdir)),
+    json::field("user", opt_str_to_json(inst.user)),
+    json::field("log_limit_bytes", json::JsonValue::JInt(DEFAULT_LOG_LIMIT)),
+    json::field("env", json::JsonValue::JObj(env_fields)),
+  ])
+  let scope_json = json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(inst.scope_id)),
+    json::field("origin", json::JsonValue::JStr("Local")),
+    json::field("generation", json::JsonValue::JInt(1L)),
+    json::field("revision", json::JsonValue::JInt(1L)),
+    json::field("limits", json::JsonValue::JObj([
+      json::field("pids_max", json::JsonValue::JInt(512L)),
+      json::field("disk_quota_bytes", json::JsonValue::JInt(DEFAULT_DISK_QUOTA)),
+      json::field("vcpus", json::JsonValue::JInt(2L)),
+      json::field("boot_ram_mb", json::JsonValue::JInt(512L)),
+      json::field("max_ram_mb", json::JsonValue::JInt(2048L)),
+    ])),
+    json::field("egress_mode", json::JsonValue::JStr(if inst.internet { "PublicInternet" } else { "DenyAll" })),
+    json::field("host_socket_rules", json::JsonValue::JArr([])),
+    json::field("state", json::JsonValue::JStr("Active")),
+  ])
+  let image_json = json::JsonValue::JObj([
+    json::field("manifest_digest", int_array_to_json(digest_ints)),
+    json::field("extent_id", json::JsonValue::JStr(inst.extent_id)),
+    json::field("physical_bytes", json::JsonValue::JInt(inst.physical_bytes)),
+  ])
+  Ok(json::JsonValue::JObj([
+    json::field("kind", json::JsonValue::JStr(inst.kind)),
+    json::field("definition", def_json),
+    json::field("scope", scope_json),
+    json::field("image", image_json),
+    json::field("volumes", json::JsonValue::JArr(vol_arr)),
+    json::field("boot", boot_to_json(inst.boot)),
+    json::field("token", int_array_to_json(token_ints)),
+  ]))
+}
+
+fn remove_instance_by_id(state : DevState, id : String) -> DevState {
+  let remaining : Array[InstanceRecord] = []
+  for inst in state.instances {
+    if inst.id != id { remaining.push(inst) }
+  }
+  DevState::{ images: state.images, volumes: state.volumes, instances: remaining }
+}
+
+pub fn create_and_run_instance(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  spec : RunSpec,
+) -> Result[InstanceRecord, String] {
+  if spec.kind != "container" && spec.kind != "machine" {
+    return Err("Invalid kind: expected 'container' or 'machine'")
+  }
+  // Resolve/pull/stage image outside the global state lock.
+  let img = resolve_image_unlocked(w, endpoint, state_dir, spec.image, spec.offline_pull, spec.registry_override)?
+
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    if spec.name != "" && find_instance_index(state, spec.name).is_some() {
+      return Err("Instance name already exists: " + spec.name)
+    }
+
+    let id = "vmm-" + io(rand::random_hex(w, 6))?
+    let name = if spec.name != "" { spec.name } else { id }
+    let generation_id = "gen-1"
+    let overlay_extent = "ovl-" + id
+
+    let bound_vols : Array[StoredVolume] = []
+    for m in spec.mounts {
+      bound_vols.push(ensure_volume(w, endpoint, state, m.volume_id, spec.owner)?)
+    }
+
+    let key_json = json::JsonValue::JObj([
+      json::field("scope_id", json::JsonValue::JStr(DEFAULT_SCOPE_ID)),
+      json::field("sandbox_id", json::JsonValue::JStr(id)),
+      json::field("generation_id", json::JsonValue::JStr(generation_id)),
+    ])
+    let overlay_json = json::JsonValue::JObj([
+      json::field("extent_id", json::JsonValue::JStr(overlay_extent)),
+      json::field("quota_bytes", json::JsonValue::JInt(DEFAULT_DISK_QUOTA)),
+      json::field("used_bytes", json::JsonValue::JInt(0L)),
+    ])
+    allocate_overlay(w, endpoint, key_json, overlay_json)?
+
+    if spec.host_shares.length() > 0 {
+      let shares = collect_all_host_shares(state, spec.host_shares)
+      match set_host_shares(w, endpoint, shares) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = discard_overlay(w, endpoint, key_json, overlay_json)
+          return Err(e)
+        }
+      }
+    }
+
+    let token = io(rand::random_bytes(w, 32))?
+    let boot = BootIdentity::{
+      scope_id: DEFAULT_SCOPE_ID,
+      sandbox_id: id,
+      generation_id,
+      instance_id: "inst-" + io(rand::random_hex(w, 6))?,
+      boot_token_hash: sha256_ints(token),
+    }
+
+    let (entrypoint, command) = if spec.kind == "machine" {
+      (Some([]), Some([]))
+    } else {
+      (spec.entrypoint, spec.command)
+    }
+
+    let inst = InstanceRecord::{
+      id,
+      name,
+      kind: spec.kind,
+      image: spec.image,
+      manifest_digest_hex: img.digest_hex,
+      extent_id: img.extent_id,
+      physical_bytes: img.physical_bytes,
+      scope_id: DEFAULT_SCOPE_ID,
+      generation_id,
+      overlay_extent,
+      internet: spec.internet,
+      env: spec.env,
+      entrypoint,
+      command,
+      workdir: spec.workdir,
+      user: spec.user,
+      mounts: spec.mounts,
+      host_shares: spec.host_shares,
+      desired_ports: spec.ports,
+      bound_ports: [],
+      boot,
+      status: "starting",
+      exit_code: None,
+      vm_id: "",
+      owner: spec.owner,
+    }
+
+    // Persist recoverable starting identity before launching VM.
+    state.instances.push(inst)
+    save_state(w, state_dir, state)?
+
+    let start_obj = build_start_payload(inst, bound_vols, token)?
+    let inc = match start_workload(w, endpoint, start_obj) {
+      Ok(v) => v
+      Err(e) => {
+        if is_dom0_precreate_rejection(e) {
+          // Explicit pre-creation rejection (Invalid/Conflict): confirmed no VM was created.
+          match discard_overlay(w, endpoint, key_json, overlay_json) {
+            Ok(_) => {
+              let _ = save_state(w, state_dir, remove_instance_by_id(state, id))
+              return Err(e)
+            }
+            Err(_) => {
+              inst.status = "stopped"
+              let _ = save_state(w, state_dir, state)
+              return Err(e)
+            }
+          }
+        }
+        // Uncertain Start outcome (Fenced/Io/Internal/transport error): VM may already exist
+        // in dom0; keep record & identity as in_flight_unknown until adoption or Destroy(boot).
+        inst.status = "unknown"
+        let _ = save_state(w, state_dir, state)
+        return Err(e)
+      }
+    }
+    inst.boot = inc.boot
+    inst.vm_id = inc.l4h_vm_id
+    inst.status = "running"
+
+    if inst.desired_ports.length() > 0 {
+      match set_port_forwards(w, endpoint, inst.boot, inst.desired_ports) {
+        Ok(actual) => inst.bound_ports = actual
+        Err(port_err) => {
+          // Roll back only if Destroy AND DiscardOverlay both succeed; never swallow cleanup errors.
+          match destroy_vm(w, endpoint, inst.boot) {
+            Ok(_) => match discard_overlay(w, endpoint, key_json, overlay_json) {
+              Ok(_) => {
+                let _ = save_state(w, state_dir, remove_instance_by_id(state, id))
+                return Err(port_err)
+              }
+              Err(ovl_err) => {
+                inst.status = "stopped"
+                inst.bound_ports = []
+                let _ = save_state(w, state_dir, state)
+                return Err(port_err + "; rollback DiscardOverlay failed: " + ovl_err)
+              }
+            }
+            Err(destroy_err) => {
+              inst.status = "unknown"
+              inst.bound_ports = []
+              let _ = save_state(w, state_dir, state)
+              return Err(port_err + "; rollback Destroy failed: " + destroy_err)
+            }
+          }
+        }
+      }
+    }
+
+    save_state(w, state_dir, state)?
+    Ok(inst)
+  })
+}
+
+fn start_instance_locked(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  state : DevState,
+  inst : InstanceRecord,
+) -> Result[InstanceRecord, String] {
+  if inst.status == "running" || inst.status == "quiesced" {
+    // Repair incomplete port bindings (e.g. after uncertain Start reply or prior port error).
+    if inst.desired_ports.length() > 0 && inst.bound_ports.length() < inst.desired_ports.length() {
+      inst.bound_ports = set_port_forwards(w, endpoint, inst.boot, inst.desired_ports)?
+    }
+    save_state(w, state_dir, state)?
+    return Ok(inst)
+  }
+  if inst.status != "stopped" && inst.status != "exited" {
+    save_state(w, state_dir, state)?
+    return Err("Instance '" + inst.name + "' is in state '" + inst.status + "' and cannot be started")
+  }
+
+  let bound_vols : Array[StoredVolume] = []
+  for m in inst.mounts {
+    bound_vols.push(ensure_volume(w, endpoint, state, m.volume_id, inst.owner)?)
+  }
+  if inst.host_shares.length() > 0 {
+    set_host_shares(w, endpoint, collect_all_host_shares(state, []))?
+  }
+
+  let token = io(rand::random_bytes(w, 32))?
+  inst.boot = BootIdentity::{
+    scope_id: inst.scope_id,
+    sandbox_id: inst.id,
+    generation_id: inst.generation_id,
+    instance_id: "inst-" + io(rand::random_hex(w, 6))?,
+    boot_token_hash: sha256_ints(token),
+  }
+  inst.status = "starting"
+  inst.exit_code = None
+  save_state(w, state_dir, state)?
+
+  let start_obj = build_start_payload(inst, bound_vols, token)?
+  let inc = match start_workload(w, endpoint, start_obj) {
+    Ok(v) => v
+    Err(e) => {
+      // Only pre-creation rejection (Invalid/Conflict) confirms stopped; all other errors
+      // (Fenced/Io/Internal/transport) keep new boot as in_flight_unknown until Destroy(boot).
+      inst.status = if is_dom0_precreate_rejection(e) { "stopped" } else { "unknown" }
+      let _ = save_state(w, state_dir, state)
+      return Err(e)
+    }
+  }
+  inst.boot = inc.boot
+  inst.vm_id = inc.l4h_vm_id
+  inst.status = "running"
+  inst.exit_code = None
+
+  if inst.desired_ports.length() > 0 {
+    match set_port_forwards(w, endpoint, inst.boot, inst.desired_ports) {
+      Ok(actual) => inst.bound_ports = actual
+      Err(port_err) => {
+        match destroy_vm(w, endpoint, inst.boot) {
+          Ok(_) => {
+            inst.status = "stopped"
+            inst.bound_ports = []
+            let _ = save_state(w, state_dir, state)
+            return Err(port_err)
+          }
+          Err(destroy_err) => {
+            inst.status = "unknown"
+            inst.bound_ports = []
+            let _ = save_state(w, state_dir, state)
+            return Err(port_err + "; rollback Destroy failed: " + destroy_err)
+          }
+        }
+      }
+    }
+  }
+  save_state(w, state_dir, state)?
+  Ok(inst)
+}
+
+fn clear_ports_and_stop_locked(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  state : DevState,
+  inst : InstanceRecord,
+  force : Bool,
+) -> Result[InstanceRecord, String] {
+  if inst.bound_ports.length() > 0 {
+    match set_port_forwards(w, endpoint, inst.boot, []) {
+      Ok(_) => {
+        inst.bound_ports = []
+        save_state(w, state_dir, state)?
+      }
+      Err(_) => ()
+    }
+  }
+  if force || inst.status == "unknown" || inst.status == "starting" {
+    destroy_vm(w, endpoint, inst.boot)?
+  } else {
+    shutdown_vm(w, endpoint, inst.boot)?
+  }
+  inst.status = "stopped"
+  inst.bound_ports = []
+  save_state(w, state_dir, state)?
+  Ok(inst)
+}
+
+fn stop_instance_locked(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  state : DevState,
+  inst : InstanceRecord,
+  force : Bool,
+) -> Result[InstanceRecord, String] {
+  if inst.status == "running" || inst.status == "quiesced" || inst.status == "retiring" || inst.status == "unverified" || inst.status == "unknown" || inst.status == "starting" {
+    return clear_ports_and_stop_locked(w, endpoint, state_dir, state, inst, force)
+  }
+  inst.status = "stopped"
+  inst.bound_ports = []
+  save_state(w, state_dir, state)?
+  Ok(inst)
+}
+
+pub fn start_existing_instance(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  target : String,
+) -> Result[InstanceRecord, String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    reconcile_state(w, endpoint, state)?
+    let idx = required(find_instance_index(state, target), "Unknown instance: " + target)?
+    start_instance_locked(w, endpoint, state_dir, state, state.instances[idx])
+  })
+}
+
+pub fn stop_existing_instance(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  target : String,
+  force : Bool,
+) -> Result[InstanceRecord, String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    let idx = required(find_instance_index(state, target), "Unknown instance: " + target)?
+    let inst = state.instances[idx]
+    match reconcile_state(w, endpoint, state) {
+      Ok(_) => stop_instance_locked(w, endpoint, state_dir, state, inst, force)
+      Err(_) => clear_ports_and_stop_locked(w, endpoint, state_dir, state, inst, force)
+    }
+  })
+}
+
+// Single-lock atomic resolve + policy check + start/stop/restart (eliminates TOCTOU).
+pub fn power_instance_checked(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  target : String,
+  action : String,
+  policy_check : (InstanceRecord) -> Result[Unit, String],
+) -> Result[InstanceRecord, String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    let idx = required(find_instance_index(state, target), "Unknown instance: " + target)?
+    let inst = state.instances[idx]
+    policy_check(inst)?
+    if action == "stop" {
+      match reconcile_state(w, endpoint, state) {
+        Ok(_) => return stop_instance_locked(w, endpoint, state_dir, state, inst, false)
+        Err(_) => return clear_ports_and_stop_locked(w, endpoint, state_dir, state, inst, false)
+      }
+    }
+    reconcile_state(w, endpoint, state)?
+    match action {
+      "start" => start_instance_locked(w, endpoint, state_dir, state, inst)
+      "restart" => {
+        let stopped = stop_instance_locked(w, endpoint, state_dir, state, inst, false)?
+        start_instance_locked(w, endpoint, state_dir, state, stopped)
+      }
+      _ => Err("Invalid action: expected start, stop, or restart")
+    }
+  })
+}
+
+pub fn remove_existing_instance(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  target : String,
+  force : Bool,
+) -> Result[String, String] {
+  remove_existing_instance_checked(w, endpoint, state_dir, target, force, fn(_) { Ok(()) })
+}
+
+pub fn remove_existing_instance_checked(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  target : String,
+  force : Bool,
+  policy_check : (InstanceRecord) -> Result[Unit, String],
+) -> Result[String, String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    let idx = required(find_instance_index(state, target), "Unknown instance: " + target)?
+    let inst = state.instances[idx]
+    let immutable_id = inst.id
+    policy_check(inst)?
+    let reconciled = reconcile_state(w, endpoint, state)
+    match reconciled {
+      Ok(_) => {
+        let confirmed_stopped = inst.status == "stopped" || inst.status == "exited"
+        if !confirmed_stopped && !force {
+          return Err("Instance '" + inst.name + "' is not confirmed stopped (" + inst.status + "); stop it first or pass -f")
+        }
+        if !confirmed_stopped {
+          if inst.bound_ports.length() > 0 {
+            let _ = set_port_forwards(w, endpoint, inst.boot, [])
+          }
+          destroy_vm(w, endpoint, inst.boot)?
+        }
+      }
+      Err(e) => {
+        if !force { return Err(e) }
+        // Forced rm fallback: directly Destroy saved boot; only discard overlay if Destroy succeeds.
+        if inst.bound_ports.length() > 0 {
+          let _ = set_port_forwards(w, endpoint, inst.boot, [])
+        }
+        destroy_vm(w, endpoint, inst.boot)?
+      }
+    }
+    let key_json = json::JsonValue::JObj([
+      json::field("scope_id", json::JsonValue::JStr(inst.scope_id)),
+      json::field("sandbox_id", json::JsonValue::JStr(immutable_id)),
+      json::field("generation_id", json::JsonValue::JStr(inst.generation_id)),
+    ])
+    let overlay_json = json::JsonValue::JObj([
+      json::field("extent_id", json::JsonValue::JStr(inst.overlay_extent)),
+      json::field("quota_bytes", json::JsonValue::JInt(DEFAULT_DISK_QUOTA)),
+      json::field("used_bytes", json::JsonValue::JInt(0L)),
+    ])
+    discard_overlay(w, endpoint, key_json, overlay_json)?
+
+    let new_state = remove_instance_by_id(state, immutable_id)
+    save_state(w, state_dir, new_state)?
+    Ok(immutable_id)
+  })
+}
+
+pub fn remove_existing_volume(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  vol_name : String,
+) -> Result[String, String] {
+  remove_existing_volume_checked(w, endpoint, state_dir, vol_name, fn(_) { Ok(()) })
+}
+
+pub fn remove_existing_volume_checked(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  vol_name : String,
+  policy_check : (StoredVolume) -> Result[Unit, String],
+) -> Result[String, String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    let mut found : Option[StoredVolume] = None
+    let remaining : Array[StoredVolume] = []
+    for v in state.volumes {
+      if v.name == vol_name { found = Some(v) } else { remaining.push(v) }
+    }
+    let vol = required(found, "Unknown volume: " + vol_name)?
+    policy_check(vol)?
+    for inst in state.instances {
+      for m in inst.mounts {
+        if m.volume_id == vol.name {
+          return Err("Volume '" + vol.name + "' is still attached to instance '" + inst.name + "'")
+        }
+      }
+    }
+    discard_volume(w, endpoint, vol.scope_id, vol.name)?
+    let new_state = DevState::{ images: state.images, volumes: remaining, instances: state.instances }
+    save_state(w, state_dir, new_state)?
+    Ok(vol.name)
+  })
+}
+
+pub fn env_lookup(w : World, key : String) -> Option[String] {
+  for pair in os::environ(w) {
+    let (k, v) = pair
+    if k == key { return Some(v) }
+  }
+  None
+}
+
+pub fn default_state_dir(w : World) -> String {
+  match env_lookup(w, "VMM_STATE_DIR") {
+    Some(d) if d != "" => d
+    _ => match os::home_dir(w) {
+      Ok(h) => h + "/.agent-vmm"
+      Err(_) => "/tmp/agent-vmm"
+    }
+  }
+}
+
+pub fn default_endpoint(w : World, state_dir : String) -> Endpoint {
+  match env_lookup(w, "VMM_CARRIER_SOCK") {
+    Some(sock) if sock != "" => {
+      let lock = env_lookup(w, "VMM_CARRIER_LOCK").unwrap_or("")
+      Endpoint::Carrier(lock, sock)
+    }
+    _ => match env_lookup(w, "VMM_DOM0_SOCK") {
+      Some(sock) if sock != "" => Endpoint::Linux(sock)
+      _ => Endpoint::Linux(state_dir + "/dom0.sock")
+    }
+  }
+}
