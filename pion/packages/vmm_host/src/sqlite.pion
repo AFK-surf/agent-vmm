@@ -1,0 +1,88 @@
+struct Database {
+  mut handle : Ptr
+}
+
+struct Statement {
+  handle : Ptr
+}
+
+extern "C" fn sqlite3_open_v2(path : Ptr, out : Ptr, flags : Int, vfs : Ptr) -> Int
+extern "C" fn sqlite3_close(db : Ptr) -> Int
+extern "C" fn sqlite3_prepare_v2(db : Ptr, sql : Ptr, size : Int, out : Ptr, tail : Ptr) -> Int
+extern "C" fn sqlite3_step(stmt : Ptr) -> Int
+extern "C" fn sqlite3_finalize(stmt : Ptr) -> Int
+extern "C" fn sqlite3_column_count(stmt : Ptr) -> Int
+extern "C" fn sqlite3_column_text(stmt : Ptr, column : Int) -> Ptr
+extern "C" fn sqlite3_column_bytes(stmt : Ptr, column : Int) -> Int
+extern "C" fn sqlite3_bind_text(stmt : Ptr, column : Int, text : Ptr, size : Int, destroy : Ptr) -> Int
+
+// SQLITE_STATIC borrows text. Finalize before releasing its backing buffers.
+fn bind_and_step(statement : Statement, args : Array[String], buffers : Array[Statement]) -> Result[Array[Array[String]], String] {
+  let stmt = statement.handle
+  for i in 0..<args.length() {
+    let arg = args[i]
+    let bytes = arg.to_bytes()
+    let buffer = unsafe { ptr_alloc(bytes.length().to_int64() + 1L) }
+    unsafe { bytes_copy_to_ptr(bytes, 0, buffer, bytes.length()) }
+    buffers.push(Statement::{ handle: buffer })
+    let rc = unsafe { sqlite3_bind_text(stmt, i + 1, buffer, bytes.length(), ptr_null()) }
+    if rc != 0 { return Err("SQLite bind: " + rc.to_string()) }
+  }
+  let rows : Array[Array[String]] = []
+  let columns = unsafe { sqlite3_column_count(stmt) }
+  while true {
+    let rc = unsafe { sqlite3_step(stmt) }
+    if rc == 101 { return Ok(rows) }
+    if rc != 100 { return Err("SQLite step: " + rc.to_string()) }
+    let row : Array[String] = []
+    for i in 0..<columns {
+      let value = unsafe { sqlite3_column_text(stmt, i) }
+      let n = unsafe { sqlite3_column_bytes(stmt, i) }
+      row.push(if n == 0 { "" } else { unsafe { bytes_from_ptr(value, n) }.to_string() })
+    }
+    rows.push(row)
+  }
+  Ok(rows)
+}
+
+fn query(db : Database, sql : String, args : Array[String] = []) -> Result[Array[Array[String]], String] {
+  if unsafe { ptr_is_null(db.handle) } { return Err("Pool is closed") }
+  let out = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { sqlite3_prepare_v2(db.handle, sql.as_cstr(), -1, out, ptr_null()) }
+  let stmt = unsafe { ptr_read_ptr(out, 0L) }
+  unsafe { ptr_free(out) }
+  if rc != 0 { return Err("SQLite prepare: " + rc.to_string()) }
+  let buffers : Array[Statement] = []
+  let result = bind_and_step(Statement::{ handle: stmt }, args, buffers)
+  let _ = unsafe { sqlite3_finalize(stmt) }
+  for buffer in buffers { unsafe { ptr_free(buffer.handle) } }
+  result
+}
+
+fn transaction[T](db : Database, run : () -> Result[T, String]) -> Result[T, String] {
+  let _ = query(db, "BEGIN IMMEDIATE")?
+  match run() {
+    Ok(value) => match query(db, "COMMIT") {
+      Ok(_) => Ok(value)
+      Err(error) => {
+        let _ = query(db, "ROLLBACK")
+        Err(error)
+      }
+    }
+    Err(error) => {
+      let _ = query(db, "ROLLBACK")
+      Err(error)
+    }
+  }
+}
+
+fn open_db(path : String) -> Result[Database, String] {
+  let out = unsafe { ptr_alloc(8L) }
+  // READWRITE | CREATE | NOFOLLOW
+  let rc = unsafe { sqlite3_open_v2(path.as_cstr(), out, 0x01000006, ptr_null()) }
+  let db = unsafe { ptr_read_ptr(out, 0L) }
+  unsafe { ptr_free(out) }
+  if rc == 0 { return Ok(Database::{ handle: db }) }
+  let _ = unsafe { sqlite3_close(db) }
+  Err("SQLite open: " + rc.to_string())
+}

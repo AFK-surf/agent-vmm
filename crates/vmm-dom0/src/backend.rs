@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 use vmm_core::{
-    backend::{Dom0Backend, Launch, LiveVm, ProcessState, WorkspaceRequest},
+    backend::{Dom0Backend, InspectedVm, Launch, LiveVm, ProcessState, WorkspaceRequest},
     *,
 };
 use vmm_guest_proto::{boot, rpc};
@@ -343,6 +343,10 @@ impl Dom0Backend for LocalDom0Backend {
     async fn list_live_vms(&self) -> Result<Vec<LiveVm>> {
         let _lock = self.effects.lock().await;
         self.live().await
+    }
+    async fn inspect_live_vms(&self) -> Result<Vec<InspectedVm>> {
+        let _lock = self.effects.lock().await;
+        self.inspect().await
     }
     async fn shutdown_vm(&self, b: &BootIdentity) -> Result<()> {
         let _lock = self.effects.lock().await;

@@ -254,6 +254,9 @@ impl Dom0Backend for RemoteDom0Client {
     async fn destroy_vm(&self, b: &BootIdentity) -> Result<()> {
         self.rpc(Request::Destroy(b.clone())).await
     }
+    async fn inspect_live_vms(&self) -> Result<Vec<InspectedVm>> {
+        self.rpc(Request::Inspect).await
+    }
     async fn set_network_policy(&self, b: &BootIdentity, s: &Scope) -> Result<()> {
         self.rpc(Request::Policy(b.clone(), s.clone())).await
     }

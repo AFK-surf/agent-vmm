@@ -1,0 +1,62 @@
+import "vmm_host"
+
+fn endpoint(args : Array[String], start : Int = 3) -> Result[vmm_host::Endpoint, String] {
+  if args.length() == start + 2 && args[start] == "linux" {
+    Ok(vmm_host::Endpoint::Linux(args[start + 1]))
+  } else if args.length() == start + 3 && args[start] == "carrier" {
+    Ok(vmm_host::Endpoint::Carrier(args[start + 1], args[start + 2]))
+  } else {
+    Err("Expected linux SOCKET or carrier CARRIER_LOCK SOCKET")
+  }
+}
+
+fn trailing(args : Array[String], start : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in start..<args.length() { out.push(args[i]) }
+  out
+}
+
+fn reconcile(w : World, host : vmm_host::Host, args : Array[String]) -> Result[String, String] {
+  let report = vmm_host::reconcile_after_restart(w, host, endpoint(args)?)?
+  for blocked in report.blocked {
+    let (id, error) = blocked
+    io_println(w, "Retirement pending for " + id + ": " + error)
+  }
+  Ok("adopted=" + report.adopted.to_string() + " absent=" + report.absent.to_string() +
+    " unverified=" + report.unverified.to_string() + " unowned=" + report.unowned.to_string() +
+    " retired=" + report.retired.to_string() + " blocked=" + report.blocked.length().to_string())
+}
+
+fn record_local_boot(w : World, host : vmm_host::Host, args : Array[String]) -> Result[String, String] {
+  let _ = vmm_host::reconcile_after_restart(w, host, endpoint(args, 6)?)?
+  vmm_host::record_boot(host, args[3], args[4], args[5])
+}
+
+fn command(w : World, args : Array[String]) -> Result[String, String] {
+  if args.length() < 3 { return Err("Usage: vmm_cli POOL_DIR COMMAND ...") }
+  let root = args[1]
+  match args[2] {
+    "serve" => { vmm_host::serve(w, root, endpoint(args)?)?; Ok("stopped") }
+    "call" => vmm_host::call_service(w, root, trailing(args, 3))
+    "convert-oci" if args.length() == 7 => vmm_host::convert_oci(w, args[3], args[4], args[5], args[6])
+    _ => {
+      let host = vmm_host::open(w, root)?
+      let result = if args[2] == "reconcile" {
+        reconcile(w, host, args)
+      } else if args[2] == "record-boot" && args.length() > 6 {
+        record_local_boot(w, host, args)
+      } else {
+        vmm_host::control(host, trailing(args, 2))
+      }
+      vmm_host::close(w, host)
+      result
+    }
+  }
+}
+
+pub fn main(w : World) -> Int {
+  match command(w, world_args(w)) {
+    Ok(value) => { io_println(w, value); 0 }
+    Err(error) => { io_println(w, error); 1 }
+  }
+}

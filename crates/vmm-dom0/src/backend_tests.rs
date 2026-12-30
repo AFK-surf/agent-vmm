@@ -59,6 +59,83 @@ fn options(dir: &Path) -> Options {
     Options::new(vec![].into(), dir.join("staging"))
 }
 
+#[tokio::test]
+async fn inspect_keeps_retiring_and_unauthenticated_vms_visible() -> Result<()> {
+    use vmm_core::backend::InspectionState;
+
+    let (dir, pool, ctl) = setup()?;
+    let backend = open(&pool, &ctl, options(dir.path()))?;
+    let mut mismatched = None;
+    for (slot, name) in ["unreachable", "retiring", "mismatched", "helper"]
+        .into_iter()
+        .enumerate()
+    {
+        let def = support::definition("scope", name, AccessMode::ReadWrite);
+        let identity = BootIdentity {
+            sandbox: def.key.clone(),
+            instance_id: name.into(),
+            boot_token_hash: [1; 32],
+        };
+        backend.catalog().save(&SavedBoot {
+            identity: identity.clone(),
+            name: name.into(),
+            slot: slot as u32,
+            vm: (name == "mismatched").then(|| VMIncarnation {
+                boot: identity,
+                slot_ip: Ipv4Addr::LOCALHOST,
+                l4h_vm_id: "stale".into(),
+                started_at: 0,
+            }),
+            scope: support::scope("scope"),
+            definition: def,
+            encrypted_token: vec![],
+            disks: vec![],
+            writers: vec![],
+            retiring: name == "retiring",
+            retired: false,
+            helper: name == "helper",
+            share_ports: Default::default(),
+        })?;
+        let id = ctl
+            .lock()
+            .unwrap()
+            .create_vm(&VmSpec {
+                name,
+                memory_bytes: 128 << 20,
+                vcpus: 1,
+                initrd: &[],
+                cmdline: "",
+                volumes: &[],
+            })
+            .unwrap();
+        if name == "mismatched" {
+            mismatched = Some(id.to_string());
+        }
+    }
+    let before = backend.inventory()?.len();
+    let report = backend.inspect_live_vms().await?;
+    for (name, state) in [
+        ("unreachable", InspectionState::Unverified),
+        ("retiring", InspectionState::Retiring),
+    ] {
+        assert!(report.iter().any(|vm| {
+            vm.state == state
+                && vm
+                    .boot
+                    .as_ref()
+                    .is_some_and(|boot| boot.instance_id == name)
+        }));
+    }
+    assert_eq!(report.len(), before - 1);
+    assert!(report.iter().any(|vm| {
+        Some(&vm.l4h_vm_id) == mismatched.as_ref()
+            && vm.boot.is_none()
+            && vm.state == InspectionState::Unverified
+    }));
+    assert_eq!(backend.inventory()?.len(), before);
+    Ok(())
+}
+
 #[test]
 fn disk_accounting_measures_extents_and_only_token_named_stage_files() -> Result<()> {
     use crate::extent::BLOCK_BYTES;

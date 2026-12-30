@@ -1,0 +1,27 @@
+import "fs"
+
+test "transaction rollback releases the request key" (w : World) {
+  let root = match io(fs::create_temp_dir(w, fs::temp_dir(w), "vmm-test")) {
+    Ok(value) => value
+    Err(error) => panic(error)
+  }
+  let host = match open(w, root) {
+    Ok(value) => value
+    Err(error) => panic(error)
+  }
+  let failed = change(host, "request", "payload", fn() {
+    let _ = query(host.db, "INSERT INTO registrations VALUES ('reg','active')")?
+    Err("interrupted")
+  })
+  let phase = registration_phase(host, "reg")
+  let retry = register(host, "request", "reg")
+  let replay = register(host, "request", "reg")
+  close(w, host)
+  let _ = fs::remove_file(w, root + "/vmm.sqlite")
+  let _ = fs::remove_file(w, root + "/vmm.lock")
+  let _ = fs::remove_dir(w, root)
+  assert(failed.is_err(), "mutation should fail")
+  assert(phase.is_err(), "registration should roll back")
+  assert(retry.unwrap_or("") == "active", "retry should commit")
+  assert(replay.unwrap_or("") == "active", "committed result should replay")
+}

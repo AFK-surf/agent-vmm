@@ -11,7 +11,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use vmm_core::{
-    backend::{Launch, LiveVm},
+    backend::{InspectedVm, InspectionState, Launch, LiveVm},
     *,
 };
 use vmm_guest_proto::{
@@ -399,6 +399,49 @@ impl LocalDom0Backend {
         }
         Ok(out)
     }
+    pub(crate) async fn inspect(&self) -> Result<Vec<InspectedVm>> {
+        let vms = self.inventory()?;
+        let boots = self.catalog().boots()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut out = Vec::with_capacity(vms.len());
+        for vm in &vms {
+            let saved = boots.iter().find(|b| b.name == vm.name);
+            if saved.is_some_and(|b| b.helper) {
+                continue;
+            }
+            let mut status = InspectedVm {
+                boot: None,
+                l4h_vm_id: vm.id.to_string(),
+                state: InspectionState::Unverified,
+                quiesced: false,
+            };
+            if let Some(saved) = saved
+                && matches!(self.present(saved, &vms), Ok(Some(found)) if found.id == vm.id)
+            {
+                status.boot = Some(saved.identity.clone());
+                if saved.retiring || saved.retired {
+                    status.state = InspectionState::Retiring;
+                } else if vm.state == VmState::Running {
+                    let now = tokio::time::Instant::now();
+                    if now < deadline {
+                        let attempt = async {
+                            let mut boot = saved.clone();
+                            self.prepare_network(&mut boot).await?;
+                            self.authenticate(boot).await
+                        };
+                        let limit = deadline.min(now + Duration::from_secs(2));
+                        if let Ok(Ok(live)) = tokio::time::timeout_at(limit, attempt).await {
+                            status.state = InspectionState::Verified;
+                            status.quiesced = live.quiesced;
+                        }
+                    }
+                }
+            }
+            out.push(status);
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn stop(&self, id: &BootIdentity, force: bool) -> Result<()> {
         let catalog = self.catalog();
         let mut b = match catalog.boot(id) {

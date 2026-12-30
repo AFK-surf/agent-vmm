@@ -1,0 +1,14 @@
+import "proc"
+import "json"
+
+pub fn convert_oci(w : World, helper : String, archive : String, manifest_hex : String, output : String) -> Result[String, String] {
+  if !helper.starts_with("/") || !archive.starts_with("/") || !output.starts_with("/") {
+    return Err("Expected absolute helper, archive, and output paths")
+  }
+  let options = proc::OutputOptions::{ ..proc::output_options(), max_bytes: 16777216 }
+  let run = io(proc::output(w, [helper, archive, manifest_hex, output], proc::spawn_options(), options))?
+  if !run.status.success() { return Err("OCI conversion failed: " + run.stderr.to_string()) }
+  let metadata = run.stdout.to_string()
+  let _ = json::parse(metadata)?
+  Ok(metadata)
+}
