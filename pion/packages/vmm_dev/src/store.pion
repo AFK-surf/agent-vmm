@@ -84,6 +84,7 @@ pub struct InstanceRecord {
   pub desired_ports : Array[PortForward]
   pub mut bound_ports : Array[PortForward]
   pub mut boot : BootIdentity
+  pub mut boot_internet : Option[Bool]
   pub mut status : String
   pub mut exit_code : Option[Int]
   pub mut vm_id : String
@@ -409,6 +410,10 @@ fn parse_instance(jval : json::JsonValue) -> Result[InstanceRecord, String] {
     desired_ports: parse_ports_field(jval, "desired_ports"),
     bound_ports: parse_ports_field(jval, "bound_ports"),
     boot: parse_boot(json_field(jval, "boot")?)?,
+    boot_internet: match json::obj_get(jval, "boot_internet") {
+      Some(v) => json::as_bool(v)
+      None => None
+    },
     status: json_text(jval, "status")?,
     exit_code: opt_int_field(jval, "exit_code"),
     vm_id: json::as_str(json::obj_get(jval, "vm_id").unwrap_or(json::JsonValue::JNull)).unwrap_or(""),
@@ -485,6 +490,10 @@ fn encode_instance(inst : InstanceRecord) -> json::JsonValue {
     json::field("desired_ports", encode_ports(inst.desired_ports)),
     json::field("bound_ports", encode_ports(inst.bound_ports)),
     json::field("boot", boot_to_json(inst.boot)),
+    json::field("boot_internet", match inst.boot_internet {
+      Some(b) => json::JsonValue::JBool(b)
+      None => json::JsonValue::JNull
+    }),
     json::field("status", json::JsonValue::JStr(inst.status)),
     json::field("exit_code", exit_json),
     json::field("vm_id", json::JsonValue::JStr(inst.vm_id)),
@@ -632,6 +641,13 @@ pub fn find_instance_index(state : DevState, query : String) -> Option[Int] {
   for i in 0..<state.instances.length() {
     let inst = state.instances[i]
     if inst.id == query || inst.name == query { return Some(i) }
+  }
+  None
+}
+
+pub fn find_instance_index_by_id(state : DevState, id : String) -> Option[Int] {
+  for i in 0..<state.instances.length() {
+    if state.instances[i].id == id { return Some(i) }
   }
   None
 }
@@ -833,24 +849,39 @@ fn ensure_volume(w : World, endpoint : Endpoint, state : DevState, scope_id : St
   Ok(vol)
 }
 
-fn collect_all_host_shares(state : DevState, extra : Array[HostShareSpec]) -> Array[(String, String)] {
-  let seen : Map[String, Bool] = Map::new()
+pub fn collect_all_host_shares_checked(
+  state : DevState,
+  extra : Array[HostShareSpec],
+) -> Result[Array[(String, String)], String] {
+  let seen : Map[String, String] = Map::new()
   let out : Array[(String, String)] = []
   for inst in state.instances {
     for hs in inst.host_shares {
-      if !seen.get(hs.share_id).unwrap_or(false) {
-        seen.set(hs.share_id, true)
-        out.push((hs.share_id, hs.host_path))
+      match seen.get(hs.share_id) {
+        Some(prev) if prev != hs.host_path => {
+          return Err("Share ID collision: '" + hs.share_id + "' maps to both '" + prev + "' and '" + hs.host_path + "'")
+        }
+        Some(_) => ()
+        None => {
+          seen.set(hs.share_id, hs.host_path)
+          out.push((hs.share_id, hs.host_path))
+        }
       }
     }
   }
   for hs in extra {
-    if !seen.get(hs.share_id).unwrap_or(false) {
-      seen.set(hs.share_id, true)
-      out.push((hs.share_id, hs.host_path))
+    match seen.get(hs.share_id) {
+      Some(prev) if prev != hs.host_path => {
+        return Err("Share ID collision: '" + hs.share_id + "' maps to both '" + prev + "' and '" + hs.host_path + "'")
+      }
+      Some(_) => ()
+      None => {
+        seen.set(hs.share_id, hs.host_path)
+        out.push((hs.share_id, hs.host_path))
+      }
     }
   }
-  out
+  Ok(out)
 }
 
 fn dev_scope_json(scope_id : String, scope_generation : Int64, internet : Bool) -> json::JsonValue {
@@ -1007,8 +1038,47 @@ fn create_scoped_instance(
     ])
     allocate_overlay(w, endpoint, key_json, overlay_json)?
 
+    let resolved_shares : Array[HostShareSpec] = []
     if spec.host_shares.length() > 0 {
-      let shares = collect_all_host_shares(state, spec.host_shares)
+      let extra_used : Array[String] = []
+      for sh in spec.host_shares {
+        let canon_host = match resolve_existing_host_dir(w, sh.host_path, "") {
+          Ok(p) => p
+          Err(e) => {
+            let _ = discard_overlay(w, endpoint, key_json, overlay_json)
+            return Err(e)
+          }
+        }
+        if compose.is_some() && canon_host != sh.host_path {
+          let _ = discard_overlay(w, endpoint, key_json, overlay_json)
+          return Err(
+            "Host share directory drifted from reviewed canonical path '" +
+            sh.host_path +
+            "' to '" +
+            canon_host +
+            "'; please re-review",
+          )
+        }
+        let sid = if sh.share_id.length() > 0 {
+          sh.share_id
+        } else {
+          alloc_unique_share_id(state, "share", extra_used)
+        }
+        extra_used.push(sid)
+        resolved_shares.push(HostShareSpec::{
+          share_id: sid,
+          host_path: canon_host,
+          guest_path: sh.guest_path,
+          read_only: sh.read_only,
+        })
+      }
+      let shares = match collect_all_host_shares_checked(state, resolved_shares) {
+        Ok(v) => v
+        Err(e) => {
+          let _ = discard_overlay(w, endpoint, key_json, overlay_json)
+          return Err(e)
+        }
+      }
       match set_host_shares(w, endpoint, shares) {
         Ok(_) => ()
         Err(e) => {
@@ -1053,10 +1123,11 @@ fn create_scoped_instance(
       workdir: spec.workdir,
       user: spec.user,
       mounts: spec.mounts,
-      host_shares: spec.host_shares,
+      host_shares: resolved_shares,
       desired_ports: spec.ports,
       bound_ports: [],
       boot,
+      boot_internet: Some(spec.internet),
       status: "starting",
       exit_code: None,
       vm_id: "",
@@ -1095,6 +1166,7 @@ fn create_scoped_instance(
     inst.boot = inc.boot
     inst.vm_id = inc.l4h_vm_id
     inst.status = "running"
+    inst.boot_internet = Some(inst.internet)
 
     if inst.desired_ports.length() > 0 {
       match set_port_forwards(w, endpoint, inst.boot, inst.desired_ports) {
@@ -1155,7 +1227,8 @@ fn start_instance_locked(
     bound_vols.push(ensure_volume(w, endpoint, state, inst.scope_id, m.volume_id, inst.owner)?)
   }
   if inst.host_shares.length() > 0 {
-    set_host_shares(w, endpoint, collect_all_host_shares(state, []))?
+    let checked_shares = collect_all_host_shares_checked(state, [])?
+    set_host_shares(w, endpoint, checked_shares)?
   }
 
   let token = io(rand::random_bytes(w, 32))?
@@ -1166,6 +1239,7 @@ fn start_instance_locked(
     instance_id: "inst-" + io(rand::random_hex(w, 6))?,
     boot_token_hash: sha256_ints(token),
   }
+  inst.boot_internet = Some(inst.internet)
   inst.status = "starting"
   inst.exit_code = None
   save_state(w, state_dir, state)?
@@ -1184,6 +1258,7 @@ fn start_instance_locked(
   inst.boot = inc.boot
   inst.vm_id = inc.l4h_vm_id
   inst.status = "running"
+  inst.boot_internet = Some(inst.internet)
   inst.exit_code = None
 
   if inst.desired_ports.length() > 0 {
@@ -1453,4 +1528,191 @@ pub fn default_endpoint(w : World, state_dir : String) -> Endpoint {
       _ => Endpoint::Linux(state_dir + "/dom0.sock")
     }
   }
+}
+
+/// Expand `~` and relative paths against `base_dir` without resolving symlinks.
+pub fn expand_host_dir_path(w : World, raw_path : String, base_dir : String) -> Result[String, String] {
+  let p = raw_path
+  if p.length() == 0 {
+    return Err("宿主机目录路径不能为空")
+  }
+  if p == "~" {
+    io(os::home_dir(w))
+  } else if p.length() >= 2 && p[0] == 126 && p[1] == 47 {
+    Ok(io(os::home_dir(w))? + str_slice(p, 1, p.length()))
+  } else if p[0] == 47 {
+    Ok(p)
+  } else if base_dir.length() > 0 {
+    Ok(base_dir + "/" + p)
+  } else {
+    Ok(p)
+  }
+}
+
+/// Expand `~` and relative paths against `base_dir`, canonicalize via `fs::canonicalize_existing`,
+/// and verify the target is an existing host directory (as required by virtiofs/9p host shares).
+pub fn resolve_existing_host_dir(w : World, raw_path : String, base_dir : String) -> Result[String, String] {
+  let expanded = expand_host_dir_path(w, raw_path, base_dir)?
+  let canon = match fs::canonicalize_existing(w, expanded) {
+    Ok(c) => c
+    Err(e) => return Err("宿主机目录不存在或无法访问（" + expanded + "）：" + e.to_string())
+  }
+  let meta = match fs::stat(w, canon) {
+    Ok(m) => m
+    Err(e) => return Err("无法读取目录属性（" + canon + "）：" + e.to_string())
+  }
+  match meta.kind {
+    fs::FileKind::Dir => Ok(canon)
+    _ => Err("宿主机挂载路径必须是目录：" + canon)
+  }
+}
+
+/// Re-canonicalize `(raw_expanded_path, expected_canon)` and block if the directory
+/// target has drifted (e.g. symlink retargeted or replaced) since review time.
+pub fn verify_host_dir_no_drift(
+  w : World,
+  raw_expanded_path : String,
+  expected_canon : String,
+) -> Result[String, String] {
+  let current = resolve_existing_host_dir(w, raw_expanded_path, "")?
+  if current != expected_canon {
+    return Err(
+      "宿主机目录路径已漂移（审阅时规范路径为 "
+      + expected_canon
+      + "，当前解析为 "
+      + current
+      + "），请重新审阅后再启动",
+    )
+  }
+  Ok(current)
+}
+
+/// Allocate a globally unique `share_id` across all instances in `state`.
+pub fn alloc_unique_share_id(state : DevState, prefix : String, extra_used : Array[String]) -> String {
+  let used : Map[String, Bool] = Map::new()
+  for inst in state.instances {
+    for hs in inst.host_shares {
+      used.set(hs.share_id, true)
+    }
+  }
+  for u in extra_used {
+    used.set(u, true)
+  }
+  let mut n = 1
+  while true {
+    let cand = "\{prefix}-\{n}"
+    if !used.get(cand).unwrap_or(false) {
+      return cand
+    }
+    n += 1
+  }
+  "\{prefix}-1"
+}
+
+/// Update an instance's `host_shares` list, resolving and verifying every host directory,
+/// allocating globally unique share IDs inside the state lock, pushing the aggregated
+/// `(share_id, host_path)` mapping via `SetHostShares`, and persisting `DevState`
+/// (with rollback if `save_state` fails).
+pub fn update_instance_host_shares(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  target_id : String,
+  new_shares : Array[HostShareSpec],
+) -> Result[DevState, String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    let idx = required(find_instance_index_by_id(state, target_id), "Unknown instance ID: " + target_id)?
+    let old = state.instances[idx]
+    let old_all = collect_all_host_shares_checked(state, [])?
+
+    let resolved : Array[HostShareSpec] = []
+    let extra_used : Array[String] = []
+    for sh in new_shares {
+      let canon_host = resolve_existing_host_dir(w, sh.host_path, "")?
+      let sid = if sh.share_id.length() > 0 {
+        sh.share_id
+      } else {
+        alloc_unique_share_id(state, "share", extra_used)
+      }
+      extra_used.push(sid)
+      resolved.push(HostShareSpec::{
+        share_id: sid,
+        host_path: canon_host,
+        guest_path: sh.guest_path,
+        read_only: sh.read_only,
+      })
+    }
+
+    let updated = InstanceRecord::{ ..old, host_shares: resolved }
+    state.instances[idx] = updated
+    let all_shares = collect_all_host_shares_checked(state, [])?
+    set_host_shares(w, endpoint, all_shares)?
+    match save_state(w, state_dir, state) {
+      Ok(_) => Ok(state)
+      Err(save_err) => {
+        match set_host_shares(w, endpoint, old_all) {
+          Ok(_) => Err("保存目录配置失败（已回滚后端挂载）：" + save_err)
+          Err(rb_err) => Err("保存目录配置失败且后端回滚失败（存在状态偏差）：" + save_err + "; rollback: " + rb_err)
+        }
+      }
+    }
+  })
+}
+
+/// Persist an instance's `internet` boot configuration. Note: changing internet access
+/// on a running instance takes effect after restart; `boot_internet` keeps the live boot state.
+pub fn update_instance_internet(
+  w : World,
+  state_dir : String,
+  target_id : String,
+  internet : Bool,
+) -> Result[(InstanceRecord, DevState), String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    let idx = required(find_instance_index_by_id(state, target_id), "Unknown instance ID: " + target_id)?
+    let old = state.instances[idx]
+    let updated = InstanceRecord::{ ..old, internet }
+    state.instances[idx] = updated
+    save_state(w, state_dir, state)?
+    Ok((updated, state))
+  })
+}
+
+/// Update an instance's `desired_ports`, apply `SetPortForwards` immediately when running,
+/// and persist `DevState` (with rollback if `save_state` fails).
+pub fn update_instance_ports(
+  w : World,
+  endpoint : Endpoint,
+  state_dir : String,
+  target_id : String,
+  desired_ports : Array[PortForward],
+) -> Result[DevState, String] {
+  with_state_lock(w, state_dir, fn() {
+    let state = load_state(w, state_dir)?
+    let idx = required(find_instance_index_by_id(state, target_id), "Unknown instance ID: " + target_id)?
+    let old = state.instances[idx]
+    let old_bound = old.bound_ports
+    let mut bound = old.bound_ports
+    let mut pushed_live = false
+    if old.status == "running" || old.status == "quiesced" {
+      bound = set_port_forwards(w, endpoint, old.boot, desired_ports)?
+      pushed_live = true
+    }
+    let updated = InstanceRecord::{ ..old, desired_ports, bound_ports: bound }
+    state.instances[idx] = updated
+    match save_state(w, state_dir, state) {
+      Ok(_) => Ok(state)
+      Err(save_err) => {
+        if pushed_live {
+          match set_port_forwards(w, endpoint, old.boot, old_bound) {
+            Ok(_) => Err("保存端口配置失败（已回滚运行中端口映射）：" + save_err)
+            Err(rb_err) => Err("保存端口配置失败且端口回滚失败（存在状态偏差）：" + save_err + "; rollback: " + rb_err)
+          }
+        } else {
+          Err("保存端口配置失败：" + save_err)
+        }
+      }
+    }
+  })
 }

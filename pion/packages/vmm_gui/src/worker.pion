@@ -1,0 +1,927 @@
+// Layer 3: Async background worker bridging vmm-gui <-> vmm_dev (dom0 / carrier).
+// Strictly obeys Invar Rule 1.1: zero blocking IO on the render thread.
+// Production desktop uses `ui::Worker::pair()` with `NativeWorker` talking directly to `vmm_dev`.
+// Deterministic UI tests and offscreen shots use `ui::Worker::inline(handle_cmd_test)`.
+
+import "fs"
+import "json"
+import "os"
+import "proc"
+import "thread"
+import "ui"
+import "vmm_dev"
+
+pub enum VmmCmd {
+  RefreshState
+  PowerAction(String, String)
+  DeleteInstance(String, Bool, Int)
+  SetInternet(String, Bool)
+  SaveHostShares(String, String)
+  SavePortForwards(String, String, Int)
+  CreateInstance(String, String, String, Bool, Int)
+  AttachTerminal(String, String, Int, Int, Int)
+  DetachTerminal
+  PtyInput(String, String)
+  PtyResize(String, Int, Int)
+  AttachLogs(String, String, Int, Int64)
+  DetachLogs
+  ClearComposeReview(Int)
+  LoadComposeFile(Int, String)
+  LaunchCompose(Int, Int, String)
+}
+
+pub enum VmmEvent {
+  StateSnapshot(String)
+  Toast(String)
+  Error(String)
+  PtyOutput(String, String, Int, String)
+  LogBatch(String, String, Int, String, Int64)
+  LogStreamEnded(String, String, Int)
+  ComposeReviewReady(Int, String)
+  ComposeReviewCleared(Int)
+  ComposePartialProgress(Int, Int, String, String)
+  ComposeLaunchSucceeded(Int, Int, String, Int)
+  ComposeLaunchFailed(Int, String)
+  PortsUncertain(String, String)
+  PortsConfirmed(String, String)
+  ModalClose(ModalKind, Int)
+}
+
+pub fn should_flush_log_batch(pending_len : Int, first_pending_ms : Int64, now_ms : Int64) -> Bool {
+  if pending_len <= 0 {
+    return false
+  }
+  if pending_len >= 32 {
+    return true
+  }
+  first_pending_ms > 0L && (now_ms - first_pending_ms) >= 50L
+}
+
+/// Mutable state owned exclusively by the background worker OS thread.
+pub struct NativeWorker {
+  pub world : World
+  pub endpoint : vmm_dev::Endpoint
+  pub state_dir : String
+  pub mut engine_connected : Bool
+  // Active PTY stream managed by (inst_id, boot_id, session_gen, active_flag, non-blocking queue)
+  pub mut active_pty_id : String
+  pub mut active_pty_boot : String
+  pub mut active_pty_gen : Int
+  pub mut pty_rows : Int
+  pub mut pty_cols : Int
+  pub mut pty_active : AtomicInt
+  pub mut pty_queue : Option[vmm_dev::GuiExecQueue]
+  pub mut pty_stop : Option[AtomicInt]
+  // Active Log stream managed by (inst_id, boot_id, session_gen, active_flag)
+  pub mut active_log_id : String
+  pub mut active_log_boot : String
+  pub mut active_log_gen : Int
+  pub mut log_active : AtomicInt
+  pub mut log_stop : Option[AtomicInt]
+  // Worker-held Compose review state (authoritative source of truth for launch)
+  pub mut compose_review_seq : Int
+  pub mut active_compose_review : Option[ComposeReview]
+  // Maps started service name -> ReviewedComposeInstance within active review
+  pub mut review_created_services : Map[String, vmm_dev::ReviewedComposeInstance]
+  pub mut launched_compose_review_id : Int
+}
+
+pub fn NativeWorker::new(world : World, endpoint : vmm_dev::Endpoint, state_dir : String) -> NativeWorker {
+  NativeWorker::{
+    world,
+    endpoint,
+    state_dir,
+    engine_connected: false,
+    active_pty_id: "",
+    active_pty_boot: "",
+    active_pty_gen: 0,
+    pty_rows: 28,
+    pty_cols: 108,
+    pty_active: AtomicInt::new(0),
+    pty_queue: None,
+    pty_stop: None,
+    active_log_id: "",
+    active_log_boot: "",
+    active_log_gen: 0,
+    log_active: AtomicInt::new(0),
+    log_stop: None,
+    compose_review_seq: 0,
+    active_compose_review: None,
+    review_created_services: Map::new(),
+    launched_compose_review_id: 0,
+  }
+}
+
+pub fn NativeWorker::stop_pty(self : NativeWorker) -> Unit {
+  match self.pty_stop {
+    Some(sf) => sf.store(1)
+    None => ()
+  }
+  match self.pty_queue {
+    Some(q) => q.close()
+    None => ()
+  }
+  self.pty_active.store(0)
+  self.pty_stop = None
+  self.pty_queue = None
+  self.active_pty_id = ""
+  self.active_pty_boot = ""
+  self.active_pty_gen = 0
+}
+
+pub fn NativeWorker::stop_logs(self : NativeWorker) -> Unit {
+  match self.log_stop {
+    Some(sf) => sf.store(1)
+    None => ()
+  }
+  self.log_active.store(0)
+  self.log_stop = None
+  self.active_log_id = ""
+  self.active_log_boot = ""
+  self.active_log_gen = 0
+}
+
+pub fn NativeWorker::stop_streams(self : NativeWorker) -> Unit {
+  self.stop_pty()
+  self.stop_logs()
+}
+
+fn parse_host_shares_json(raw : String) -> Result[Array[vmm_dev::HostShareSpec], String] {
+  let jval = json::parse(raw)?
+  let arr = match json::as_arr(jval) {
+    Some(a) => a
+    None => return Err("无效的目录挂载列表")
+  }
+  let out : Array[vmm_dev::HostShareSpec] = []
+  for item in arr {
+    let share_id = match json::obj_get(item, "share_id") {
+      Some(json::JsonValue::JStr(s)) => s
+      _ => ""
+    }
+    let host_path = vmm_dev::json_text(item, "host_path")?
+    let guest_path = vmm_dev::json_text(item, "guest_path")?
+    let read_only = match json::obj_get(item, "read_only") {
+      Some(v) => json::as_bool(v).unwrap_or(false)
+      None => false
+    }
+    out.push(vmm_dev::HostShareSpec::{ share_id, host_path, guest_path, read_only })
+  }
+  Ok(out)
+}
+
+fn parse_port_forwards_json(raw : String) -> Result[Array[vmm_dev::PortForward], String] {
+  let jval = json::parse(raw)?
+  let arr = match json::as_arr(jval) {
+    Some(a) => a
+    None => return Err("无效的端口映射列表")
+  }
+  let out : Array[vmm_dev::PortForward] = []
+  for item in arr {
+    let listen = vmm_dev::json_text(item, "listen")?
+    if !listen.starts_with("127.0.0.1:") {
+      return Err("端口映射仅支持绑定 127.0.0.1（本机回环地址），不支持：\{listen}")
+    }
+    let guest_port = match json::obj_get(item, "guest_port") {
+      Some(v) => match json::as_int(v) {
+        Some(n) => n.to_int()
+        None => return Err("无效的实例端口号")
+      }
+      None => return Err("缺少实例端口号")
+    }
+    out.push(vmm_dev::PortForward::{ listen, guest_port })
+  }
+  Ok(out)
+}
+
+fn expand_compose_file_path(w : World, raw_path : String) -> Result[String, String] {
+  let p = trim_ws(raw_path)
+  if p.length() == 0 {
+    return Err("请输入 compose.yaml 文件路径")
+  }
+  let expanded = if p == "~" {
+    match os::home_dir(w) {
+      Ok(h) => h
+      Err(e) => return Err("无法解析主目录：\{e.to_string()}")
+    }
+  } else if p.length() >= 2 && p[0] == 126 && p[1] == 47 {
+    match os::home_dir(w) {
+      Ok(h) => h + str_sub(p, 1, p.length())
+      Err(e) => return Err("无法解析主目录：\{e.to_string()}")
+    }
+  } else {
+    p
+  }
+  match fs::canonicalize_existing(w, expanded) {
+    Ok(c) => Ok(c)
+    Err(e) => Err("无法定位 Compose 文件（\{expanded}）：\{e.to_string()}")
+  }
+}
+
+fn NativeWorker::emit_reconciled_snapshot(
+  self : NativeWorker,
+  emit : (VmmEvent) -> Unit,
+) -> Unit {
+  match vmm_dev::list_reconciled_state(self.world, self.endpoint, self.state_dir) {
+    Ok(st) => {
+      self.engine_connected = true
+      emit(VmmEvent::StateSnapshot(encode_dev_state_snapshot(st, true)))
+    }
+    Err(reconcile_err) => {
+      self.engine_connected = false
+      match vmm_dev::load_state(self.world, self.state_dir) {
+        Ok(local_st) => emit(VmmEvent::StateSnapshot(encode_dev_state_snapshot(local_st, false)))
+        Err(_) => ()
+      }
+      emit(VmmEvent::Error("无法连接本地引擎：\{reconcile_err}"))
+    }
+  }
+}
+
+/// Synchronous control-plane commands (reconcile, power, config, Compose review/launch).
+/// Returns `true` if handled, `false` for async stream commands (`AttachTerminal`, `AttachLogs`, `PtyInput`, `PtyResize`).
+pub fn NativeWorker::handle_sync_cmd(
+  self : NativeWorker,
+  emit : (VmmEvent) -> Unit,
+  cmd : VmmCmd,
+) -> Bool {
+  match cmd {
+    VmmCmd::RefreshState => {
+      self.emit_reconciled_snapshot(emit)
+      true
+    }
+
+    VmmCmd::PowerAction(inst_id, action) => {
+      if action == "stop" || action == "restart" {
+        if self.active_pty_id == inst_id { self.stop_pty() }
+        if self.active_log_id == inst_id { self.stop_logs() }
+      }
+      match vmm_dev::power_instance_checked(self.world, self.endpoint, self.state_dir, inst_id, action, fn(_r) { Ok(()) }) {
+        Ok(inst) => {
+          self.emit_reconciled_snapshot(emit)
+          let label = if action == "start" { "已启动" } else if action == "restart" { "已重启" } else { "已停止" }
+          emit(VmmEvent::Toast("\{label}实例 \{inst.name}"))
+        }
+        Err(e) => {
+          self.emit_reconciled_snapshot(emit)
+          emit(VmmEvent::Error("实例操作失败：\{e}"))
+        }
+      }
+      true
+    }
+
+    VmmCmd::DeleteInstance(inst_id, force, modal_seq) => {
+      if self.active_pty_id == inst_id { self.stop_pty() }
+      if self.active_log_id == inst_id { self.stop_logs() }
+      match vmm_dev::remove_existing_instance(self.world, self.endpoint, self.state_dir, inst_id, force) {
+        Ok(_) => {
+          self.emit_reconciled_snapshot(emit)
+          emit(VmmEvent::ModalClose(ModalKind::ConfirmDelete, modal_seq))
+          emit(VmmEvent::Toast("已删除实例"))
+        }
+        Err(e) => emit(VmmEvent::Error("删除实例失败：\{e}"))
+      }
+      true
+    }
+
+    VmmCmd::SetInternet(inst_id, allow) => {
+      match vmm_dev::update_instance_internet(self.world, self.state_dir, inst_id, allow) {
+        Ok((inst, st)) => {
+          // Preserve real engine connection state (do NOT fabricate engine_running=true on local-only write)
+          emit(VmmEvent::StateSnapshot(encode_dev_state_snapshot(st, self.engine_connected)))
+          let mode_txt = if allow { "允许外网" } else { "仅离线" }
+          if inst.status == "running" || inst.status == "quiesced" {
+            emit(VmmEvent::Toast("已保存为\{mode_txt}，重启实例后生效"))
+          } else {
+            emit(VmmEvent::Toast("已保存为\{mode_txt}"))
+          }
+        }
+        Err(e) => emit(VmmEvent::Error("更新外网配置失败：\{e}"))
+      }
+      true
+    }
+
+    VmmCmd::SaveHostShares(inst_id, shares_json) => {
+      match parse_host_shares_json(shares_json) {
+        Err(e) => emit(VmmEvent::Error(e))
+        Ok(shares) => {
+          match vmm_dev::update_instance_host_shares(self.world, self.endpoint, self.state_dir, inst_id, shares) {
+            Ok(st) => {
+              self.engine_connected = true
+              emit(VmmEvent::StateSnapshot(encode_dev_state_snapshot(st, true)))
+              emit(VmmEvent::Toast("已更新本机目录挂载（重启实例后挂载新目录）"))
+            }
+            Err(e) => emit(VmmEvent::Error("更新目录挂载失败：\{e}"))
+          }
+        }
+      }
+      true
+    }
+
+    VmmCmd::SavePortForwards(inst_id, ports_json, modal_seq) => {
+      match parse_port_forwards_json(ports_json) {
+        Err(e) => emit(VmmEvent::Error(e))
+        Ok(forwards) => {
+          let cur_boot_id = match vmm_dev::load_state(self.world, self.state_dir) {
+            Ok(st0) => match vmm_dev::find_instance_index_by_id(st0, inst_id) {
+              Some(idx) => st0.instances[idx].boot.instance_id
+              None => ""
+            }
+            Err(_) => ""
+          }
+          match vmm_dev::update_instance_ports(self.world, self.endpoint, self.state_dir, inst_id, forwards) {
+            Ok(st) => {
+              let confirmed_boot = match vmm_dev::find_instance_index_by_id(st, inst_id) {
+                Some(idx) => st.instances[idx].boot.instance_id
+                None => cur_boot_id
+              }
+              emit(VmmEvent::PortsConfirmed(inst_id, confirmed_boot))
+              emit(VmmEvent::StateSnapshot(encode_dev_state_snapshot(st, self.engine_connected)))
+              if modal_seq > 0 {
+                emit(VmmEvent::ModalClose(ModalKind::AddPort, modal_seq))
+              }
+              emit(VmmEvent::Toast("已更新端口映射"))
+            }
+            Err(e) => {
+              if str_contains(e, "回滚") || str_contains(e, "rollback") || str_contains(e, "状态偏差") {
+                emit(VmmEvent::PortsUncertain(inst_id, cur_boot_id))
+                emit(VmmEvent::Error(e))
+              } else if str_contains(e, "UNSUPPORTED_SET_PORT_FORWARDS") {
+                emit(VmmEvent::Error("当前后端不支持实时修改端口映射，已保持原配置"))
+              } else if str_contains(e, "UNCERTAIN_SET_PORT_FORWARDS") {
+                emit(VmmEvent::PortsUncertain(inst_id, cur_boot_id))
+                emit(VmmEvent::Error("端口映射更新结果未知（连接中断或超时），已标记待核对，请刷新核对当前状态"))
+              } else {
+                emit(VmmEvent::Error("更新端口映射失败：\{e}"))
+              }
+            }
+          }
+        }
+      }
+      true
+    }
+
+    VmmCmd::CreateInstance(name, image, kind, internet, modal_seq) => {
+      let clean_img = trim_ws(image)
+      if clean_img.length() == 0 {
+        emit(VmmEvent::Error("请输入基础镜像名称"))
+        return true
+      }
+      let spec = vmm_dev::RunSpec::{
+        name: trim_ws(name),
+        image: clean_img,
+        kind,
+        internet,
+        offline_pull: !internet,
+        env: [],
+        entrypoint: None,
+        command: None,
+        workdir: None,
+        user: None,
+        mounts: [],
+        host_shares: [],
+        ports: [],
+        registry_override: "",
+        owner: "cli",
+      }
+      match vmm_dev::create_and_run_instance(self.world, self.endpoint, self.state_dir, spec) {
+        Ok(inst) => {
+          self.emit_reconciled_snapshot(emit)
+          emit(VmmEvent::ModalClose(ModalKind::CreateInstance, modal_seq))
+          emit(VmmEvent::Toast("已创建并启动 \{inst.name}"))
+        }
+        Err(e) => emit(VmmEvent::Error("创建实例失败：\{e}"))
+      }
+      true
+    }
+
+    VmmCmd::ClearComposeReview(req_gen) => {
+      self.active_compose_review = None
+      self.review_created_services = Map::new()
+      emit(VmmEvent::ComposeReviewCleared(req_gen))
+      true
+    }
+
+    VmmCmd::LoadComposeFile(req_gen, file_path) => {
+      self.active_compose_review = None
+      self.review_created_services = Map::new()
+      emit(VmmEvent::ComposeReviewCleared(req_gen))
+
+      let canon_path = match expand_compose_file_path(self.world, file_path) {
+        Ok(p) => p
+        Err(e) => {
+          emit(VmmEvent::ComposeLaunchFailed(req_gen, e))
+          return true
+        }
+      }
+      let project = match vmm_dev::compose_project_strict(self.world, canon_path) {
+        Ok(p) => p
+        Err(e) => {
+          emit(VmmEvent::ComposeLaunchFailed(req_gen, "解析 Compose 项目名失败：\{e}"))
+          return true
+        }
+      }
+      let scope_id = match vmm_dev::compose_project_scope(self.world, self.state_dir, project) {
+        Ok(s) => s
+        Err(e) => {
+          emit(VmmEvent::ComposeLaunchFailed(req_gen, "无法计算 Compose 项目作用域：\{e}"))
+          return true
+        }
+      }
+      self.compose_review_seq += 1
+      let rid = self.compose_review_seq
+      match review_compose_file(self.world, canon_path, project, rid, req_gen=req_gen, raw_file_path=file_path, project_scope=scope_id) {
+        Ok(rev) => {
+          self.active_compose_review = Some(rev)
+          emit(VmmEvent::ComposeReviewReady(req_gen, encode_compose_review_json(rev)))
+        }
+        Err(e) => emit(VmmEvent::ComposeLaunchFailed(req_gen, "解析 Compose 文件失败：\{e}"))
+      }
+      true
+    }
+
+    VmmCmd::LaunchCompose(req_gen, review_id, approved_ids_json) => {
+      if review_id <= 0 || review_id == self.launched_compose_review_id {
+        emit(VmmEvent::ComposeLaunchFailed(req_gen, "该 Compose 审阅已提交或已失效"))
+        return true
+      }
+      let held = match self.active_compose_review {
+        Some(r) => r
+        None => {
+          emit(VmmEvent::ComposeLaunchFailed(req_gen, "当前无有效的 Compose 审阅计划，请重新读取"))
+          return true
+        }
+      }
+      if held.req_gen != req_gen {
+        emit(VmmEvent::ComposeLaunchFailed(req_gen, "Compose 审阅请求已过期，请重新读取"))
+        return true
+      }
+      match build_verified_compose_services(held, review_id, approved_ids_json) {
+        Err(e) => emit(VmmEvent::ComposeLaunchFailed(req_gen, "Compose 启动校验未通过：\{e}"))
+        Ok((project_name, service_entries)) => {
+          let scope_id = if held.project_scope.length() > 0 {
+            held.project_scope
+          } else {
+            match vmm_dev::compose_project_scope(self.world, self.state_dir, project_name) {
+              Ok(s) => s
+              Err(e) => {
+                emit(VmmEvent::ComposeLaunchFailed(req_gen, "无法计算 Compose 项目作用域：\{e}"))
+                return true
+              }
+            }
+          }
+          // Pre-flight live reconcile check before image prepare so offline/unreachable engine fails fast with 待核对
+          match vmm_dev::list_reconciled_state(self.world, self.endpoint, self.state_dir) {
+            Ok(_) => self.engine_connected = true
+            Err(e) => {
+              self.engine_connected = false
+              emit(VmmEvent::ComposeLaunchFailed(
+                req_gen,
+                "无法获取实时运行态（待核对），已中止启动，请刷新核对后重试：\{e}",
+              ))
+              return true
+            }
+          }
+          let emit_partial = fn() {
+            let jarr : Array[json::JsonValue] = []
+            for entry in service_entries {
+              let (svc, _) = entry
+              if self.review_created_services.get(svc.name).is_some() {
+                jarr.push(json::JsonValue::JStr(svc.name))
+              }
+            }
+            if jarr.length() > 0 {
+              emit(VmmEvent::ComposePartialProgress(
+                req_gen,
+                review_id,
+                json::stringify(json::JsonValue::JArr(jarr)),
+                approved_ids_json,
+              ))
+            }
+          }
+
+          let all_services : Array[vmm_dev::ComposeService] = []
+          let fp_map : Map[String, String] = Map::new()
+          for entry in service_entries {
+            let (svc, fp) = entry
+            all_services.push(svc)
+            fp_map.set(svc.name, fp)
+          }
+
+          // Pass the FULL dependency graph and `allow_replace = false` to `vmm_dev::compose_up_with_hooks`.
+          // Conflict checks, verified reuse, healthcheck waits, and strict create-only execution all happen
+          // atomically inside the project lock.
+          let launch_res = vmm_dev::compose_up_with_hooks(
+            self.world,
+            self.endpoint,
+            self.state_dir,
+            scope_id,
+            held.file_path,
+            all_services,
+            fp_map,
+            self.review_created_services,
+            false,
+            "",
+            false,
+            fn(_svc : vmm_dev::ComposeService) -> Result[Unit, String] {
+              verify_compose_review_unchanged(self.world, held, state_dir=self.state_dir)
+            },
+            fn(svc : vmm_dev::ComposeService, created : vmm_dev::InstanceRecord) {
+              let fp = fp_map.get(svc.name).unwrap_or("")
+              self.review_created_services.set(
+                svc.name,
+                vmm_dev::ReviewedComposeInstance::{
+                  service: svc.name,
+                  instance_id: created.id,
+                  boot_id: created.boot.instance_id,
+                  plan_fingerprint: fp,
+                  route_published: false,
+                },
+              )
+            },
+            fn(svc : vmm_dev::ComposeService, created : vmm_dev::InstanceRecord) {
+              let fp = fp_map.get(svc.name).unwrap_or("")
+              self.review_created_services.set(
+                svc.name,
+                vmm_dev::ReviewedComposeInstance::{
+                  service: svc.name,
+                  instance_id: created.id,
+                  boot_id: created.boot.instance_id,
+                  plan_fingerprint: fp,
+                  route_published: true,
+                },
+              )
+            },
+          )
+          match launch_res {
+            Ok(results) => {
+              self.launched_compose_review_id = review_id
+              self.active_compose_review = None
+              self.review_created_services = Map::new()
+              self.emit_reconciled_snapshot(emit)
+              emit(VmmEvent::ComposeLaunchSucceeded(req_gen, review_id, project_name, results.length()))
+            }
+            Err(e) => {
+              emit_partial()
+              self.emit_reconciled_snapshot(emit)
+              emit(VmmEvent::ComposeLaunchFailed(req_gen, "Compose 启动失败：\{e}"))
+            }
+          }
+        }
+      }
+      true
+    }
+
+    _ => false
+  }
+}
+
+/// Real production background command handler talking directly to `vmm_dev` (`dom0` / `carrier`).
+/// Zero fake fallbacks, zero production stubs.
+pub fn NativeWorker::handle(
+  self : NativeWorker,
+  ctx : ui::WorkerCtx[VmmCmd, VmmEvent],
+  cmd : VmmCmd,
+) -> Unit {
+  let emit = fn(ev : VmmEvent) { ctx.emit(ev) }
+  if self.handle_sync_cmd(emit, cmd) {
+    return
+  }
+  match cmd {
+
+    VmmCmd::AttachTerminal(inst_id, req_boot_id, session_gen, rows, cols) => {
+      match vmm_dev::load_state(self.world, self.state_dir) {
+        Err(e) => emit(VmmEvent::Error("读取实例状态失败：\{e}"))
+        Ok(st) => match vmm_dev::find_instance_index_by_id(st, inst_id) {
+          None => ()
+          Some(idx) => {
+            let inst = st.instances[idx]
+            if inst.status != "running" {
+              self.stop_pty()
+              return
+            }
+            let boot_id = inst.boot.instance_id
+            if req_boot_id.length() > 0 && req_boot_id != boot_id {
+              return
+            }
+            let target_rows = if rows > 0 { rows } else { 28 }
+            let target_cols = if cols > 0 { cols } else { 108 }
+
+            // Reuse only if same instance, same boot, AND session thread is still alive
+            if self.active_pty_id == inst_id && self.active_pty_boot == boot_id && self.pty_active.load() == 1 {
+              self.active_pty_gen = session_gen
+              if self.pty_rows != target_rows || self.pty_cols != target_cols {
+                self.pty_rows = target_rows
+                self.pty_cols = target_cols
+                match self.pty_queue {
+                  Some(q) => { let _ = q.push(vmm_dev::GuiExecInput::Resize(target_rows, target_cols)) }
+                  None => ()
+                }
+              }
+              return
+            }
+
+            self.stop_pty()
+
+            let input_q = vmm_dev::GuiExecQueue::new()
+            let stop_flag = AtomicInt::new(0)
+            let active_flag = AtomicInt::new(1)
+            self.active_pty_id = inst_id
+            self.active_pty_boot = boot_id
+            self.active_pty_gen = session_gen
+            self.pty_rows = target_rows
+            self.pty_cols = target_cols
+            self.pty_active = active_flag
+            self.pty_queue = Some(input_q)
+            self.pty_stop = Some(stop_flag)
+
+            let w = self.world
+            let ep = self.endpoint
+            let sd = self.state_dir
+            let target_id = inst_id
+            let target_boot = boot_id
+            let target_gen = session_gen
+            match thread::start(fn() {
+              match vmm_dev::load_state(w, sd) {
+                Err(e) => {
+                  if stop_flag.load() == 0 { ctx.emit(VmmEvent::Error("终端连接失败：\{e}")) }
+                }
+                Ok(st2) => match vmm_dev::find_instance_index_by_id(st2, target_id) {
+                  None => ()
+                  Some(i2) => {
+                    let boot = st2.instances[i2].boot
+                    let opts = vmm_dev::ExecOptions::{
+                      command: vmm_dev::ExecCommand::{ argv: ["/bin/sh"], env: ["TERM=xterm-256color"], workdir: None, user: None },
+                      stdin: true,
+                      tty_rows: target_rows,
+                      tty_cols: target_cols,
+                      use_tty: true,
+                      timeout_ms: 0L,
+                      max_output_bytes: 0L,
+                    }
+                    let res = vmm_dev::stream_exec_channel(w, ep, boot, opts, input_q, stop_flag, fn(chunk : Bytes) {
+                      ctx.emit(VmmEvent::PtyOutput(target_id, target_boot, target_gen, chunk.to_string()))
+                    })
+                    match res {
+                      Ok(_) => ()
+                      Err(e) => {
+                        if stop_flag.load() == 0 {
+                          ctx.emit(VmmEvent::Error("终端连接中断：\{e}"))
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              active_flag.store(0)
+              input_q.close()
+            }) {
+              Ok(_) => ()
+              Err(e) => {
+                active_flag.store(0)
+                input_q.close()
+                self.stop_pty()
+                emit(VmmEvent::Error("启动终端线程失败：\{e.to_string()}"))
+              }
+            }
+          }
+        }
+      }
+    }
+
+    VmmCmd::DetachTerminal => {
+      self.stop_pty()
+    }
+
+    VmmCmd::PtyInput(inst_id, data) => {
+      if self.active_pty_id == inst_id && self.pty_active.load() == 1 {
+        match self.pty_queue {
+          Some(q) => {
+            if !q.push(vmm_dev::GuiExecInput::Data(data)) {
+              emit(VmmEvent::Error("终端输入队列已满或已断开，请重新连接"))
+            }
+          }
+          None => emit(VmmEvent::Error("终端尚未连接"))
+        }
+      } else {
+        // Attempt lazy re-attach when user types into a running instance whose session exited
+        self.handle(ctx, VmmCmd::AttachTerminal(inst_id, self.active_pty_boot, self.active_pty_gen, self.pty_rows, self.pty_cols))
+        if self.active_pty_id == inst_id && self.pty_active.load() == 1 {
+          match self.pty_queue {
+            Some(q) => { let _ = q.push(vmm_dev::GuiExecInput::Data(data)) }
+            None => ()
+          }
+        }
+      }
+    }
+
+    VmmCmd::PtyResize(inst_id, rows, cols) => {
+      if self.active_pty_id == inst_id && self.pty_active.load() == 1 {
+        self.pty_rows = rows
+        self.pty_cols = cols
+        match self.pty_queue {
+          Some(q) => { let _ = q.push(vmm_dev::GuiExecInput::Resize(rows, cols)) }
+          None => ()
+        }
+      }
+    }
+
+    VmmCmd::AttachLogs(inst_id, req_boot_id, session_gen, after_cursor) => {
+      match vmm_dev::load_state(self.world, self.state_dir) {
+        Err(e) => {
+          emit(VmmEvent::Error("读取实例状态失败：\{e}"))
+          emit(VmmEvent::LogStreamEnded(inst_id, req_boot_id, session_gen))
+        }
+        Ok(st) => match vmm_dev::find_instance_index_by_id(st, inst_id) {
+          None => emit(VmmEvent::LogStreamEnded(inst_id, req_boot_id, session_gen))
+          Some(idx) => {
+            let inst = st.instances[idx]
+            if inst.status != "running" {
+              self.stop_logs()
+              emit(VmmEvent::LogStreamEnded(inst_id, req_boot_id, session_gen))
+              return
+            }
+            let boot_id = inst.boot.instance_id
+            if req_boot_id.length() > 0 && req_boot_id != boot_id {
+              emit(VmmEvent::LogStreamEnded(inst_id, req_boot_id, session_gen))
+              return
+            }
+            if self.active_log_id == inst_id && self.active_log_boot == boot_id && self.log_active.load() == 1 {
+              self.active_log_gen = session_gen
+              return
+            }
+            self.stop_logs()
+
+            let stop_flag = AtomicInt::new(0)
+            let active_flag = AtomicInt::new(1)
+            self.active_log_id = inst_id
+            self.active_log_boot = boot_id
+            self.active_log_gen = session_gen
+            self.log_active = active_flag
+            self.log_stop = Some(stop_flag)
+
+            let w = self.world
+            let ep = self.endpoint
+            let sd = self.state_dir
+            let target_id = inst_id
+            let target_boot = boot_id
+            let target_gen = session_gen
+            let start_cursor = after_cursor
+            match thread::start(fn() {
+              match vmm_dev::load_state(w, sd) {
+                Err(e) => {
+                  if stop_flag.load() == 0 { ctx.emit(VmmEvent::Error("日志流启动失败：\{e}")) }
+                }
+                Ok(st2) => match vmm_dev::find_instance_index_by_id(st2, target_id) {
+                  None => ()
+                  Some(i2) => {
+                    let boot = st2.instances[i2].boot
+                    let opts = vmm_dev::LogsOptions::{
+                      after_cursor: if start_cursor > 0L { Some(start_cursor) } else { None },
+                      since_unix_nanos: None,
+                      tail_records: if start_cursor > 0L { 0L } else { 200L },
+                      follow: true,
+                    }
+                    let mut pending : Array[json::JsonValue] = []
+                    let mut last_cursor = start_cursor
+                    let mut first_pending_ms = 0L
+                    let flush_batch = fn() {
+                      if pending.length() > 0 {
+                        let batch_json = json::stringify(json::JsonValue::JArr(pending))
+                        ctx.emit(VmmEvent::LogBatch(target_id, target_boot, target_gen, batch_json, last_cursor))
+                        pending = []
+                        first_pending_ms = 0L
+                      }
+                    }
+                    let res = vmm_dev::stream_logs_cancellable(
+                      w,
+                      ep,
+                      boot,
+                      opts,
+                      stop_flag,
+                      fn() -> Int {
+                        if pending.length() == 0 || first_pending_ms == 0L {
+                          25
+                        } else {
+                          let rem = 50L - (proc::monotonic_ms(w) - first_pending_ms)
+                          if rem <= 1L { 1 } else if rem > 25L { 25 } else { rem.to_int() }
+                        }
+                      },
+                      fn(rec : vmm_dev::LogRecord) -> Result[Unit, String] {
+                        let lvl = if rec.is_stderr { "ERROR" } else { "INFO" }
+                        let secs = (rec.timestamp_unix_nanos / 1000000000L) % 86400L
+                        let hh = secs / 3600L
+                        let mm = (secs % 3600L) / 60L
+                        let ss = secs % 60L
+                        let ts = "\{hh}:\{mm}:\{ss}"
+                        pending.push(json::JsonValue::JObj([
+                          json::field("ts", json::JsonValue::JStr(ts)),
+                          json::field("level", json::JsonValue::JStr(lvl)),
+                          json::field("msg", json::JsonValue::JStr(rec.data.to_string())),
+                        ]))
+                        last_cursor = rec.cursor.to_int64()
+                        let now_ms = proc::monotonic_ms(w)
+                        if first_pending_ms == 0L {
+                          first_pending_ms = now_ms
+                        }
+                        if should_flush_log_batch(pending.length(), first_pending_ms, now_ms) {
+                          flush_batch()
+                        }
+                        Ok(())
+                      },
+                      fn() {
+                        if should_flush_log_batch(pending.length(), first_pending_ms, proc::monotonic_ms(w)) {
+                          flush_batch()
+                        }
+                      },
+                    )
+                    flush_batch()
+                    match res {
+                      Ok(_) => ()
+                      Err(e) => {
+                        if stop_flag.load() == 0 {
+                          ctx.emit(VmmEvent::Error("日志流读取失败：\{e}"))
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              active_flag.store(0)
+              ctx.emit(VmmEvent::LogStreamEnded(target_id, target_boot, target_gen))
+            }) {
+              Ok(_) => ()
+              Err(e) => {
+                active_flag.store(0)
+                self.stop_logs()
+                emit(VmmEvent::Error("启动日志线程失败：\{e.to_string()}"))
+                emit(VmmEvent::LogStreamEnded(target_id, target_boot, target_gen))
+              }
+            }
+          }
+        }
+      }
+    }
+
+    VmmCmd::DetachLogs => {
+      self.stop_logs()
+    }
+
+    _ => ()
+  }
+}
+
+/// Deterministic inline handler strictly for `ui::Tester` unit tests and offscreen shots.
+/// Never called from production `NativeWorker::handle`.
+pub fn handle_cmd_test(cmd : VmmCmd, emit : (VmmEvent) -> Unit) -> Unit {
+  match cmd {
+    VmmCmd::RefreshState => emit(VmmEvent::Toast("已刷新状态"))
+    VmmCmd::PowerAction(id, action) => emit(VmmEvent::Toast("已执行 \{action} (\{id})"))
+    VmmCmd::DeleteInstance(id, _, modal_seq) => {
+      emit(VmmEvent::ModalClose(ModalKind::ConfirmDelete, modal_seq))
+      emit(VmmEvent::Toast("已删除实例 \{id}"))
+    }
+    VmmCmd::SetInternet(_id, allow) => {
+      if allow {
+        emit(VmmEvent::Toast("已保存为允许外网，重启实例后生效"))
+      } else {
+        emit(VmmEvent::Toast("已保存为仅离线，重启实例后生效"))
+      }
+    }
+    VmmCmd::SaveHostShares(_id, shares_json) => {
+      match parse_host_shares_json(shares_json) {
+        Ok(list) => emit(VmmEvent::Toast("已保存 \{list.length()} 项目录挂载"))
+        Err(e) => emit(VmmEvent::Error(e))
+      }
+    }
+    VmmCmd::SavePortForwards(_id, ports_json, modal_seq) => {
+      match parse_port_forwards_json(ports_json) {
+        Ok(list) => {
+          if modal_seq > 0 {
+            emit(VmmEvent::ModalClose(ModalKind::AddPort, modal_seq))
+          }
+          emit(VmmEvent::Toast("已保存 \{list.length()} 项端口映射"))
+        }
+        Err(e) => emit(VmmEvent::Error(e))
+      }
+    }
+    VmmCmd::CreateInstance(name, image, _kind, _internet, modal_seq) => {
+      if trim_ws(image).length() == 0 {
+        emit(VmmEvent::Error("请输入基础镜像名称"))
+      } else {
+        emit(VmmEvent::ModalClose(ModalKind::CreateInstance, modal_seq))
+        emit(VmmEvent::Toast("已创建实例 \{name}"))
+      }
+    }
+    VmmCmd::AttachTerminal(_id, _boot, _gen, _r, _c) => ()
+    VmmCmd::DetachTerminal => ()
+    VmmCmd::PtyInput(id, data) => emit(VmmEvent::PtyOutput(id, "", 0, data))
+    VmmCmd::PtyResize(_id, _r, _c) => ()
+    VmmCmd::AttachLogs(_id, _boot, _gen, _cursor) => ()
+    VmmCmd::DetachLogs => ()
+    VmmCmd::ClearComposeReview(req_gen) => emit(VmmEvent::ComposeReviewCleared(req_gen))
+    VmmCmd::LoadComposeFile(req_gen, path) => emit(VmmEvent::ComposeLaunchFailed(req_gen, "测试环境未配置文件：\{path}"))
+    VmmCmd::LaunchCompose(req_gen, rid, _approved_json) => {
+      emit(VmmEvent::ComposeLaunchSucceeded(req_gen, rid, "test", 1))
+    }
+  }
+}

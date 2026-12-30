@@ -1,0 +1,40 @@
+// Native desktop entry point for vmm-gui (macOS / Linux).
+// Dual-thread architecture: render thread owns UI tree & signals;
+// background OS thread owns `World` and talks directly to `vmm_dev` (`dom0` / `carrier`).
+
+import "host"
+import "ui"
+import "view"
+import "vmm_dev"
+import "vmm_gui"
+
+pub fn main(world : World) -> Int {
+  host::install()
+  let initial_dark = ui::system_dark()
+  let app = vmm_gui::VmmAppModel::empty(dark=initial_dark)
+  let theme_fn = if initial_dark { vmm_gui::vmm_ui_theme_dark } else { vmm_gui::vmm_ui_theme_light }
+  let (worker, ctx) : (ui::Worker[vmm_gui::VmmCmd, vmm_gui::VmmEvent], ui::WorkerCtx[vmm_gui::VmmCmd, vmm_gui::VmmEvent]) = ui::Worker::pair()
+
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let state_dir = vmm_dev::default_state_dir(world)
+      let endpoint = vmm_dev::default_endpoint(world, state_dir)
+      let nw = vmm_gui::NativeWorker::new(world, endpoint, state_dir)
+      ctx.run_loop(fn(cmd : vmm_gui::VmmCmd, _emit : (vmm_gui::VmmEvent) -> Unit) -> Unit {
+        nw.handle(ctx, cmd)
+      })
+      nw.stop_streams()
+    })
+
+    // Immediately hydrate real reconciled state from dom0 / carrier on startup.
+    worker.send(vmm_gui::VmmCmd::RefreshState)
+
+    ui::run(
+      "vmm",
+      fn(root : view::View) -> Unit { vmm_gui::vmm_gui_root(root, app, worker) },
+      theme=theme_fn,
+    )
+    worker.close()
+  })
+  0
+}

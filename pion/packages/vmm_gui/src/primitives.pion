@@ -1,0 +1,317 @@
+// Layer 2: Reusable UI Primitives (strictly token-driven, zero business logic).
+
+import "signals"
+import "view"
+
+pub enum ButtonKind {
+  Primary
+  Secondary
+  Ghost
+  Danger
+}
+
+/// 6.5px status indicator dot (running / stopped / error).
+pub fn status_dot(parent : view::View, color : () -> Int64, size~ : Double = 7.0) -> Unit {
+  parent.box(fn(dot : view::View) {
+    dot
+    .width(size)
+    .height(size)
+    .radius(radius_full)
+    .ground(color)
+    .rigid()
+  })
+}
+
+/// 1px hairline horizontal divider.
+pub fn h_divider(parent : view::View, theme : signals::Signal[VmmTheme]) -> Unit {
+  parent.box(fn(line : view::View) {
+    line
+    .height(1.0)
+    .ground(fn() { theme.get().border_secondary })
+    .rigid()
+  })
+}
+
+/// 1px hairline vertical divider.
+pub fn v_divider(parent : view::View, theme : signals::Signal[VmmTheme]) -> Unit {
+  parent.box(fn(line : view::View) {
+    line
+    .width(1.0)
+    .ground(fn() { theme.get().border_primary })
+    .rigid()
+  })
+}
+
+/// Compact desktop button with token-driven surface, border, and disabled state.
+pub fn button(
+  parent : view::View,
+  theme : signals::Signal[VmmTheme],
+  label : () -> String,
+  kind~ : ButtonKind = ButtonKind::Secondary,
+  small~ : Bool = false,
+  disabled~ : () -> Bool = fn() { false },
+  on_press : () -> Unit,
+) -> Unit {
+  let pad_x = if small { 9.0 } else { 12.0 }
+  let h = if small { 26.0 } else { 30.0 }
+  let r = if small { radius_sm } else { radius_md }
+  let look = if small { type_xs(weight=500) } else { type_sm(weight=500) }
+
+  parent.box(fn(btn : view::View) {
+    btn
+    .row(true)
+    .height(h)
+    .padding((pad_x, 0.0, pad_x, 0.0))
+    .lies_along(view::Lies::Middle)
+    .lines_up(view::Along::Middle)
+    .radius(r)
+    .rigid()
+    .ground(fn() {
+      let th = theme.get()
+      let dis = disabled()
+      match kind {
+        ButtonKind::Primary => if dis { th.bg_tertiary } else { th.brand_solid }
+        ButtonKind::Danger => if dis { th.bg_tertiary } else { th.err_solid }
+        ButtonKind::Secondary => th.bg_primary
+        ButtonKind::Ghost => 0L
+      }
+    })
+    .edge(fn() {
+      let th = theme.get()
+      let dis = disabled()
+      match kind {
+        ButtonKind::Secondary => (1.0, th.border_primary)
+        ButtonKind::Primary => if dis { (1.0, th.border_primary) } else { (0.0, 0L) }
+        ButtonKind::Danger => if dis { (1.0, th.border_primary) } else { (0.0, 0L) }
+        ButtonKind::Ghost => (0.0, 0L)
+      }
+    })
+    .cursor(fn() {
+      if disabled() { Some(view::Cursor::Arrow) } else { Some(view::Cursor::Hand) }
+    })
+    .focusable(true, keys=0)
+    .says(fn() { Some(view::said(view::Role::Button, label=label())) })
+    .on_press(fn() {
+      if !disabled() {
+        on_press()
+      }
+    })
+
+    btn.box(fn(txt : view::View) {
+      txt
+      .words(label, look=look, one_line=true)
+      .ink(fn() {
+        let th = theme.get()
+        if disabled() {
+          th.text_disabled
+        } else {
+          match kind {
+            ButtonKind::Primary | ButtonKind::Danger => th.on_brand
+            ButtonKind::Secondary => th.text_primary
+            ButtonKind::Ghost => th.text_secondary
+          }
+        }
+      })
+    })
+  })
+}
+
+/// Interactive pill chip for header port shortcuts (HTTP open / TCP copy) or offline indicator.
+pub fn pill_chip(
+  parent : view::View,
+  theme : signals::Signal[VmmTheme],
+  label : () -> String,
+  tone~ : String = "neutral",
+  mono~ : Bool = true,
+  on_press : () -> Unit,
+) -> Unit {
+  let look = if mono { type_mono_xs() } else { type_xs(weight=500) }
+  parent.box(fn(chip : view::View) {
+    chip
+    .row(true)
+    .height(26.0)
+    .padding((9.0, 0.0, 9.0, 0.0))
+    .lies_along(view::Lies::Middle)
+    .lines_up(view::Along::Middle)
+    .radius(radius_sm)
+    .rigid()
+    .ground(fn() {
+      let th = theme.get()
+      if tone == "warn" { th.warn_wash } else if tone == "brand" { th.brand_wash } else { th.bg_tertiary }
+    })
+    .edge(fn() {
+      let th = theme.get()
+      (1.0, if tone == "warn" { th.warn_wash } else { th.border_secondary })
+    })
+    .cursor(Some(view::Cursor::Hand))
+    .focusable(true, keys=0)
+    .says(fn() { Some(view::said(view::Role::Button, label=label())) })
+    .on_press(on_press)
+
+    chip.box(fn(txt : view::View) {
+      txt
+      .words(label, look=look, one_line=true)
+      .ink(fn() {
+        let th = theme.get()
+        if tone == "warn" { th.warn } else if tone == "brand" { th.brand_fg } else { th.text_secondary }
+      })
+    })
+  })
+}
+
+/// Native-style compact toggle switch (36x20pt).
+pub fn toggle_switch(
+  parent : view::View,
+  theme : signals::Signal[VmmTheme],
+  checked : () -> Bool,
+  label : String,
+  on_toggle : () -> Unit,
+) -> Unit {
+  parent.box(fn(track : view::View) {
+    track
+    .row(true)
+    .width(36.0)
+    .height(20.0)
+    .padding((2.0, 2.0, 2.0, 2.0))
+    .lines_up(view::Along::Middle)
+    .radius(radius_full)
+    .rigid()
+    .ground(fn() {
+      let th = theme.get()
+      if checked() { th.brand_solid } else { th.border_strong }
+    })
+    .cursor(Some(view::Cursor::Hand))
+    .focusable(true, keys=0)
+    .says(fn() { Some(view::said(view::Role::Switch, label=label)) })
+    .on_press(on_toggle)
+
+    // Left spacer when checked so thumb sits on right cleanly without overlapping coordinates
+    track.show(
+      checked,
+      fn(sp : view::View) { sp.grow(1.0) },
+      at_once=true,
+    )
+    track.box(fn(thumb : view::View) {
+      thumb
+      .width(16.0)
+      .height(16.0)
+      .radius(radius_full)
+      .ground(fn() { theme.get().on_brand })
+      .rigid()
+    })
+  })
+}
+
+/// Interactive checkbox row with clear visual check indicator and first-line aligned text.
+pub fn checkbox_item(
+  parent : view::View,
+  theme : signals::Signal[VmmTheme],
+  checked : () -> Bool,
+  title : () -> String,
+  subtitle : () -> String,
+  line_tag~ : () -> String = fn() { "" },
+  disabled~ : () -> Bool = fn() { false },
+  on_toggle : () -> Unit,
+) -> Unit {
+  parent.box(fn(row : view::View) {
+    row
+    .row(true)
+    .gap(10.0)
+    .padding((10.0, 9.0, 10.0, 9.0))
+    .lines_up(view::Along::Start)
+    .radius(radius_md)
+    .ground(fn() {
+      let th = theme.get()
+      if checked() { th.brand_wash } else { th.bg_secondary }
+    })
+    .edge(fn() {
+      let th = theme.get()
+      (1.0, if checked() { th.brand_solid } else { th.border_primary })
+    })
+    .alpha(fn() { if disabled() { 0.6 } else { 1.0 } })
+    .cursor(fn() { if disabled() { None } else { Some(view::Cursor::Hand) } })
+    .focusable(true, keys=0)
+    .says(fn() { Some(view::said(view::Role::Checkbox, label=title())) })
+    .on_press(fn() { if !disabled() { on_toggle() } })
+
+    // Checkbox square aligned to first line of title (18px line height -> 16px box + 1px top pad)
+    row.box(fn(box_wrap : view::View) {
+      box_wrap.padding((0.0, 1.0, 0.0, 0.0)).rigid()
+      box_wrap.box(fn(chk : view::View) {
+        chk
+        .width(16.0)
+        .height(16.0)
+        .radius(radius_xs)
+        .lies_along(view::Lies::Middle)
+        .lines_up(view::Along::Middle)
+        .ground(fn() {
+          let th = theme.get()
+          if checked() { th.brand_solid } else { th.bg_primary }
+        })
+        .edge(fn() {
+          let th = theme.get()
+          (1.0, if checked() { th.brand_solid } else { th.border_strong })
+        })
+        .rigid()
+        chk.box(fn(mark : view::View) {
+          mark
+          .words(fn() { if checked() { "✓" } else { "" } }, look=type_micro(), one_line=true)
+          .ink(fn() { theme.get().on_brand })
+        })
+      })
+    })
+
+    // Text column
+    row.box(fn(col : view::View) {
+      col.fill().gap(2.0)
+      col.box(fn(head : view::View) {
+        head.row(true).gap(8.0).lines_up(view::Along::Middle)
+        head.box(fn(t : view::View) {
+          t
+          .words(title, look=type_mono_xs(), one_line=true)
+          .ink(fn() { theme.get().text_primary })
+        })
+        head.show(
+          fn() { line_tag().length() > 0 },
+          fn(tag : view::View) {
+            tag
+            .padding((5.0, 1.0, 5.0, 1.0))
+            .radius(radius_xs)
+            .ground(fn() { theme.get().gray_wash })
+            .rigid()
+            tag.box(fn(tv : view::View) {
+              tv
+              .words(line_tag, look=type_micro(), one_line=true)
+              .ink(fn() { theme.get().text_tertiary })
+            })
+          },
+          at_once=true,
+        )
+      })
+      col.box(fn(sub : view::View) {
+        sub
+        .words(subtitle, look=type_xs(wrap=true))
+        .ink(fn() { theme.get().text_tertiary })
+      })
+    })
+  })
+}
+
+/// Inner surface card for grouped settings/details inside panels or dialogs.
+pub fn inner_card(
+  parent : view::View,
+  theme : signals::Signal[VmmTheme],
+  pad~ : Double = 12.0,
+  gap~ : Double = 8.0,
+  body : (view::View) -> Unit,
+) -> Unit {
+  parent.box(fn(card : view::View) {
+    card
+    .padding((pad, pad, pad, pad))
+    .gap(gap)
+    .radius(radius_lg)
+    .ground(fn() { theme.get().bg_secondary })
+    .edge(fn() { (1.0, theme.get().border_secondary) })
+    body(card)
+  })
+}

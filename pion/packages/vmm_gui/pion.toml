@@ -1,0 +1,12 @@
+[package]
+name = "vmm_gui"
+version = "0.1.0"
+
+[dependencies]
+vmm_dev = { path = "../vmm_dev" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/signals" }
+color = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/color" }
+text = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/text" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/ui" }
+terminal = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/terminal" }

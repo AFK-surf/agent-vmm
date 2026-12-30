@@ -1,4 +1,8 @@
+import "dial"
+import "fs"
 import "json"
+import "os"
+import "thread"
 
 fn ok_or_panic[T](r : Result[T, String]) -> T {
   match r {
@@ -133,4 +137,588 @@ test "mcp schema enforces 6 tools and physical host boundaries" {
   assert(online_str.contains("\"internet\""), "has internet online")
   assert(!online_str.contains("host_path"), "no host_path online")
   assert(!online_str.contains("bind_host"), "no bind_host online")
+}
+
+test "channel recv_timeout stays alive across >1s idle and GuiExecQueue never blocks" {
+  let ch : Channel[Int] = Channel::new(4)
+  let mut timeouts = 0
+  let mut i = 0
+  while i < 22 {
+    match ch.recv_timeout(50L) {
+      Err(_) => timeouts += 1
+      Ok(Some(_)) => assert(false, "unexpected value during idle")
+      Ok(None) => assert(false, "idle timeout must not close channel")
+    }
+    i += 1
+  }
+  assert(timeouts == 22, "all 22 idle polls returned timeout Err")
+
+  assert(ch.send(42), "send after >1s idle succeeds")
+  match ch.recv_timeout(50L) {
+    Ok(Some(v)) => assert(v == 42, "received value after >1s idle")
+    _ => assert(false, "expected Ok(Some(42))")
+  }
+  ch.close()
+  match ch.recv_timeout(50L) {
+    Ok(None) => ()
+    _ => assert(false, "closed empty channel must return Ok(None)")
+  }
+
+  let q = GuiExecQueue::new()
+  let mut k = 0
+  while k < 300 {
+    let _ = q.push(GuiExecInput::Data("x"))
+    k += 1
+  }
+  q.close()
+  assert(!q.push(GuiExecInput::Data("after-close")), "push after close returns false")
+}
+
+test "host share canonicalization, drift detection, strict ID lookup, and share ID collision rejection" (w : World) {
+  let tmp_root = "/tmp/vmm-dev-test-shares-" + os::getuid(w).to_string()
+  let dir_a = tmp_root + "/dir-a"
+  let dir_b = tmp_root + "/dir-b"
+  let link_p = tmp_root + "/active-link"
+  let _ = fs::remove_file(w, link_p)
+  let _ = fs::create_dir_all(w, dir_a)
+  let _ = fs::create_dir_all(w, dir_b)
+
+  let canon_a = ok_or_panic(resolve_existing_host_dir(w, "./dir-a", tmp_root))
+  let canon_b = ok_or_panic(resolve_existing_host_dir(w, "./dir-b", tmp_root))
+  assert(canon_a.length() > 0 && canon_a.contains("dir-a"), "relative host dir canonicalized")
+  assert(resolve_existing_host_dir(w, "./does-not-exist", tmp_root).is_err(), "missing host dir rejected")
+
+  let _ = fs::symlink(w, dir_a, link_p)
+  let reviewed_canon = ok_or_panic(resolve_existing_host_dir(w, "./active-link", tmp_root))
+  assert(reviewed_canon == canon_a, "symlink resolves to canon_a at review time")
+  assert(verify_host_dir_no_drift(w, link_p, reviewed_canon).is_ok(), "unchanged symlink passes")
+  let _ = fs::remove_file(w, link_p)
+  let _ = fs::symlink(w, dir_b, link_p)
+  match verify_host_dir_no_drift(w, link_p, reviewed_canon) {
+    Err(msg) => assert(msg.contains("漂移") && msg.contains(canon_b), "symlink drift blocked with clear error")
+    Ok(_) => assert(false, "retargeted symlink must fail drift check")
+  }
+  let _ = fs::remove_file(w, link_p)
+
+  let hash32 : Array[Int] = []
+  for _ in 0..<32 { hash32.push(0) }
+  let dummy_boot = BootIdentity::{
+    scope_id: "dev-local",
+    sandbox_id: "vm-1",
+    generation_id: "gen-1",
+    instance_id: "inst-1",
+    boot_token_hash: hash32,
+  }
+  let mk_inst = fn(id : String, name : String, sid : String, hp : String) -> InstanceRecord {
+    InstanceRecord::{
+      compose: None,
+      id,
+      name,
+      kind: "machine",
+      image: "ubuntu:24.04",
+      manifest_digest_hex: "00",
+      extent_id: "img-1",
+      physical_bytes: 0L,
+      scope_id: "dev-local",
+      scope_generation: 1L,
+      generation_id: "gen-1",
+      overlay_extent: "ovl-1",
+      internet: false,
+      env: [],
+      entrypoint: None,
+      command: None,
+      workdir: None,
+      user: None,
+      mounts: [],
+      host_shares: [HostShareSpec::{ share_id: sid, host_path: hp, guest_path: "/mnt/x", read_only: false }],
+      desired_ports: [],
+      bound_ports: [],
+      boot: dummy_boot,
+      boot_internet: Some(true),
+      status: "running",
+      exit_code: None,
+      vm_id: "",
+      owner: "cli",
+    }
+  }
+
+  let collision_state = DevState::{
+    images: [],
+    volumes: [],
+    instances: [mk_inst("vm-1", "alpha", "share-1", dir_a), mk_inst("vm-2", "beta", "share-1", dir_b)],
+    scopes: [],
+  }
+  assert(collect_all_host_shares_checked(collision_state, []).is_err(), "same share_id with different paths must be rejected")
+  assert(find_instance_index_by_id(collision_state, "vm-1").is_some(), "strict ID lookup finds vm-1")
+  assert(find_instance_index_by_id(collision_state, "alpha").is_none(), "strict ID lookup rejects name fallback")
+
+  let ok_state = DevState::{
+    images: [],
+    volumes: [],
+    instances: [mk_inst("vm-1", "alpha", "share-1", dir_a), mk_inst("vm-2", "beta", "share-1", dir_a)],
+    scopes: [],
+  }
+  let pairs = ok_or_panic(collect_all_host_shares_checked(ok_state, []))
+  assert(pairs.length() == 1, "identical share_id+path deduplicated cleanly")
+
+  let uid1 = alloc_unique_share_id(ok_state, "share", [])
+  let uid2 = alloc_unique_share_id(ok_state, "share", [uid1])
+  assert(uid1 == "share-2" && uid2 == "share-3", "alloc_unique_share_id skips existing IDs")
+
+  ok_or_panic(save_state(w, tmp_root, ok_state))
+  let loaded = ok_or_panic(load_state(w, tmp_root))
+  assert(loaded.instances.length() == 2, "loaded 2 instances")
+  assert(loaded.instances[0].boot_internet == Some(true), "boot_internet persisted across reload")
+  let _ = fs::remove_file(w, tmp_root + "/dev-state.json")
+
+  let _ = fs::remove_dir(w, dir_a)
+  let _ = fs::remove_dir(w, dir_b)
+  let _ = fs::remove_dir(w, tmp_root)
+}
+
+test "compose_up_with_hooks enforces strict allow_replace=false conflict rejection and service_healthy retry with create-before-route ordering" (w : World) {
+  let root = "/tmp/vmm-dev-compose-hooks-" + os::getuid(w).to_string()
+  let state_dir = root + "/state"
+  let sock_path = root + "/dom0.sock"
+  let _ = fs::remove_file(w, sock_path)
+  let _ = fs::remove_file(w, state_dir + "/dev-state.json")
+  let _ = fs::remove_file(w, state_dir + "/dev-state.lock")
+  let _ = fs::create_dir_all(w, state_dir)
+
+  let scope_id = ok_or_panic(compose_project_scope(w, state_dir, "demo-proj"))
+  let hash32 : Array[Int] = []
+  for _ in 0..<32 { hash32.push(0) }
+  let db_boot = BootIdentity::{
+    scope_id,
+    sandbox_id: "db-inst-1",
+    generation_id: "gen-db-1",
+    instance_id: "boot-db-1",
+    boot_token_hash: hash32,
+  }
+  let img_digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let cached_img = CachedImage::{
+    reference: "demo/img:1",
+    canonical: "demo/img:1",
+    digest_hex: img_digest,
+    extent_id: "image/" + img_digest,
+    physical_bytes: 1024L,
+    entrypoint: [],
+    cmd: ["/bin/sh"],
+    env: [],
+    workdir: "/",
+    user: "",
+    exposed_tcp: ["8080"],
+  }
+  let db_inst = InstanceRecord::{
+    compose: Some(ComposeInstance::{
+      service: "db",
+      fingerprint: "fp-db-1",
+      restart: "no",
+      route_port: Some(5432),
+    }),
+    id: "db-inst-1",
+    name: scope_id + "-db",
+    kind: "container",
+    image: "demo/img:1",
+    manifest_digest_hex: img_digest,
+    extent_id: cached_img.extent_id,
+    physical_bytes: 1024L,
+    scope_id,
+    scope_generation: 1L,
+    generation_id: "gen-db-1",
+    overlay_extent: "ovl-db-1",
+    internet: true,
+    env: [],
+    entrypoint: None,
+    command: None,
+    workdir: None,
+    user: None,
+    mounts: [],
+    host_shares: [],
+    desired_ports: [],
+    bound_ports: [],
+    boot: db_boot,
+    boot_internet: Some(true),
+    status: "running",
+    exit_code: None,
+    vm_id: "l4h-db",
+    owner: "cli",
+  }
+  let init_state = DevState::{
+    images: [cached_img],
+    volumes: [],
+    instances: [db_inst],
+    scopes: [],
+  }
+  ok_or_panic(save_state(w, state_dir, init_state))
+
+  // Start lightweight mock dom0 Unix socket server (bind inside server thread so LocalListener stays thread-local)
+  let stop_flag = AtomicInt::new(0)
+  let inspect_calls = AtomicInt::new(0)
+  let destroy_calls = AtomicInt::new(0)
+  let start_calls = AtomicInt::new(0)
+  let exec_calls = AtomicInt::new(0)
+  let route_calls = AtomicInt::new(0)
+  let ready_ch : Channel[Int] = Channel::new(1)
+  let trace_ch : Channel[String] = Channel::new(32)
+
+  let db_boot_json = "{\"sandbox\":{\"scope_id\":\"" + scope_id + "\",\"sandbox_id\":\"db-inst-1\",\"generation_id\":\"gen-db-1\"},\"instance_id\":\"boot-db-1\",\"boot_token_hash\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"
+  let _srv = thread::start(fn() {
+    let listener = match dial::local_listen(w, sock_path) {
+      Ok(l) => l
+      Err(e) => panic("local_listen failed: " + e.to_string())
+    }
+    let _ = ready_ch.try_send(1)
+    while stop_flag.load() == 0 {
+      match dial::local_accept(w, listener, 50) {
+        Ok(conn) => {
+          match read_json_frame(w, conn, DOM0_FRAME_LIMIT, 2000L) {
+            Ok(env_val) => {
+              let req = match json::as_arr(env_val) {
+                Some(arr) if arr.length() == 2 => arr[1]
+                _ => env_val
+              }
+              match req {
+                json::JsonValue::JStr("Inspect") => {
+                  let _ = inspect_calls.fetch_add(1)
+                  let reply = "{\"Ok\":[{\"boot\":" + db_boot_json + ",\"l4h_vm_id\":\"l4h-db\",\"quiesced\":false,\"state\":\"verified\"}]}"
+                  let _ = write_json_frame(w, conn, reply, DOM0_FRAME_LIMIT)
+                }
+                json::JsonValue::JObj(_) => {
+                  if json::obj_get(req, "Shutdown").is_some() || json::obj_get(req, "Destroy").is_some() {
+                    let _ = destroy_calls.fetch_add(1)
+                    let _ = write_json_frame(w, conn, "{\"Ok\":null}", DOM0_FRAME_LIMIT)
+                  } else if json::obj_get(req, "ImageInstalled").is_some() {
+                    let _ = write_json_frame(w, conn, "{\"Ok\":true}", DOM0_FRAME_LIMIT)
+                  } else if json::obj_get(req, "Install").is_some() {
+                    let mut darr = "["
+                    for bi in 0..<32 {
+                      if bi > 0 { darr = darr + "," }
+                      darr = darr + "170"
+                    }
+                    darr = darr + "]"
+                    let reply = "{\"Ok\":{\"manifest_digest\":" + darr + ",\"extent_id\":\"image/" + img_digest + "\",\"physical_bytes\":1024}}"
+                    let _ = write_json_frame(w, conn, reply, DOM0_FRAME_LIMIT)
+                  } else if json::obj_get(req, "Overlay").is_some() {
+                    let _ = write_json_frame(w, conn, "{\"Ok\":null}", DOM0_FRAME_LIMIT)
+                  } else if json::obj_get(req, "Start").is_some() {
+                    let _ = start_calls.fetch_add(1)
+                    let boot_str = match json::obj_get(req, "Start") {
+                      Some(start_obj) => match json::obj_get(start_obj, "boot") {
+                        Some(bv) => json::stringify(bv)
+                        None => "{}"
+                      }
+                      None => "{}"
+                    }
+                    let reply = "{\"Ok\":{\"boot\":" + boot_str + ",\"l4h_vm_id\":\"l4h-api\",\"slot_ip\":\"100.127.0.3\",\"started_at\":1700000001}}"
+                    let _ = write_json_frame(w, conn, reply, DOM0_FRAME_LIMIT)
+                  } else if json::obj_get(req, "SetProjectService").is_some() {
+                    let _ = route_calls.fetch_add(1)
+                    let _ = trace_ch.try_send("rpc:SetProjectService")
+                    let _ = write_json_frame(w, conn, "{\"Ok\":\"100.127.253.2\"}", DOM0_FRAME_LIMIT)
+                  } else if json::obj_get(req, "StreamExec").is_some() {
+                    let _ = exec_calls.fetch_add(1)
+                    let _ = write_json_frame(w, conn, "{\"Ok\":null}", DOM0_FRAME_LIMIT)
+                    let done_frame = Bytes::new(10)
+                    done_frame[0] = (5).to_byte()
+                    done_frame[2] = (2).to_byte()
+                    let _ = write_len_frame_conn(w, conn, done_frame, DOM0_FRAME_LIMIT)
+                  } else {
+                    let _ = write_json_frame(w, conn, "{\"Ok\":null}", DOM0_FRAME_LIMIT)
+                  }
+                }
+                _ => ()
+              }
+            }
+            Err(_) => ()
+          }
+          dial::local_close(w, conn)
+        }
+        Err(_) => ()
+      }
+    }
+    dial::local_listener_close(w, listener)
+  })
+  let _ = ready_ch.recv()
+
+  let ep = Endpoint::Linux(sock_path)
+  let db_svc = ComposeService::{
+    name: "db",
+    line: 2,
+    image: "demo/img:1",
+    build: None,
+    environment: [],
+    ports: [],
+    mounts: [],
+    host_shares: [],
+    workdir: None,
+    entrypoint: None,
+    command: None,
+    dependencies: [],
+    healthcheck: Some(ComposeHealthcheck::{
+      argv: ["true"],
+      interval_ms: 10,
+      timeout_ms: 1000L,
+      retries: 1,
+      start_period_ms: 0,
+    }),
+    restart: "no",
+    route_port: Some(5432),
+    configuration: "db-cfg",
+  }
+  let api_svc = ComposeService::{
+    name: "api",
+    line: 8,
+    image: "demo/img:1",
+    build: None,
+    environment: [],
+    ports: [],
+    mounts: [],
+    host_shares: [],
+    workdir: None,
+    entrypoint: None,
+    command: None,
+    dependencies: [ComposeDependency::{ service: "db", healthy: true }],
+    healthcheck: None,
+    restart: "no",
+    route_port: Some(8080),
+    configuration: "api-cfg",
+  }
+
+  let fps : Map[String, String] = Map::new()
+  fps.set("db", "fp-db-1")
+  fps.set("api", "fp-api-1")
+
+  // 1. Interleaved conflict: `reviewed_started` is empty, `allow_replace = false` -> MUST reject without destroying `db`!
+  let empty_rev : Map[String, ReviewedComposeInstance] = Map::new()
+  let conflict_res = compose_up_with_hooks(
+    w,
+    ep,
+    state_dir,
+    scope_id,
+    root + "/compose.yaml",
+    [db_svc],
+    fps,
+    empty_rev,
+    false,
+    "",
+    true,
+    fn(_) { Ok(()) },
+    fn(_, _) { () },
+    fn(_, _) { () },
+  )
+  match conflict_res {
+    Err(msg) => assert(msg.contains("冲突"), "interleaved conflict must be rejected with 冲突, got: " + msg)
+    Ok(_) => assert(false, "allow_replace=false must reject competing project instance")
+  }
+  assert(destroy_calls.load() == 0, "allow_replace=false must NEVER destroy/stop competing instance")
+  assert(start_calls.load() == 0, "conflict must abort before starting")
+
+  // 2. Partial-launch retry with full dependency graph [db, api] where db is in reviewed_started:
+  //    db is verified & skipped, api waits for db healthcheck (StreamExec), on_created fires BEFORE SetProjectService!
+  let rev_map : Map[String, ReviewedComposeInstance] = Map::new()
+  rev_map.set("db", ReviewedComposeInstance::{
+    service: "db",
+    instance_id: "db-inst-1",
+    boot_id: "boot-db-1",
+    plan_fingerprint: "fp-db-1",
+    route_published: true,
+  })
+  let retry_res = compose_up_with_hooks(
+    w,
+    ep,
+    state_dir,
+    scope_id,
+    root + "/compose.yaml",
+    [db_svc, api_svc],
+    fps,
+    rev_map,
+    false,
+    "",
+    true,
+    fn(_) { Ok(()) },
+    fn(svc, _inst) { let _ = trace_ch.try_send("on_created:" + svc.name) },
+    fn(svc, _inst) { let _ = trace_ch.try_send("on_route_published:" + svc.name) },
+  )
+  let started = ok_or_panic(retry_res)
+  assert(started.length() == 2, "both db (reused) and api (created) returned")
+  assert(start_calls.load() == 1, "only api started; db was reused without recreate")
+  assert(exec_calls.load() == 1, "service_healthy wait executed against reused db")
+  assert(route_calls.load() == 1, "route published for api")
+
+  let events : Array[String] = []
+  while true {
+    match trace_ch.try_recv() {
+      Ok(Some(ev)) => events.push(ev)
+      _ => break
+    }
+  }
+  assert(
+    events.length() == 3 &&
+    events[0] == "on_created:api" &&
+    events[1] == "rpc:SetProjectService" &&
+    events[2] == "on_route_published:api",
+    "on_created must fire BEFORE SetProjectService and on_route_published AFTER",
+  )
+
+  // 3. Single-service route-publish retry:
+  //    3a. If review drifted (e.g. top-level `name:` changed), before_service runs under lock BEFORE any RPC -> ZERO RPCs!
+  let rev_unpub : Map[String, ReviewedComposeInstance] = Map::new()
+  rev_unpub.set("db", ReviewedComposeInstance::{
+    service: "db",
+    instance_id: "db-inst-1",
+    boot_id: "boot-db-1",
+    plan_fingerprint: "fp-db-1",
+    route_published: false,
+  })
+  let inspect_before_drift = inspect_calls.load()
+  let route_before_drift = route_calls.load()
+  let drift_res = compose_up_with_hooks(
+    w,
+    ep,
+    state_dir,
+    scope_id,
+    root + "/compose.yaml",
+    [db_svc],
+    fps,
+    rev_unpub,
+    false,
+    "",
+    true,
+    fn(_) { Err("Compose 顶层项目名已变更") },
+    fn(_, _) { () },
+    fn(_, _) { () },
+  )
+  assert(drift_res.is_err(), "route-retry with drifted review must fail")
+  assert(inspect_calls.load() == inspect_before_drift, "drifted route-retry must issue zero Inspect RPCs")
+  assert(route_calls.load() == route_before_drift, "drifted route-retry must issue zero SetProjectService RPCs")
+
+  //    3b. If file is unchanged, route-retry publishes route ONLY (no recreate) and fires on_route_published!
+  let mut route_pub_cb = 0
+  let route_only_res = compose_up_with_hooks(
+    w,
+    ep,
+    state_dir,
+    scope_id,
+    root + "/compose.yaml",
+    [db_svc],
+    fps,
+    rev_unpub,
+    false,
+    "",
+    true,
+    fn(_) { Ok(()) },
+    fn(_, _) { () },
+    fn(_, _) { route_pub_cb = route_pub_cb + 1 },
+  )
+  let _ = ok_or_panic(route_only_res)
+  assert(start_calls.load() == 1, "route-only retry must NOT recreate db")
+  assert(route_calls.load() == route_before_drift + 1, "route-only retry publishes missing route")
+  assert(route_pub_cb == 1, "on_route_published callback invoked for route-only retry")
+
+  // 4. Stale scope_generation rejected inside the project lock (concurrent down/restart before lock acquired)
+  let inspect_before_stale = inspect_calls.load()
+  let route_before_stale = route_calls.load()
+  let stale_res = compose_up_with_hooks(
+    w,
+    ep,
+    state_dir,
+    scope_id,
+    root + "/compose.yaml",
+    [db_svc],
+    fps,
+    empty_rev,
+    false,
+    "",
+    true,
+    fn(_) {
+      // Simulate a concurrent `compose down` deactivating/advancing scope_generation before lock acquisition
+      let st = load_state(w, state_dir)?
+      for sc in st.scopes {
+        if sc.scope_id == scope_id {
+          sc.generation = sc.generation + 1L
+          sc.active = false
+        }
+      }
+      save_state(w, state_dir, st)
+    },
+    fn(_, _) { () },
+    fn(_, _) { () },
+  )
+  match stale_res {
+    Err(msg) => assert(msg.contains("过期"), "stale scope_generation must be rejected under lock, got: " + msg)
+    Ok(_) => assert(false, "stale scope_generation must not succeed")
+  }
+  assert(inspect_calls.load() == inspect_before_stale, "stale scope_generation aborts before Inspect RPC")
+  assert(route_calls.load() == route_before_stale, "stale scope_generation aborts before route RPC")
+
+  // 5. Interleaved empty-project lock ordering: while A holds the project lock after verification
+  //    before its first instance is persisted, concurrent B cannot advance scope_generation.
+  let empty_scope_id = ok_or_panic(compose_project_scope(w, state_dir, "empty-race-proj"))
+  let gen_a = ok_or_panic(begin_compose_project_generation(w, state_dir, empty_scope_id))
+  assert(gen_a == 1L, "initial empty project generation is 1")
+  let b_done = AtomicInt::new(0)
+  let b_go : Channel[Int] = Channel::new(1)
+  let b_gen_ch : Channel[Int64] = Channel::new(1)
+  let empty_lock_dir = compose_lock_dir(state_dir, empty_scope_id)
+  let b_thread = thread::start(fn() {
+    let _ = b_go.recv()
+    let gb = ok_or_panic(begin_compose_project_generation(w, state_dir, empty_scope_id))
+    b_done.store(1)
+    let _ = b_gen_ch.try_send(gb)
+  })
+  let _ = ok_or_panic(with_state_lock(w, empty_lock_dir, fn() {
+    let st_locked = load_state(w, state_dir)?
+    verify_active_project_scope_generation(st_locked, empty_scope_id, gen_a)?
+    // Release concurrent B while A holds the project lock and has 0 persisted instances
+    let _ = b_go.try_send(1)
+    // Sleep briefly while holding project lock: B must remain blocked and unable to bump generation
+    let _ = os::wait_terminated(w, 60)
+    assert(b_done.load() == 0, "concurrent B must block on project lock and not advance generation early")
+    // Now A persists its first instance with gen_a before releasing project lock
+    let st_save = load_state(w, state_dir)?
+    st_save.instances.push(InstanceRecord::{
+      ..db_inst,
+      id: "empty-inst-1",
+      name: empty_scope_id + "-web",
+      scope_id: empty_scope_id,
+      scope_generation: gen_a,
+    })
+    save_state(w, state_dir, st_save)
+  }))
+  match b_thread {
+    Ok(h) => { let _ = h.join() }
+    Err(_) => assert(false, "thread B must start")
+  }
+  let gen_b = match b_gen_ch.recv() {
+    Some(v) => v
+    None => panic("missing gen_b")
+  }
+  assert(gen_b == gen_a, "B observes A's generation (1) after A persists first instance, never bumps to 2")
+  let final_st = ok_or_panic(load_state(w, state_dir))
+  let mut scope_gen_final = 0L
+  for sc in final_st.scopes {
+    if sc.scope_id == empty_scope_id { scope_gen_final = sc.generation }
+  }
+  let mut inst_gen_final = 0L
+  for inst in final_st.instances {
+    if inst.id == "empty-inst-1" { inst_gen_final = inst.scope_generation }
+  }
+  assert(scope_gen_final == 1L && inst_gen_final == 1L, "persisted scope generation matches instance generation")
+
+  stop_flag.store(1)
+  match _srv {
+    Ok(h) => { let _ = h.join() }
+    Err(_) => ()
+  }
+  let _ = fs::remove_file(w, sock_path)
+  let _ = fs::remove_file(w, state_dir + "/dev-state.json")
+  let _ = fs::remove_file(w, state_dir + "/dev-state.lock")
+  let _ = fs::remove_file(w, state_dir + "/projects/" + empty_scope_id + "/dev-state.lock")
+  let _ = fs::remove_dir(w, state_dir + "/projects/" + empty_scope_id)
+  let _ = fs::remove_file(w, state_dir + "/projects/" + scope_id + "/dev-state.lock")
+  let _ = fs::remove_dir(w, state_dir + "/projects/" + scope_id)
+  let _ = fs::remove_dir(w, state_dir + "/projects")
+  let _ = fs::remove_dir(w, state_dir)
+  let _ = fs::remove_dir(w, root)
 }

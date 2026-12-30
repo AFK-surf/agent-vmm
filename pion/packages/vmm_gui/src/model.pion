@@ -1,0 +1,1307 @@
+// Layer 3: Reactive application state model for vmm-gui.
+// Maps directly onto `vmm_dev::DevState` / `InstanceRecord` / `PortForward` / `HostShareSpec`.
+// Zero fabricated production metrics: unavailable live stats are represented as `None`.
+
+import "json"
+import "signals"
+import "terminal"
+import "ui"
+import "vmm_dev"
+
+pub let MAX_LOG_LINES : Int = 5000
+
+pub enum InstanceKind {
+  Machine
+  Container
+}
+
+pub enum InstanceStatus {
+  Running
+  Stopped
+  Paused
+  Unknown
+}
+
+pub enum NavSection {
+  Instance
+  Images
+  Volumes
+}
+
+pub enum WorkbenchTab {
+  Terminal
+  Logs
+  Config
+}
+
+pub enum ModalKind {
+  Preferences
+  ComposeReview
+  CreateInstance
+  AddPort
+  ConfirmDelete
+}
+
+pub enum ActiveModal {
+  None
+  Preferences
+  ComposeReview
+  CreateInstance(InstanceKind)
+  AddPort
+  ConfirmDelete(String, String)
+}
+
+pub struct GuiPort {
+  pub id : String
+  pub bind_host : String
+  pub host_port : Int
+  pub guest_port : Int
+  pub is_http : Bool
+  pub is_lan : Bool
+}
+
+pub struct GuiMount {
+  pub id : String
+  pub host_path : String
+  pub guest_path : String
+  pub read_only : Bool
+}
+
+pub struct GuiLogEntry {
+  pub ts : String
+  pub level : String
+  pub msg : String
+}
+
+pub struct GuiInstance {
+  pub id : String
+  pub boot_id : String
+  pub name : String
+  pub kind : InstanceKind
+  pub project : Option[String]
+  pub subtitle : String
+  pub image : String
+  pub status : InstanceStatus
+  pub cpu : Option[Int]
+  pub memory_gb : Option[Int]
+  pub uptime : String
+  pub internet_access : Bool
+  pub runtime_internet : Option[Bool]
+  pub desired_ports : Array[GuiPort]
+  pub bound_ports : Array[GuiPort]
+  pub mounts : Array[GuiMount]
+  pub env_vars : Array[(String, String)]
+  pub logs : Array[GuiLogEntry]
+  pub log_cursor : Int64
+  pub term : terminal::TerminalModel
+}
+
+pub struct GuiImage {
+  pub id : String
+  pub reference : String
+  pub arch : String
+  pub size_mb : Int
+  pub used_by : Int
+  pub updated : String
+}
+
+pub struct GuiVolume {
+  pub id : String
+  pub instance_name : String
+  pub mount_path : String
+  pub used_gb : Option[Double]
+  pub quota_bytes : Option[Int64]
+}
+
+pub fn format_bytes_human(bytes : Int64) -> String {
+  if bytes <= 0L {
+    return "—"
+  }
+  let gb_bytes = 1073741824L
+  let mb_bytes = 1048576L
+  let kb_bytes = 1024L
+  if bytes >= gb_bytes {
+    let g = bytes.to_double() / 1073741824.0
+    "\{format_one_decimal(g)} GB"
+  } else if bytes >= mb_bytes {
+    let m = (bytes / mb_bytes).to_int()
+    "\{m} MB"
+  } else if bytes >= kb_bytes {
+    let k = (bytes / kb_bytes).to_int()
+    "\{k} KB"
+  } else {
+    "\{bytes} B"
+  }
+}
+
+pub struct McpToolInfo {
+  pub name : String
+  pub desc : String
+}
+
+pub struct McpClientInfo {
+  pub id : String
+  pub name : String
+  pub action_label : String
+}
+
+pub struct EngineSummary {
+  pub running : Bool
+  pub running_instances : Int
+  pub cpu_used : Option[Int]
+  pub cpu_total : Option[Int]
+  pub mem_used_gb : Option[Double]
+  pub mem_total_gb : Option[Int]
+  pub max_cpu : Option[Int]
+  pub max_mem_gb : Option[Int]
+  pub launch_at_login : Bool
+  pub mcp_allow_internet : Bool
+}
+
+pub struct VmmAppModel {
+  pub dark : signals::Signal[Bool]
+  pub theme : signals::Signal[VmmTheme]
+  pub term_gen : signals::Signal[Int]
+  pub engine : signals::Signal[EngineSummary]
+  pub instances : signals::Signal[Array[GuiInstance]]
+  pub images : signals::Signal[Array[GuiImage]]
+  pub volumes : signals::Signal[Array[GuiVolume]]
+  pub nav_section : signals::Signal[NavSection]
+  pub selected_id : signals::Signal[String]
+  pub active_tab : signals::Signal[WorkbenchTab]
+  pub split_console : signals::Signal[Bool]
+  pub collapsed_groups : signals::Signal[Array[String]]
+  pub active_modal : signals::Signal[ActiveModal]
+  pub modal_seq : signals::Signal[Int]
+  pub compose_review : signals::Signal[ComposeReview]
+  pub compose_req_gen : signals::Signal[Int]
+  pub compose_submitting : signals::Signal[Bool]
+  pub compose_started_services : signals::Signal[Array[String]]
+  pub uncertain_ports : signals::Signal[Array[(String, String)]]
+  pub pty_stream_key : signals::Signal[(String, String, Int)]
+  pub log_stream_key : signals::Signal[(String, String, Int)]
+  pub stream_gen_seq : signals::Signal[Int]
+  pub pty_dims : signals::Signal[(Int, Int)]
+  pub next_share_id : signals::Signal[Int]
+  pub toast : signals::Signal[Option[String]]
+  pub toast_is_error : signals::Signal[Bool]
+  pub log_filter : signals::Signal[String]
+  // Real editable form fields
+  pub mount_host_field : ui::Field
+  pub mount_guest_field : ui::Field
+  pub compose_path_field : ui::Field
+  pub create_name_field : ui::Field
+  pub create_image_field : ui::Field
+  pub create_offline : signals::Signal[Bool]
+  pub port_host_field : ui::Field
+  pub port_guest_field : ui::Field
+  pub port_lan : signals::Signal[Bool]
+  pub mcp_tools : Array[McpToolInfo]
+  pub mcp_clients : Array[McpClientInfo]
+}
+
+pub fn default_mcp_tools() -> Array[McpToolInfo] {
+  [
+    McpToolInfo::{ name: "vmm_list", desc: "列出实例、镜像与数据卷" },
+    McpToolInfo::{ name: "vmm_run", desc: "创建并启动容器或开发机" },
+    McpToolInfo::{ name: "vmm_power", desc: "启动、停止或重启实例" },
+    McpToolInfo::{ name: "vmm_exec", desc: "在运行中实例内执行命令" },
+    McpToolInfo::{ name: "vmm_logs", desc: "读取实例最近日志输出" },
+    McpToolInfo::{ name: "vmm_rm", desc: "删除临时容器与运行态" },
+  ]
+}
+
+pub fn default_mcp_clients() -> Array[McpClientInfo] {
+  [
+    McpClientInfo::{ id: "claude", name: "Claude Code", action_label: "复制命令" },
+    McpClientInfo::{ id: "cursor", name: "Cursor", action_label: "复制配置" },
+    McpClientInfo::{ id: "vscode", name: "VS Code", action_label: "复制配置" },
+  ]
+}
+
+pub fn mcp_command_for(allow_internet : Bool) -> String {
+  if allow_internet { "vmm mcp --allow-internet" } else { "vmm mcp" }
+}
+
+pub fn mcp_client_snippet(client_id : String, allow_internet : Bool) -> String {
+  if client_id == "claude" {
+    if allow_internet {
+      "claude mcp add agent-vmm -- vmm mcp --allow-internet"
+    } else {
+      "claude mcp add agent-vmm -- vmm mcp"
+    }
+  } else {
+    if allow_internet {
+      "{\"mcpServers\":{\"agent-vmm\":{\"command\":\"vmm\",\"args\":[\"mcp\",\"--allow-internet\"]}}}"
+    } else {
+      "{\"mcpServers\":{\"agent-vmm\":{\"command\":\"vmm\",\"args\":[\"mcp\"]}}}"
+    }
+  }
+}
+
+pub fn canonical_term_palette() -> terminal::TermPalette {
+  term_palette_for(true)
+}
+
+pub fn map_terminal_color(col : Int64, active_pal : terminal::TermPalette) -> Int64 {
+  let canon = canonical_term_palette()
+  if col == canon.fg {
+    return active_pal.fg
+  }
+  if col == canon.bg {
+    return active_pal.bg
+  }
+  let n = if canon.ansi.length() < active_pal.ansi.length() { canon.ansi.length() } else { active_pal.ansi.length() }
+  for i in 0..<n {
+    if col == canon.ansi[i] {
+      return active_pal.ansi[i]
+    }
+  }
+  col
+}
+
+fn copy_resize_grid(src : terminal::TermGrid, c : Int, r : Int, fg : Int64, bg : Int64) -> terminal::TermGrid {
+  let next_grid = terminal::TermGrid::new(c, r, fg, bg)
+  let copy_r = if src.rows < r { src.rows } else { r }
+  let copy_c = if src.cols < c { src.cols } else { c }
+  for row in 0..<copy_r {
+    for col in 0..<copy_c {
+      next_grid.set(col, row, src.get(col, row))
+    }
+  }
+  next_grid
+}
+
+/// Resize a `TerminalModel` grid in-place without injecting bytes into `tm.feed(...)`,
+/// so mid-flight split CSI/OSC sequences are never corrupted. Directly updates grid,
+/// dimensions, and clamped cursor coordinates.
+pub fn resize_terminal_model(tm : terminal::TerminalModel, new_cols : Int, new_rows : Int) -> Unit {
+  let c = if new_cols >= 24 { new_cols } else { 24 }
+  let r = if new_rows >= 8 { new_rows } else { 8 }
+  if tm.cols == c && tm.rows == r {
+    return
+  }
+  tm.grid = copy_resize_grid(tm.grid, c, r, tm.palette.fg, tm.palette.bg)
+  tm.cols = c
+  tm.rows = r
+  if tm.cursor_col >= c { tm.cursor_col = c - 1 }
+  if tm.cursor_col < 0 { tm.cursor_col = 0 }
+  if tm.cursor_row >= r { tm.cursor_row = r - 1 }
+  if tm.cursor_row < 0 { tm.cursor_row = 0 }
+  tm.rev_sig.set(tm.rev_sig.untracked() + 1)
+}
+
+fn make_term(_dark : Bool, vt_stream : String) -> terminal::TerminalModel {
+  let tm = terminal::TerminalModel::new(cols=108, rows=28, palette=canonical_term_palette())
+  if vt_stream.length() > 0 {
+    tm.feed(vt_stream)
+  }
+  tm
+}
+
+pub fn instance_status_from_str(s : String) -> InstanceStatus {
+  if s == "running" {
+    InstanceStatus::Running
+  } else if s == "paused" || s == "quiesced" {
+    InstanceStatus::Paused
+  } else if s == "stopped" || s == "exited" {
+    InstanceStatus::Stopped
+  } else {
+    InstanceStatus::Unknown
+  }
+}
+
+pub fn instance_status_label(st : InstanceStatus) -> String {
+  match st {
+    InstanceStatus::Running => "运行中"
+    InstanceStatus::Stopped => "已停止"
+    InstanceStatus::Paused => "已暂停"
+    InstanceStatus::Unknown => "状态未知"
+  }
+}
+
+/// Production empty model: starts with zero demo data and zero fabricated metrics,
+/// hydrating strictly from `vmm_dev::list_reconciled_state` via `VmmCmd::RefreshState`.
+pub fn VmmAppModel::empty(dark~ : Bool = false) -> VmmAppModel {
+  let theme_sig = signals::signal_by(vmm_theme_for(dark), same=fn(_a, _b) { false })
+  theme_sig.set_broadcast(true)
+  VmmAppModel::{
+    dark: signals::signal(dark),
+    theme: theme_sig,
+    term_gen: signals::signal(1),
+    engine: signals::signal_by(
+      EngineSummary::{
+        running: false,
+        running_instances: 0,
+        cpu_used: None,
+        cpu_total: None,
+        mem_used_gb: None,
+        mem_total_gb: None,
+        max_cpu: None,
+        max_mem_gb: None,
+        launch_at_login: false,
+        mcp_allow_internet: false,
+      },
+      same=fn(_a, _b) { false },
+    ),
+    instances: signals::signal_by([], same=fn(_a, _b) { false }),
+    images: signals::signal_by([], same=fn(_a, _b) { false }),
+    volumes: signals::signal_by([], same=fn(_a, _b) { false }),
+    nav_section: signals::signal_by(NavSection::Instance, same=fn(_a, _b) { false }),
+    selected_id: signals::signal(""),
+    active_tab: signals::signal_by(WorkbenchTab::Terminal, same=fn(_a, _b) { false }),
+    split_console: signals::signal(false),
+    collapsed_groups: signals::signal_by([], same=fn(_a, _b) { false }),
+    active_modal: signals::signal_by(ActiveModal::None, same=fn(_a, _b) { false }),
+    modal_seq: signals::signal(0),
+    compose_review: signals::signal_by(ComposeReview::empty(), same=fn(_a, _b) { false }),
+    compose_req_gen: signals::signal(0),
+    compose_submitting: signals::signal(false),
+    compose_started_services: signals::signal_by([], same=fn(_a, _b) { false }),
+    uncertain_ports: signals::signal_by([], same=fn(_a, _b) { false }),
+    pty_stream_key: signals::signal_by(("", "", 0), same=fn(a, b) { a.0 == b.0 && a.1 == b.1 && a.2 == b.2 }),
+    log_stream_key: signals::signal_by(("", "", 0), same=fn(a, b) { a.0 == b.0 && a.1 == b.1 && a.2 == b.2 }),
+    stream_gen_seq: signals::signal(0),
+    pty_dims: signals::signal_by((108, 28), same=fn(a, b) { a.0 == b.0 && a.1 == b.1 }),
+    next_share_id: signals::signal(1),
+    toast: signals::signal_by(None, same=fn(_a, _b) { false }),
+    toast_is_error: signals::signal(false),
+    log_filter: signals::signal("ALL"),
+    mount_host_field: ui::Field::new(text=""),
+    mount_guest_field: ui::Field::new(text=""),
+    compose_path_field: ui::Field::new(text=""),
+    create_name_field: ui::Field::new(text=""),
+    create_image_field: ui::Field::new(text="ubuntu:24.04"),
+    create_offline: signals::signal(false),
+    port_host_field: ui::Field::new(text="8080"),
+    port_guest_field: ui::Field::new(text="8080"),
+    port_lan: signals::signal(false),
+    mcp_tools: default_mcp_tools(),
+    mcp_clients: default_mcp_clients(),
+  }
+}
+
+// =========================================================================
+// Sample fixture strictly for offscreen screenshot harness & UI craft tests
+// =========================================================================
+
+fn devbox_vt_stream() -> String {
+  "\x1b[1;32mlin@arm64-devbox\x1b[0m \x1b[34m~/checkout\x1b[0m $ git status -sb\r\n" +
+  "\x1b[90m## feat/order-settlement...origin/feat/order-settlement\x1b[0m\r\n" +
+  " M crates/core/src/ledger.rs\r\n" +
+  " M crates/core/tests/settlement.rs\r\n" +
+  "\r\n" +
+  "\x1b[1;32mlin@arm64-devbox\x1b[0m \x1b[34m~/checkout\x1b[0m $ cargo test --workspace --lib\r\n" +
+  "\x1b[90m   Compiling checkout-core v0.4.2 (/mnt/checkout/crates/core)\x1b[0m\r\n" +
+  "\x1b[90m    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.18s\x1b[0m\r\n" +
+  "\x1b[90m     Running unittests src/lib.rs (target/debug/deps/checkout_core-8f2a)\x1b[0m\r\n" +
+  "\r\n" +
+  "running 42 tests\r\n" +
+  "test ledger::tests::balance_matches_entries ... \x1b[32mok\x1b[0m\r\n" +
+  "test ledger::tests::rejects_negative_refund ... \x1b[32mok\x1b[0m\r\n" +
+  "test settlement::tests::batch_idempotency ... \x1b[32mok\x1b[0m\r\n" +
+  "test settlement::tests::invoice_rounding ... \x1b[32mok\x1b[0m\r\n" +
+  "\r\n" +
+  "\x1b[1;32mtest result: ok. 42 passed; 0 failed; 0 ignored; finished in 0.14s\x1b[0m\r\n" +
+  "\r\n" +
+  "\x1b[1;32mlin@arm64-devbox\x1b[0m \x1b[34m~/checkout\x1b[0m $ psql -h checkout-db -U app -d checkout -c 'SELECT count(*) FROM orders;'\r\n" +
+  "\x1b[90m count \x1b[0m\r\n" +
+  "\x1b[90m-------\x1b[0m\r\n" +
+  "  1842\r\n" +
+  "(1 row)\r\n" +
+  "\r\n" +
+  "\x1b[1;32mlin@arm64-devbox\x1b[0m \x1b[34m~/checkout\x1b[0m $ "
+}
+
+fn api_gateway_vt_stream() -> String {
+  "\x1b[1;32mroot@api-gateway\x1b[0m \x1b[34m/app\x1b[0m # curl -s 127.0.0.1:8080/healthz | jq\r\n" +
+  "{\r\n" +
+  "  \x1b[32m\"status\": \"ok\",\x1b[0m\r\n" +
+  "  \"db\": \"checkout-db:5432\",\r\n" +
+  "  \"uptime_s\": 24120\r\n" +
+  "}\r\n" +
+  "\x1b[1;32mroot@api-gateway\x1b[0m \x1b[34m/app\x1b[0m # "
+}
+
+/// Deterministic fixture model strictly for `vmm_gui_shots` and UI craft tests.
+pub fn VmmAppModel::demo(dark~ : Bool = false) -> VmmAppModel {
+  let app = VmmAppModel::empty(dark=dark)
+  let dev_ports = [
+    GuiPort::{ id: "p-dev-3000", bind_host: "127.0.0.1", host_port: 3000, guest_port: 3000, is_http: true, is_lan: false },
+  ]
+  let api_ports = [
+    GuiPort::{ id: "p-api-8080", bind_host: "0.0.0.0", host_port: 8080, guest_port: 8080, is_http: true, is_lan: true },
+    GuiPort::{ id: "p-api-9090", bind_host: "127.0.0.1", host_port: 9090, guest_port: 9090, is_http: false, is_lan: false },
+  ]
+  let pg_ports = [
+    GuiPort::{ id: "p-pg-5432", bind_host: "127.0.0.1", host_port: 5432, guest_port: 5432, is_http: false, is_lan: false },
+  ]
+  let rd_ports = [
+    GuiPort::{ id: "p-rd-6379", bind_host: "127.0.0.1", host_port: 6379, guest_port: 6379, is_http: false, is_lan: false },
+  ]
+
+  let insts : Array[GuiInstance] = [
+    GuiInstance::{
+      id: "vm-arm64-dev",
+      boot_id: "boot-dev-1",
+      name: "arm64-devbox",
+      kind: InstanceKind::Machine,
+      project: None,
+      subtitle: "Ubuntu 24.04",
+      image: "ubuntu:24.04-arm64",
+      status: InstanceStatus::Running,
+      cpu: Some(4),
+      memory_gb: Some(4),
+      uptime: "运行 2h 14m",
+      internet_access: true,
+      runtime_internet: Some(true),
+      desired_ports: dev_ports,
+      bound_ports: dev_ports,
+      mounts: [
+        GuiMount::{ id: "share-1", host_path: "~/work/checkout", guest_path: "/mnt/checkout", read_only: false },
+        GuiMount::{ id: "share-2", host_path: "~/.cargo/registry", guest_path: "/root/.cargo/registry", read_only: true },
+      ],
+      env_vars: [
+        ("RUST_LOG", "info"),
+        ("CARGO_INCREMENTAL", "1"),
+      ],
+      logs: [
+        GuiLogEntry::{ ts: "10:14:01", level: "INFO", msg: "Linux 6.12.8-arm64 kernel booted in 148ms" },
+        GuiLogEntry::{ ts: "10:14:01", level: "INFO", msg: "mounted host share ~/work/checkout -> /mnt/checkout (rw)" },
+        GuiLogEntry::{ ts: "10:14:02", level: "INFO", msg: "guest init ready; port forward 127.0.0.1:3000 -> :3000 active" },
+        GuiLogEntry::{ ts: "11:42:18", level: "INFO", msg: "cargo test --workspace --lib passed (42/42)" },
+      ],
+      log_cursor: 4L,
+      term: make_term(dark, devbox_vt_stream()),
+    },
+    GuiInstance::{
+      id: "vm-rust-build",
+      boot_id: "boot-build-1",
+      name: "rust-builder",
+      kind: InstanceKind::Machine,
+      project: None,
+      subtitle: "Debian 12",
+      image: "debian:12-slim",
+      status: InstanceStatus::Stopped,
+      cpu: Some(2),
+      memory_gb: Some(2),
+      uptime: "已停止",
+      internet_access: false,
+      runtime_internet: Some(false),
+      desired_ports: [],
+      bound_ports: [],
+      mounts: [
+        GuiMount::{ id: "share-3", host_path: "~/work/engine", guest_path: "/mnt/engine", read_only: false },
+      ],
+      env_vars: [("RUSTFLAGS", "-C target-cpu=native")],
+      logs: [
+        GuiLogEntry::{ ts: "09:12:04", level: "INFO", msg: "instance stopped cleanly (exit code 0)" },
+      ],
+      log_cursor: 1L,
+      term: make_term(dark, "\x1b[90m实例已停止。点击右上角「启动」恢复终端会话。\x1b[0m\r\n"),
+    },
+    GuiInstance::{
+      id: "ct-api-gw",
+      boot_id: "boot-api-1",
+      name: "api-gateway",
+      kind: InstanceKind::Container,
+      project: Some("checkout"),
+      subtitle: "checkout-api:0.9.4",
+      image: "ghcr.io/example/checkout-api:0.9.4",
+      status: InstanceStatus::Running,
+      cpu: Some(2),
+      memory_gb: Some(1),
+      uptime: "运行 6h 42m",
+      internet_access: true,
+      runtime_internet: Some(true),
+      desired_ports: api_ports,
+      bound_ports: api_ports,
+      mounts: [
+        GuiMount::{ id: "share-4", host_path: "~/work/checkout/config", guest_path: "/app/config", read_only: true },
+      ],
+      env_vars: [
+        ("PORT", "8080"),
+        ("DATABASE_URL", "postgres://app@checkout-db:5432/checkout"),
+      ],
+      logs: [
+        GuiLogEntry::{ ts: "14:22:01", level: "INFO", msg: "api-gateway listening on 0.0.0.0:8080 (checkout network)" },
+        GuiLogEntry::{ ts: "14:22:02", level: "INFO", msg: "connected to checkout-db:5432 (pool=16, latency=0.4ms)" },
+        GuiLogEntry::{ ts: "14:22:08", level: "INFO", msg: "POST /v1/orders 201 8.4ms" },
+        GuiLogEntry::{ ts: "14:22:11", level: "INFO", msg: "GET /v1/orders/ord_8942 200 1.9ms" },
+        GuiLogEntry::{ ts: "14:22:15", level: "WARN", msg: "slow query detected on orders_idx_created (112ms)" },
+        GuiLogEntry::{ ts: "14:22:19", level: "INFO", msg: "POST /v1/settlements/batch 200 14.2ms" },
+        GuiLogEntry::{ ts: "14:22:24", level: "INFO", msg: "GET /healthz 200 0.3ms" },
+      ],
+      log_cursor: 7L,
+      term: make_term(dark, api_gateway_vt_stream()),
+    },
+    GuiInstance::{
+      id: "ct-pg",
+      boot_id: "boot-pg-1",
+      name: "checkout-db",
+      kind: InstanceKind::Container,
+      project: Some("checkout"),
+      subtitle: "postgres:16-alpine",
+      image: "postgres:16-alpine",
+      status: InstanceStatus::Running,
+      cpu: Some(1),
+      memory_gb: Some(2),
+      uptime: "运行 6h 42m",
+      internet_access: false,
+      runtime_internet: Some(false),
+      desired_ports: pg_ports,
+      bound_ports: pg_ports,
+      mounts: [],
+      env_vars: [("POSTGRES_DB", "checkout"), ("POSTGRES_USER", "app")],
+      logs: [
+        GuiLogEntry::{ ts: "07:40:00", level: "INFO", msg: "database system is ready to accept connections" },
+        GuiLogEntry::{ ts: "14:22:02", level: "INFO", msg: "checkpoint complete: wrote 128 buffers (0.8%)" },
+      ],
+      log_cursor: 2L,
+      term: make_term(dark, "\x1b[1;32mpostgres@checkout-db\x1b[0m $ "),
+    },
+    GuiInstance::{
+      id: "ct-redis",
+      boot_id: "boot-rd-1",
+      name: "redis-cache",
+      kind: InstanceKind::Container,
+      project: None,
+      subtitle: "redis:7-alpine",
+      image: "redis:7-alpine",
+      status: InstanceStatus::Running,
+      cpu: Some(1),
+      memory_gb: Some(1),
+      uptime: "运行 1d 3h",
+      internet_access: false,
+      runtime_internet: Some(false),
+      desired_ports: rd_ports,
+      bound_ports: rd_ports,
+      mounts: [],
+      env_vars: [],
+      logs: [
+        GuiLogEntry::{ ts: "08:00:00", level: "INFO", msg: "Ready to accept connections tcp on port 6379" },
+      ],
+      log_cursor: 1L,
+      term: make_term(dark, "\x1b[1;32mredis-cache\x1b[0m # "),
+    },
+  ]
+
+  let imgs : Array[GuiImage] = [
+    GuiImage::{ id: "img-ubuntu", reference: "ubuntu:24.04-arm64", arch: "arm64", size_mb: 78, used_by: 1, updated: "2 天前" },
+    GuiImage::{ id: "img-debian", reference: "debian:12-slim", arch: "arm64", size_mb: 74, used_by: 1, updated: "5 天前" },
+    GuiImage::{ id: "img-api", reference: "ghcr.io/example/checkout-api:0.9.4", arch: "arm64", size_mb: 142, used_by: 1, updated: "6 小时前" },
+    GuiImage::{ id: "img-pg", reference: "postgres:16-alpine", arch: "arm64", size_mb: 238, used_by: 1, updated: "4 天前" },
+    GuiImage::{ id: "img-redis", reference: "redis:7-alpine", arch: "arm64", size_mb: 41, used_by: 1, updated: "1 周前" },
+  ]
+
+  let vols : Array[GuiVolume] = [
+    GuiVolume::{ id: "vol-pgdata", instance_name: "checkout-db", mount_path: "/var/lib/postgresql/data", used_gb: Some(1.4), quota_bytes: Some(10737418240L) },
+    GuiVolume::{ id: "vol-cargo", instance_name: "arm64-devbox", mount_path: "/root/.cargo", used_gb: Some(2.8), quota_bytes: Some(21474836480L) },
+    GuiVolume::{ id: "vol-redis", instance_name: "redis-cache", mount_path: "/data", used_gb: Some(0.2), quota_bytes: Some(4294967296L) },
+  ]
+
+  app.engine.set(EngineSummary::{
+    running: true,
+    running_instances: 4,
+    cpu_used: Some(8),
+    cpu_total: Some(12),
+    mem_used_gb: Some(7.5),
+    mem_total_gb: Some(24),
+    max_cpu: Some(8),
+    max_mem_gb: Some(16),
+    launch_at_login: true,
+    mcp_allow_internet: false,
+  })
+  app.instances.set(insts)
+  app.images.set(imgs)
+  app.volumes.set(vols)
+  app.selected_id.set("vm-arm64-dev")
+  app.next_share_id.set(10)
+  app
+}
+
+fn parse_int_or(s : String, fallback : Int) -> Int {
+  let mut acc = 0
+  let mut any = false
+  for i in 0..<s.length() {
+    let c = s[i]
+    if c >= 48 && c <= 57 {
+      acc = acc * 10 + (c - 48)
+      any = true
+    } else {
+      return fallback
+    }
+  }
+  if any { acc } else { fallback }
+}
+
+fn encode_port_list_json(ports : Array[vmm_dev::PortForward]) -> json::JsonValue {
+  let arr : Array[json::JsonValue] = []
+  for pf in ports {
+    arr.push(json::JsonValue::JObj([
+      json::field("listen", json::JsonValue::JStr(pf.listen)),
+      json::field("guest_port", json::JsonValue::JInt(pf.guest_port.to_int64())),
+    ]))
+  }
+  json::JsonValue::JArr(arr)
+}
+
+fn decode_port_list_json(v : Option[json::JsonValue], id_pfx : String) -> Array[GuiPort] {
+  let out : Array[GuiPort] = []
+  match v {
+    Some(jv) => match json::as_arr(jv) {
+      Some(parr) => {
+        let mut pi = 0
+        for pitem in parr {
+          pi += 1
+          let listen = vmm_dev::json_text(pitem, "listen").unwrap_or("127.0.0.1:0")
+          let gp = match json::obj_get(pitem, "guest_port") {
+            Some(gv) => json::as_int(gv).unwrap_or(0L).to_int()
+            None => 0
+          }
+          let is_lan = str_starts_with(listen, "0.0.0.0:")
+          let is_http = gp == 80 || gp == 443 || gp == 3000 || gp == 8000 || gp == 8080
+          let parts = split_colon(listen)
+          let host_str = if parts.length() >= 1 { parts[0] } else { "127.0.0.1" }
+          let host_port = if parts.length() >= 2 { parse_int_or(parts[1], gp) } else { gp }
+          out.push(GuiPort::{
+            id: "\{id_pfx}-\{pi}",
+            bind_host: host_str,
+            host_port,
+            guest_port: gp,
+            is_http,
+            is_lan,
+          })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  out
+}
+
+/// Encode `vmm_dev::DevState` into an immutable JSON snapshot string to send across `ui::Worker`.
+/// Preserves exact `desired_ports` vs `bound_ports`, `boot_id`, Compose project grouping,
+/// and real volume attachments with zero fabricated metrics.
+pub fn encode_dev_state_snapshot(state : vmm_dev::DevState, engine_running : Bool) -> String {
+  let inst_arr : Array[json::JsonValue] = []
+  for rec in state.instances {
+    let share_arr : Array[json::JsonValue] = []
+    for sh in rec.host_shares {
+      share_arr.push(json::JsonValue::JObj([
+        json::field("share_id", json::JsonValue::JStr(sh.share_id)),
+        json::field("host_path", json::JsonValue::JStr(sh.host_path)),
+        json::field("guest_path", json::JsonValue::JStr(sh.guest_path)),
+        json::field("read_only", json::JsonValue::JBool(sh.read_only)),
+      ]))
+    }
+    let env_arr : Array[json::JsonValue] = []
+    let mut compose_project = ""
+    for pair in rec.env {
+      let (k, v) = pair
+      if k == "VMM_COMPOSE_PROJECT" && v.length() > 0 {
+        compose_project = v
+      }
+      env_arr.push(json::JsonValue::JObj([
+        json::field("k", json::JsonValue::JStr(k)),
+        json::field("v", json::JsonValue::JStr(v)),
+      ]))
+    }
+    inst_arr.push(json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(rec.id)),
+      json::field("boot_id", json::JsonValue::JStr(rec.boot.instance_id)),
+      json::field("name", json::JsonValue::JStr(rec.name)),
+      json::field("kind", json::JsonValue::JStr(rec.kind)),
+      json::field("project", json::JsonValue::JStr(compose_project)),
+      json::field("image", json::JsonValue::JStr(rec.image)),
+      json::field("status", json::JsonValue::JStr(rec.status)),
+      json::field("internet", json::JsonValue::JBool(rec.internet)),
+      json::field("boot_internet", match rec.boot_internet {
+        Some(b) => json::JsonValue::JBool(b)
+        None => json::JsonValue::JNull
+      }),
+      json::field("desired_ports", encode_port_list_json(rec.desired_ports)),
+      json::field("bound_ports", encode_port_list_json(rec.bound_ports)),
+      json::field("shares", json::JsonValue::JArr(share_arr)),
+      json::field("env", json::JsonValue::JArr(env_arr)),
+    ]))
+  }
+
+  let img_arr : Array[json::JsonValue] = []
+  for img in state.images {
+    let mb = (img.physical_bytes / 1048576L).to_int()
+    img_arr.push(json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(img.extent_id)),
+      json::field("reference", json::JsonValue::JStr(img.reference)),
+      json::field("size_mb", json::JsonValue::JInt(mb.to_int64())),
+    ]))
+  }
+
+  let vol_arr : Array[json::JsonValue] = []
+  for vol in state.volumes {
+    let mut attached_inst = "未挂载"
+    let mut attached_path = "—"
+    for rec in state.instances {
+      for m in rec.mounts {
+        if m.volume_id == vol.name {
+          attached_inst = rec.name
+          attached_path = m.guest_path
+          break
+        }
+      }
+    }
+    vol_arr.push(json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(vol.name)),
+      json::field("instance_name", json::JsonValue::JStr(attached_inst)),
+      json::field("mount_path", json::JsonValue::JStr(attached_path)),
+      json::field("quota_bytes", json::JsonValue::JInt(vol.quota_bytes)),
+    ]))
+  }
+
+  json::stringify(json::JsonValue::JObj([
+    json::field("engine_running", json::JsonValue::JBool(engine_running)),
+    json::field("instances", json::JsonValue::JArr(inst_arr)),
+    json::field("images", json::JsonValue::JArr(img_arr)),
+    json::field("volumes", json::JsonValue::JArr(vol_arr)),
+  ]))
+}
+
+/// Apply a Worker-emitted JSON state snapshot into `VmmAppModel`, preserving existing
+/// terminal buffers and log entries/cursors for instances that remain present.
+pub fn VmmAppModel::apply_state_snapshot_json(self : VmmAppModel, snapshot_json : String) -> Unit {
+  let root = match json::parse(snapshot_json) {
+    Ok(v) => v
+    Err(_) => return
+  }
+  let dark = self.dark.get()
+  let old_insts = self.instances.get()
+
+  let engine_running = match json::obj_get(root, "engine_running") {
+    Some(v) => json::as_bool(v).unwrap_or(false)
+    None => false
+  }
+
+  let new_insts : Array[GuiInstance] = []
+  let mut running_count = 0
+  let mut max_share_num = self.next_share_id.get()
+
+  match json::obj_get(root, "instances") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          let id = vmm_dev::json_text(item, "id").unwrap_or("")
+          let boot_id = vmm_dev::json_text(item, "boot_id").unwrap_or("")
+          let name = vmm_dev::json_text(item, "name").unwrap_or(id)
+          let kind_str = vmm_dev::json_text(item, "kind").unwrap_or("container")
+          let proj_str = vmm_dev::json_text(item, "project").unwrap_or("")
+          let project = if proj_str.length() > 0 { Some(proj_str) } else { None }
+          let image = vmm_dev::json_text(item, "image").unwrap_or("")
+          let status_str = vmm_dev::json_text(item, "status").unwrap_or("unknown")
+          let internet = match json::obj_get(item, "internet") {
+            Some(iv) => json::as_bool(iv).unwrap_or(false)
+            None => false
+          }
+          let boot_internet = match json::obj_get(item, "boot_internet") {
+            Some(bv) => json::as_bool(bv)
+            None => None
+          }
+          let kind = if kind_str == "machine" { InstanceKind::Machine } else { InstanceKind::Container }
+          let status = instance_status_from_str(status_str)
+          match status {
+            InstanceStatus::Running => running_count += 1
+            _ => ()
+          }
+
+          let desired_ports = decode_port_list_json(json::obj_get(item, "desired_ports"), "dp-\{id}")
+          let bound_ports = decode_port_list_json(json::obj_get(item, "bound_ports"), "bp-\{id}")
+
+          let mounts : Array[GuiMount] = []
+          match json::obj_get(item, "shares") {
+            Some(sv) => match json::as_arr(sv) {
+              Some(sarr) => {
+                for sitem in sarr {
+                  let sid = vmm_dev::json_text(sitem, "share_id").unwrap_or("")
+                  let hp = vmm_dev::json_text(sitem, "host_path").unwrap_or("")
+                  let gp = vmm_dev::json_text(sitem, "guest_path").unwrap_or("")
+                  let ro = match json::obj_get(sitem, "read_only") {
+                    Some(rv) => json::as_bool(rv).unwrap_or(false)
+                    None => false
+                  }
+                  if str_starts_with(sid, "share-") {
+                    let n = parse_int_or(str_sub(sid, 6, sid.length()), 0)
+                    if n >= max_share_num { max_share_num = n + 1 }
+                  }
+                  mounts.push(GuiMount::{ id: sid, host_path: hp, guest_path: gp, read_only: ro })
+                }
+              }
+              None => ()
+            }
+            None => ()
+          }
+
+          let env_vars : Array[(String, String)] = []
+          match json::obj_get(item, "env") {
+            Some(ev) => match json::as_arr(ev) {
+              Some(earr) => {
+                for eitem in earr {
+                  let ek = vmm_dev::json_text(eitem, "k").unwrap_or("")
+                  let evv = match json::obj_get(eitem, "v") {
+                    Some(json::JsonValue::JStr(s)) => s
+                    _ => ""
+                  }
+                  if ek.length() > 0 { env_vars.push((ek, evv)) }
+                }
+              }
+              None => ()
+            }
+            None => ()
+          }
+
+          let mut prev_term : Option[terminal::TerminalModel] = None
+          let mut prev_logs : Array[GuiLogEntry] = []
+          let mut prev_cursor = 0L
+          let runtime_net : Option[Bool] = match status {
+            InstanceStatus::Running | InstanceStatus::Paused => boot_internet
+            _ => None
+          }
+          for old in old_insts {
+            if old.id == id {
+              if old.boot_id == boot_id {
+                // Same boot incarnation: preserve terminal, logs, and cursor
+                prev_term = Some(old.term)
+                prev_logs = old.logs
+                prev_cursor = old.log_cursor
+              } else {
+                // New boot incarnation: clear stale terminal & logs and reset cursor
+                prev_term = None
+                prev_logs = []
+                prev_cursor = 0L
+              }
+              break
+            }
+          }
+          let tm = match prev_term {
+            Some(t) => t
+            None => make_term(dark, "")
+          }
+
+          new_insts.push(GuiInstance::{
+            id,
+            boot_id,
+            name,
+            kind,
+            project,
+            subtitle: image,
+            image,
+            status,
+            cpu: None,
+            memory_gb: None,
+            uptime: instance_status_label(status),
+            internet_access: internet,
+            runtime_internet: runtime_net,
+            desired_ports,
+            bound_ports,
+            mounts,
+            env_vars,
+            logs: prev_logs,
+            log_cursor: prev_cursor,
+            term: tm,
+          })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+
+  let new_imgs : Array[GuiImage] = []
+  match json::obj_get(root, "images") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          let id = vmm_dev::json_text(item, "id").unwrap_or("")
+          let reference = vmm_dev::json_text(item, "reference").unwrap_or(id)
+          let size_mb = match json::obj_get(item, "size_mb") {
+            Some(sv) => json::as_int(sv).unwrap_or(0L).to_int()
+            None => 0
+          }
+          new_imgs.push(GuiImage::{ id, reference, arch: "—", size_mb, used_by: 0, updated: "本地缓存" })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+
+  let new_vols : Array[GuiVolume] = []
+  match json::obj_get(root, "volumes") {
+    Some(v) => match json::as_arr(v) {
+      Some(arr) => {
+        for item in arr {
+          let id = vmm_dev::json_text(item, "id").unwrap_or("")
+          let inst_name = vmm_dev::json_text(item, "instance_name").unwrap_or("未挂载")
+          let mpath = vmm_dev::json_text(item, "mount_path").unwrap_or("—")
+          let qbytes = match json::obj_get(item, "quota_bytes") {
+            Some(sv) => {
+              let b = json::as_int(sv).unwrap_or(0L)
+              if b > 0L { Some(b) } else { None }
+            }
+            None => None
+          }
+          new_vols.push(GuiVolume::{ id, instance_name: inst_name, mount_path: mpath, used_gb: None, quota_bytes: qbytes })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+
+  self.next_share_id.set(max_share_num)
+  self.instances.set(new_insts)
+  self.images.set(new_imgs)
+  self.volumes.set(new_vols)
+
+  let prev_eng = self.engine.get()
+  self.engine.set(EngineSummary::{
+    ..prev_eng,
+    running: engine_running,
+    running_instances: running_count,
+  })
+  // Preserve per-(instance_id, boot_id) uncertain-port flags across plain StateSnapshots;
+  // only prune when the instance is removed or boot_id changed (never on non-empty bound_ports).
+  let kept_uncertain : Array[(String, String)] = []
+  for pair in self.uncertain_ports.get() {
+    let (uid, uboot) = pair
+    for inst in new_insts {
+      if inst.id == uid && (uboot.length() == 0 || inst.boot_id == uboot) {
+        kept_uncertain.push((uid, inst.boot_id))
+        break
+      }
+    }
+  }
+  self.uncertain_ports.set(kept_uncertain)
+
+  let cur_sel = self.selected_id.get()
+  let mut sel_exists = false
+  for inst in new_insts {
+    if inst.id == cur_sel {
+      sel_exists = true
+      break
+    }
+  }
+  if !sel_exists {
+    if new_insts.length() > 0 {
+      self.selected_id.set(new_insts[0].id)
+      match new_insts[0].kind {
+        InstanceKind::Machine => self.active_tab.set(WorkbenchTab::Terminal)
+        InstanceKind::Container => self.active_tab.set(WorkbenchTab::Logs)
+      }
+    } else {
+      self.selected_id.set("")
+    }
+  }
+}
+
+pub fn encode_mounts_json(mounts : Array[GuiMount]) -> String {
+  let arr : Array[json::JsonValue] = []
+  for m in mounts {
+    arr.push(json::JsonValue::JObj([
+      json::field("share_id", json::JsonValue::JStr(m.id)),
+      json::field("host_path", json::JsonValue::JStr(m.host_path)),
+      json::field("guest_path", json::JsonValue::JStr(m.guest_path)),
+      json::field("read_only", json::JsonValue::JBool(m.read_only)),
+    ]))
+  }
+  json::stringify(json::JsonValue::JArr(arr))
+}
+
+pub fn encode_ports_json(ports : Array[GuiPort]) -> String {
+  let arr : Array[json::JsonValue] = []
+  for p in ports {
+    arr.push(json::JsonValue::JObj([
+      json::field("listen", json::JsonValue::JStr("\{p.bind_host}:\{p.host_port}")),
+      json::field("guest_port", json::JsonValue::JInt(p.guest_port.to_int64())),
+    ]))
+  }
+  json::stringify(json::JsonValue::JArr(arr))
+}
+
+/// Active header port shortcuts: strictly bound live ports (never falls back to unbound `:0`).
+pub fn GuiInstance::active_ports(self : GuiInstance) -> Array[GuiPort] {
+  self.bound_ports
+}
+
+/// Find the live bound port matching a configured `desired` port entry at index `idx`.
+/// Matches positionally first (aligned with ordered carrier `PortForwards` replies so two
+/// dynamic `:0` bindings on the same `guest_port` with different `bind_host` resolve cleanly),
+/// then falls back to `(guest_port, bind_host)` matching.
+pub fn GuiInstance::find_bound_port_at(self : GuiInstance, idx : Int, desired : GuiPort) -> Option[GuiPort] {
+  if idx >= 0 && idx < self.bound_ports.length() {
+    let cand = self.bound_ports[idx]
+    if cand.guest_port == desired.guest_port && cand.host_port > 0 && cand.bind_host == desired.bind_host {
+      if desired.host_port == 0 || cand.host_port == desired.host_port {
+        return Some(cand)
+      }
+    }
+  }
+  for bp in self.bound_ports {
+    if bp.guest_port == desired.guest_port && bp.host_port > 0 && bp.bind_host == desired.bind_host {
+      if desired.host_port == 0 || bp.host_port == desired.host_port {
+        return Some(bp)
+      }
+    }
+  }
+  None
+}
+
+pub fn GuiInstance::find_bound_port(self : GuiInstance, desired : GuiPort) -> Option[GuiPort] {
+  self.find_bound_port_at(-1, desired)
+}
+
+pub fn VmmAppModel::open_modal(self : VmmAppModel, m : ActiveModal) -> Int {
+  let s = self.modal_seq.get() + 1
+  self.modal_seq.set(s)
+  self.active_modal.set(m)
+  s
+}
+
+pub fn VmmAppModel::bump_compose_req_gen(self : VmmAppModel) -> Int {
+  let g = self.compose_req_gen.get() + 1
+  self.compose_req_gen.set(g)
+  self.compose_review.set(ComposeReview::empty())
+  self.compose_submitting.set(false)
+  self.compose_started_services.set([])
+  g
+}
+
+pub fn VmmAppModel::is_compose_service_started(self : VmmAppModel, svc : String) -> Bool {
+  for s in self.compose_started_services.get() {
+    if s == svc { return true }
+  }
+  false
+}
+
+pub fn VmmAppModel::is_ports_uncertain(self : VmmAppModel, inst_id : String) -> Bool {
+  let cur_boot = match self.find_instance(inst_id) {
+    Some(i) => i.boot_id
+    None => ""
+  }
+  for pair in self.uncertain_ports.get() {
+    let (uid, uboot) = pair
+    if uid == inst_id && (uboot.length() == 0 || cur_boot.length() == 0 || uboot == cur_boot) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn VmmAppModel::mark_ports_uncertain(self : VmmAppModel, inst_id : String, boot_id : String) -> Unit {
+  let next : Array[(String, String)] = []
+  let mut found = false
+  for pair in self.uncertain_ports.get() {
+    let (uid, _) = pair
+    if uid == inst_id {
+      next.push((inst_id, boot_id))
+      found = true
+    } else {
+      next.push(pair)
+    }
+  }
+  if !found {
+    next.push((inst_id, boot_id))
+  }
+  self.uncertain_ports.set(next)
+}
+
+pub fn VmmAppModel::clear_ports_uncertain(self : VmmAppModel, inst_id : String, boot_id : String) -> Unit {
+  let next : Array[(String, String)] = []
+  for pair in self.uncertain_ports.get() {
+    let (uid, uboot) = pair
+    if uid == inst_id && (boot_id.length() == 0 || uboot.length() == 0 || uboot == boot_id) {
+      continue
+    }
+    next.push(pair)
+  }
+  self.uncertain_ports.set(next)
+}
+
+pub fn VmmAppModel::next_stream_gen(self : VmmAppModel) -> Int {
+  let g = self.stream_gen_seq.get() + 1
+  self.stream_gen_seq.set(g)
+  g
+}
+
+pub fn VmmAppModel::close_modal_if(self : VmmAppModel, target : ModalKind, req_seq : Int) -> Unit {
+  if req_seq > 0 && req_seq != self.modal_seq.get() {
+    return
+  }
+  let matched = match (self.active_modal.get(), target) {
+    (ActiveModal::Preferences, ModalKind::Preferences) => true
+    (ActiveModal::ComposeReview, ModalKind::ComposeReview) => true
+    (ActiveModal::CreateInstance(_), ModalKind::CreateInstance) => true
+    (ActiveModal::AddPort, ModalKind::AddPort) => true
+    (ActiveModal::ConfirmDelete(_, _), ModalKind::ConfirmDelete) => true
+    _ => false
+  }
+  if matched {
+    self.active_modal.set(ActiveModal::None)
+  }
+}
+
+pub fn VmmAppModel::current_instance(self : VmmAppModel) -> Option[GuiInstance] {
+  let id = self.selected_id.get()
+  let list = self.instances.get()
+  for inst in list {
+    if inst.id == id {
+      return Some(inst)
+    }
+  }
+  if list.length() > 0 { Some(list[0]) } else { None }
+}
+
+pub fn VmmAppModel::find_instance(self : VmmAppModel, id : String) -> Option[GuiInstance] {
+  for inst in self.instances.get() {
+    if inst.id == id { return Some(inst) }
+  }
+  None
+}
+
+pub fn VmmAppModel::find_instance_peek(self : VmmAppModel, id : String) -> Option[GuiInstance] {
+  if id.length() == 0 {
+    return None
+  }
+  for inst in self.instances.untracked() {
+    if inst.id == id { return Some(inst) }
+  }
+  None
+}
+
+pub fn VmmAppModel::select_instance(self : VmmAppModel, id : String) -> Unit {
+  self.nav_section.set(NavSection::Instance)
+  self.selected_id.set(id)
+  self.split_console.set(false)
+  let list = self.instances.get()
+  for inst in list {
+    if inst.id == id {
+      match inst.kind {
+        InstanceKind::Machine => self.active_tab.set(WorkbenchTab::Terminal)
+        InstanceKind::Container => self.active_tab.set(WorkbenchTab::Logs)
+      }
+      return
+    }
+  }
+}
+
+/// Append a batch of log entries with a fixed ring cap (`MAX_LOG_LINES`) and advance `log_cursor`.
+pub fn VmmAppModel::append_logs_batch(
+  self : VmmAppModel,
+  inst_id : String,
+  entries : Array[GuiLogEntry],
+  next_cursor : Int64,
+) -> Unit {
+  if entries.length() == 0 {
+    return
+  }
+  let next : Array[GuiInstance] = []
+  for inst in self.instances.get() {
+    if inst.id == inst_id {
+      let combined : Array[GuiLogEntry] = []
+      let total = inst.logs.length() + entries.length()
+      let drop = if total > MAX_LOG_LINES { total - MAX_LOG_LINES } else { 0 }
+      let mut skipped = 0
+      for old in inst.logs {
+        if skipped < drop {
+          skipped += 1
+        } else {
+          combined.push(old)
+        }
+      }
+      for e in entries {
+        if skipped < drop {
+          skipped += 1
+        } else {
+          combined.push(e)
+        }
+      }
+      let cur = if next_cursor > inst.log_cursor { next_cursor } else { inst.log_cursor }
+      next.push(GuiInstance::{ ..inst, logs: combined, log_cursor: cur })
+    } else {
+      next.push(inst)
+    }
+  }
+  self.instances.set(next)
+}
+
+pub fn VmmAppModel::show_toast(self : VmmAppModel, msg : String, is_error~ : Bool = false) -> Unit {
+  self.toast_is_error.set(is_error)
+  self.toast.set(Some(msg))
+}
+
+pub fn VmmAppModel::toggle_group(self : VmmAppModel, group : String) -> Unit {
+  let cur = self.collapsed_groups.get()
+  let next : Array[String] = []
+  let mut found = false
+  for g in cur {
+    if g == group { found = true } else { next.push(g) }
+  }
+  if !found { next.push(group) }
+  self.collapsed_groups.set(next)
+}
+
+pub fn VmmAppModel::is_group_collapsed(self : VmmAppModel, group : String) -> Bool {
+  for g in self.collapsed_groups.get() {
+    if g == group { return true }
+  }
+  false
+}
+
+pub fn VmmAppModel::total_image_mb(self : VmmAppModel) -> Int {
+  let mut sum = 0
+  for img in self.images.get() {
+    sum += img.size_mb
+  }
+  sum
+}
+
+pub fn format_one_decimal(v : Double) -> String {
+  let tenths = (v * 10.0 + 0.5).to_int()
+  let whole = tenths / 10
+  let frac = tenths % 10
+  if frac == 0 {
+    "\{whole}"
+  } else {
+    "\{whole}.\{frac}"
+  }
+}
+
+pub fn VmmAppModel::total_volume_summary_text(self : VmmAppModel) -> String {
+  let vols = self.volumes.get()
+  if vols.length() == 0 {
+    return "0 个"
+  }
+  let mut sum = 0.0
+  let mut any_known = false
+  for vol in vols {
+    match vol.used_gb {
+      Some(g) => {
+        sum += g
+        any_known = true
+      }
+      None => ()
+    }
+  }
+  if any_known {
+    "\{format_one_decimal(sum)} GB"
+  } else {
+    "\{vols.length()} 个"
+  }
+}
+
+/// Switch light/dark theme in-place without rebuilding `TerminalModel`:
+/// preserves SGR pen/styles, VT parser state, scrollback, and alt-screen saved main grid.
+pub fn VmmAppModel::set_dark(self : VmmAppModel, is_dark : Bool) -> Unit {
+  self.dark.set(is_dark)
+  self.theme.set(vmm_theme_for(is_dark))
+  self.term_gen.set(self.term_gen.get() + 1)
+}

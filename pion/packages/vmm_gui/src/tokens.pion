@@ -1,0 +1,272 @@
+// Layer 1: Design Tokens & Light/Dark Cool-Slate Theme for vmm-gui.
+// >= 95% cool-slate neutrals, <= 5% brand accent, concentric radii, 1px/0.5px hairlines.
+
+import "terminal"
+import "ui"
+import "view"
+
+pub struct VmmTheme {
+  pub dark : Bool
+  // Surfaces
+  pub bg_window : Int64
+  pub bg_primary : Int64
+  pub bg_panel : Int64
+  pub bg_secondary : Int64
+  pub bg_tertiary : Int64
+  pub bg_item_hover : Int64
+  pub bg_item_active : Int64
+  pub bg_popup : Int64
+  pub bg_well : Int64
+  // Borders
+  pub border_primary : Int64
+  pub border_secondary : Int64
+  pub border_strong : Int64
+  // Text hierarchy (WCAG AA >= 4.5:1)
+  pub text_primary : Int64
+  pub text_secondary : Int64
+  pub text_tertiary : Int64
+  pub text_quaternary : Int64
+  pub text_disabled : Int64
+  // Brand & Semantic
+  pub brand_solid : Int64
+  pub brand_fg : Int64
+  pub brand_wash : Int64
+  pub on_brand : Int64
+  pub ok : Int64
+  pub ok_dot : Int64
+  pub ok_wash : Int64
+  pub warn : Int64
+  pub warn_dot : Int64
+  pub warn_wash : Int64
+  pub err : Int64
+  pub err_dot : Int64
+  pub err_solid : Int64
+  pub err_wash : Int64
+  pub gray_wash : Int64
+  // Terminal
+  pub term_bg : Int64
+  pub term_fg : Int64
+  pub term_muted : Int64
+  pub term_prompt : Int64
+  pub term_path : Int64
+  pub term_ok : Int64
+  pub term_warn : Int64
+  pub term_err : Int64
+  pub term_cursor : Int64
+  // Overlay
+  pub scrim : Int64
+}
+
+// Spacing scale (discrete steps)
+pub let space_xxs : Double = 2.0
+pub let space_xs : Double = 4.0
+pub let space_sm : Double = 6.0
+pub let space_md : Double = 8.0
+pub let space_lg : Double = 12.0
+pub let space_xl : Double = 16.0
+pub let space_2xl : Double = 20.0
+pub let space_3xl : Double = 24.0
+
+// Concentric radius ladder
+pub let radius_xs : Double = 4.0
+pub let radius_sm : Double = 6.0
+pub let radius_md : Double = 8.0
+pub let radius_lg : Double = 10.0
+pub let radius_xl : Double = 12.0
+pub let radius_dialog : Double = 14.0
+pub let radius_full : Double = 999.0
+
+// Layout constants
+pub let sidebar_width : Double = 208.0
+pub let header_height : Double = 52.0
+pub let tabbar_height : Double = 36.0
+
+pub fn vmm_theme_light() -> VmmTheme {
+  VmmTheme::{
+    dark: false,
+    bg_window: ui::c64(0xF5F5, 0xF5FF),
+    bg_primary: ui::c64(0xFFFF, 0xFFFF),
+    bg_panel: ui::c64(0xFFFF, 0xFFFF),
+    bg_secondary: ui::c64(0xFAFA, 0xFAFF),
+    bg_tertiary: ui::c64(0xF4F5, 0xF6FF),
+    bg_item_hover: ui::c64(0xF1F2, 0xF4FF),
+    bg_item_active: ui::c64(0xEAEB, 0xEDFF),
+    bg_popup: ui::c64(0xFFFF, 0xFFFF),
+    bg_well: ui::c64(0xF7F8, 0xFAFF),
+    border_primary: ui::c64(0xDFE0, 0xE2FF),
+    border_secondary: ui::c64(0xECEC, 0xEDFF),
+    border_strong: ui::c64(0xC8CA, 0xCDFF),
+    text_primary: ui::c64(0x1A1B, 0x1EFF),
+    text_secondary: ui::c64(0x4A4C, 0x50FF),
+    text_tertiary: ui::c64(0x5B5E, 0x63FF),
+    text_quaternary: ui::c64(0x6265, 0x6AFF),
+    text_disabled: ui::c64(0x9EA1, 0xA6FF),
+    brand_solid: ui::c64(0x205B, 0xFFFF),
+    brand_fg: ui::c64(0x1849, 0xD6FF),
+    brand_wash: ui::rgba(32, 91, 255, 24),
+    on_brand: ui::c64(0xFFFF, 0xFFFF),
+    ok: ui::c64(0x056B, 0x40FF),
+    ok_dot: ui::c64(0x12A1, 0x63FF),
+    ok_wash: ui::rgba(6, 118, 71, 24),
+    warn: ui::c64(0x994A, 0x05FF),
+    warn_dot: ui::c64(0xD977, 0x06FF),
+    warn_wash: ui::rgba(247, 144, 9, 28),
+    err: ui::c64(0xC01D, 0x15FF),
+    err_dot: ui::c64(0xDC26, 0x26FF),
+    err_solid: ui::c64(0xC925, 0x1DFF),
+    err_wash: ui::rgba(240, 68, 56, 24),
+    gray_wash: ui::rgba(26, 27, 30, 16),
+    term_bg: ui::c64(0xFAFB, 0xFCFF),
+    term_fg: ui::c64(0x1D1F, 0x23FF),
+    term_muted: ui::c64(0x5C60, 0x66FF),
+    term_prompt: ui::c64(0x056B, 0x40FF),
+    term_path: ui::c64(0x1849, 0xD6FF),
+    term_ok: ui::c64(0x056B, 0x40FF),
+    term_warn: ui::c64(0x994A, 0x05FF),
+    term_err: ui::c64(0xC01D, 0x15FF),
+    term_cursor: ui::c64(0x1A1B, 0x1EFF),
+    scrim: ui::rgba(15, 16, 18, 56),
+  }
+}
+
+pub fn vmm_theme_dark() -> VmmTheme {
+  VmmTheme::{
+    dark: true,
+    bg_window: ui::c64(0x0F0F, 0x10FF),
+    bg_primary: ui::c64(0x1819, 0x1BFF),
+    bg_panel: ui::c64(0x1819, 0x1BFF),
+    bg_secondary: ui::c64(0x1D1E, 0x21FF),
+    bg_tertiary: ui::c64(0x2223, 0x26FF),
+    bg_item_hover: ui::c64(0x2223, 0x26FF),
+    bg_item_active: ui::c64(0x2A2B, 0x2FFF),
+    bg_popup: ui::c64(0x2324, 0x28FF),
+    bg_well: ui::c64(0x1314, 0x16FF),
+    border_primary: ui::c64(0x3435, 0x38FF),
+    border_secondary: ui::c64(0x2627, 0x2BFF),
+    border_strong: ui::c64(0x4648, 0x4DFF),
+    text_primary: ui::c64(0xF6F6, 0xF6FF),
+    text_secondary: ui::c64(0xD1D2, 0xD6FF),
+    text_tertiary: ui::c64(0xA4A6, 0xABFF),
+    text_quaternary: ui::c64(0x8D90, 0x98FF),
+    text_disabled: ui::c64(0x6467, 0x6DFF),
+    brand_solid: ui::c64(0x205B, 0xFFFF),
+    brand_fg: ui::c64(0x84B5, 0xFFFF),
+    brand_wash: ui::rgba(59, 124, 255, 40),
+    on_brand: ui::c64(0xFFFF, 0xFFFF),
+    ok: ui::c64(0x6EE7, 0xA8FF),
+    ok_dot: ui::c64(0x34D3, 0x99FF),
+    ok_wash: ui::rgba(23, 178, 106, 36),
+    warn: ui::c64(0xFEC8, 0x4BFF),
+    warn_dot: ui::c64(0xF59E, 0x0BFF),
+    warn_wash: ui::rgba(247, 144, 9, 38),
+    err: ui::c64(0xFDA2, 0x9BFF),
+    err_dot: ui::c64(0xF871, 0x71FF),
+    err_solid: ui::c64(0xD938, 0x2EFF),
+    err_wash: ui::rgba(240, 68, 56, 38),
+    gray_wash: ui::rgba(255, 255, 255, 24),
+    term_bg: ui::c64(0x1213, 0x15FF),
+    term_fg: ui::c64(0xE8E9, 0xECFF),
+    term_muted: ui::c64(0x8A8D, 0x95FF),
+    term_prompt: ui::c64(0x6EE7, 0xA8FF),
+    term_path: ui::c64(0x84B5, 0xFFFF),
+    term_ok: ui::c64(0x6EE7, 0xA8FF),
+    term_warn: ui::c64(0xFEC8, 0x4BFF),
+    term_err: ui::c64(0xFDA2, 0x9BFF),
+    term_cursor: ui::c64(0xF6F6, 0xF6FF),
+    scrim: ui::rgba(0, 0, 0, 128),
+  }
+}
+
+pub fn vmm_theme_for(dark : Bool) -> VmmTheme {
+  if dark { vmm_theme_dark() } else { vmm_theme_light() }
+}
+
+pub fn term_palette_for(dark : Bool) -> terminal::TermPalette {
+  let th = vmm_theme_for(dark)
+  if dark {
+    terminal::TermPalette::{
+      bg: th.term_bg,
+      fg: th.term_fg,
+      cursor: th.term_cursor,
+      selection: ui::rgba(59, 124, 255, 80),
+      ansi: [
+        ui::c64(0x2728, 0x2BFF), // 0 black
+        th.term_err, // 1 red
+        th.term_ok, // 2 green
+        th.term_warn, // 3 yellow
+        th.term_path, // 4 blue
+        ui::c64(0xC084, 0xFCFF), // 5 magenta
+        ui::c64(0x67E8, 0xF9FF), // 6 cyan
+        th.term_fg, // 7 white
+        th.term_muted, // 8 bright black (muted)
+        th.term_err, // 9 bright red
+        th.term_ok, // 10 bright green
+        th.term_warn, // 11 bright yellow
+        th.term_path, // 12 bright blue
+        ui::c64(0xD8B4, 0xFEFF), // 13 bright magenta
+        ui::c64(0x67E8, 0xF9FF), // 14 bright cyan
+        ui::c64(0xFFFF, 0xFFFF), // 15 bright white
+      ],
+    }
+  } else {
+    terminal::TermPalette::{
+      bg: th.term_bg,
+      fg: th.term_fg,
+      cursor: th.term_cursor,
+      selection: ui::rgba(32, 91, 255, 56),
+      ansi: [
+        ui::c64(0x1A1B, 0x1EFF), // 0 black
+        th.term_err, // 1 red
+        th.term_ok, // 2 green
+        th.term_warn, // 3 yellow
+        th.term_path, // 4 blue
+        ui::c64(0x7C3A, 0xEDFF), // 5 magenta
+        ui::c64(0x0E74, 0x90FF), // 6 cyan
+        th.term_fg, // 7 white
+        th.term_muted, // 8 bright black (muted)
+        th.term_err, // 9 bright red
+        th.term_ok, // 10 bright green
+        th.term_warn, // 11 bright yellow
+        th.term_path, // 12 bright blue
+        ui::c64(0x7C3A, 0xEDFF), // 13 bright magenta
+        ui::c64(0x0E74, 0x90FF), // 14 bright cyan
+        ui::c64(0x1A1B, 0x1EFF), // 15 bright white
+      ],
+    }
+  }
+}
+
+pub fn vmm_ui_theme_light() -> ui::Theme {
+  let th = vmm_theme_light()
+  ui::Theme::{ ..ui::Theme::light(), bg: th.bg_window }
+}
+
+pub fn vmm_ui_theme_dark() -> ui::Theme {
+  let th = vmm_theme_dark()
+  ui::Theme::{ ..ui::Theme::dark(), bg: th.bg_window }
+}
+
+// Typography helpers (restrained weights: 400 regular, 500 medium, 600 semibold)
+pub fn type_micro(wrap~ : Bool = false) -> view::WordsLook {
+  view::WordsLook::of(11.0, line=16.0, weight=500, wrap=wrap)
+}
+
+pub fn type_xs(wrap~ : Bool = false, weight~ : Int = 400) -> view::WordsLook {
+  view::WordsLook::of(12.0, line=17.0, weight=weight, wrap=wrap)
+}
+
+pub fn type_sm(wrap~ : Bool = false, weight~ : Int = 400) -> view::WordsLook {
+  view::WordsLook::of(13.0, line=19.0, weight=weight, wrap=wrap)
+}
+
+pub fn type_md(wrap~ : Bool = false, weight~ : Int = 600) -> view::WordsLook {
+  view::WordsLook::of(15.0, line=21.0, weight=weight, wrap=wrap)
+}
+
+pub fn type_mono_xs(wrap~ : Bool = false) -> view::WordsLook {
+  view::WordsLook::of(12.0, line=17.0, weight=400, wrap=wrap, tabular=Some(true))
+}
+
+pub fn type_mono_sm(wrap~ : Bool = false) -> view::WordsLook {
+  view::WordsLook::of(12.5, line=18.5, weight=400, wrap=wrap, tabular=Some(true))
+}

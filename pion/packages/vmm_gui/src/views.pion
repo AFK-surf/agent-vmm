@@ -1,0 +1,840 @@
+// Layer 4b: Main stage views (Terminal, Logs, Split Console, Unified Config, Images, Volumes).
+
+import "terminal"
+import "text"
+import "ui"
+import "view"
+
+/// Build monospace `text::Run`s for a terminal row with an inline inverse block cursor
+/// rendered inside the same monospace text shaper so cursor alignment never drifts from
+/// proportional font measurement. Maps canonical VT palette colors to `active_pal` at render time
+/// so theme switches preserve SGR pen/styles, parser state, and alt-screen saved main grid in-place.
+pub fn terminal_row_runs_with_cursor(
+  cells : Array[terminal::Cell],
+  active_pal : terminal::TermPalette,
+  show_cursor : Bool,
+  cursor_col : Int,
+) -> Array[text::Run] {
+  let n = cells.length()
+  if n == 0 {
+    return []
+  }
+  let default_bg = active_pal.bg
+  let cursor_bg = active_pal.cursor
+  let cursor_fg = active_pal.bg
+  let mut last = n - 1
+  while last >= 0 {
+    let c = cells[last]
+    let mapped_bg = map_terminal_color(c.bg, active_pal)
+    if c.ch == " " && mapped_bg == default_bg && !c.inverse && !c.underline {
+      last -= 1
+    } else {
+      break
+    }
+  }
+  if show_cursor && cursor_col > last && cursor_col < n {
+    last = cursor_col
+  }
+  if last < 0 {
+    return [text::Run::{ ..text::plain(" "), mono: true, color: active_pal.fg }]
+  }
+  let runs : Array[text::Run] = []
+  let mut i = 0
+  while i <= last {
+    if show_cursor && i == cursor_col {
+      let c = cells[i]
+      let ch = if c.ch.length() > 0 { c.ch } else { " " }
+      runs.push(
+        text::Run::{
+          ..text::plain(ch),
+          mono: true,
+          weight: if c.bold { 700 } else { 400 },
+          italic: c.italic,
+          underline: c.underline,
+          color: cursor_fg,
+          bg: cursor_bg,
+        },
+      )
+      i += 1
+      continue
+    }
+    let head = cells[i]
+    let sb = StringBuilder::new()
+    sb.write_string(head.ch)
+    let mut j = i + 1
+    while j <= last {
+      if show_cursor && j == cursor_col {
+        break
+      }
+      let next = cells[j]
+      if head.fg == next.fg && head.bg == next.bg && head.bold == next.bold && head.italic == next.italic && head.underline == next.underline && head.dim == next.dim && head.inverse == next.inverse {
+        sb.write_string(next.ch)
+        j += 1
+      } else {
+        break
+      }
+    }
+    let m_fg = map_terminal_color(head.fg, active_pal)
+    let m_bg = map_terminal_color(head.bg, active_pal)
+    let fg = if head.inverse { m_bg } else { m_fg }
+    let raw_bg = if head.inverse { m_fg } else { m_bg }
+    let bg = if raw_bg != default_bg { raw_bg } else { 0L }
+    runs.push(
+      text::Run::{
+        ..text::plain(sb.to_string()),
+        mono: true,
+        weight: if head.bold { 700 } else { 400 },
+        italic: head.italic,
+        underline: head.underline,
+        color: fg,
+        bg,
+      },
+    )
+    i = j
+  }
+  runs
+}
+
+/// Real VT100/ANSI terminal pane bound to `terminal::TerminalModel`, flush to bottom edge.
+/// Uses `View::on_focused_key` so keys are only consumed when focused; outside modals,
+/// regular `Esc` passes through to the PTY while `Cmd+\` and `Cmd+,` yield to root shortcuts.
+pub fn terminal_pane(
+  parent : view::View,
+  app : VmmAppModel,
+  inst : GuiInstance,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  let inst_id = inst.id
+  let inst_name = inst.name
+  let tm = inst.term
+  let font_size = 12.5
+  let line_h = 18.5
+  let look = view::WordsLook::of(font_size, line=line_h, wrap=false)
+
+  parent.box(fn(wrap : view::View) {
+    wrap
+    .fill()
+    .ground(fn() { app.theme.get().term_bg })
+    .padding((space_md, 10.0, space_md, 10.0))
+    .clips(true)
+    .focusable(true, keys=0)
+    .on_press(fn() { wrap.ask_focus() })
+    .cursor(Some(view::Cursor::IBeam))
+    .says(fn() { Some(view::said(view::Role::Group, label="\{inst_name} 终端")) })
+    .on_focused_key(fn(k : view::Key) -> Bool {
+      // Never steal keys when a modal is open
+      match app.active_modal.get() {
+        ActiveModal::None => ()
+        _ => return false
+      }
+      // Yield app-level shortcuts (`Cmd+\`, `Cmd+,`) to root handler
+      if (k.mods & ui::mod_cmd) != 0 && (k.code == ui::key_of_char('\\') || k.code == ui::key_of_char(',')) {
+        return false
+      }
+      // Regular Esc outside modals goes directly to the focused PTY (for vim / TUI apps)
+      let seq = terminal::encode_key(k.code, k.mods)
+      if seq.length() > 0 {
+        let _ = worker.send(VmmCmd::PtyInput(inst_id, seq))
+        true
+      } else {
+        false
+      }
+    })
+
+    // Continuously observe laid-out terminal pane rect (`on_layout`) to resize both local
+    // VT grid and remote PTY whenever window size or split-screen layout changes.
+    let _ = wrap.on_layout(fn(_x : Double, _y : Double, w : Double, h : Double) {
+      if w > 40.0 && h > 40.0 {
+        let inner_w = w - space_md * 2.0
+        let inner_h = h - 20.0
+        let calc_cols = (inner_w / 7.5).to_int()
+        let calc_rows = (inner_h / line_h).to_int()
+        let cols = if calc_cols >= 24 { calc_cols } else { 24 }
+        let rows = if calc_rows >= 8 { calc_rows } else { 8 }
+        resize_terminal_model(tm, cols, rows)
+        let (prev_c, prev_r) = app.pty_dims.untracked()
+        if cols != prev_c || rows != prev_r {
+          app.pty_dims.set((cols, rows))
+          let _ = worker.send(VmmCmd::PtyResize(inst_id, rows, cols))
+        }
+      }
+    })
+
+    wrap.each_of(
+      fn() {
+        let _ = tm.rev_sig.get()
+        let idxs : Array[Int] = []
+        for r in 0..<tm.rows {
+          idxs.push(r)
+        }
+        idxs
+      },
+      fn(row_v : view::View, row_idx : Int) {
+        let _ = row_v
+        .height(view::Live::Is(Some(line_h)))
+        .words_runs(
+          view::Live::By(fn() {
+            let _ = tm.rev_sig.get()
+            let active_pal = term_palette_for(app.dark.get())
+            let cells = tm.visible_row(row_idx)
+            let show_cur = tm.cursor_visible && tm.scroll_offset == 0 && tm.cursor_row == row_idx
+            terminal_row_runs_with_cursor(
+              cells,
+              active_pal,
+              show_cur,
+              tm.cursor_col,
+            )
+          }),
+          ink=term_palette_for(app.dark.untracked()).fg,
+          look=look,
+        )
+      },
+      at_once=true,
+    )
+  })
+}
+
+/// Structured monospace logs pane with timestamp, level color, and message.
+pub fn logs_pane(parent : view::View, app : VmmAppModel, inst : GuiInstance) -> Unit {
+  let th = app.theme
+  let inst_id = inst.id
+
+  parent.box(fn(wrap : view::View) {
+    wrap.fill().ground(fn() { th.get().bg_well }).clips(true)
+
+    wrap.box(fn(bar : view::View) {
+      bar
+      .row(true)
+      .height(34.0)
+      .padding((14.0, 0.0, 14.0, 0.0))
+      .gap(6.0)
+      .lines_up(view::Along::Middle)
+      .ground(fn() { th.get().bg_secondary })
+      .rigid()
+
+      for lvl in ["ALL", "INFO", "WARN", "ERROR"] {
+        let lv = lvl
+        pill_chip(
+          bar,
+          th,
+          fn() { if lv == "ALL" { "全部" } else { lv } },
+          tone=if lv == "WARN" { "warn" } else { "neutral" },
+          mono=false,
+          fn() { app.log_filter.set(lv) },
+        )
+      }
+    })
+    h_divider(wrap, th)
+
+    ui::scroll_box(wrap, fn(scroll : view::View) {
+      scroll.padding((14.0, 10.0, 14.0, space_md)).gap(space_xs)
+      scroll.each_of(
+        fn() {
+          let flt = app.log_filter.get()
+          let mut src : Array[GuiLogEntry] = []
+          for cur in app.instances.get() {
+            if cur.id == inst_id {
+              src = cur.logs
+              break
+            }
+          }
+          if flt == "ALL" {
+            src
+          } else {
+            let out : Array[GuiLogEntry] = []
+            for entry in src {
+              if entry.level == flt { out.push(entry) }
+            }
+            out
+          }
+        },
+        fn(row : view::View, entry : GuiLogEntry) {
+          row.row(true).gap(10.0).lines_up(view::Along::Start)
+          row.box(fn(ts : view::View) {
+            ts
+            .width(62.0)
+            .words(entry.ts, look=type_mono_xs(), one_line=true)
+            .ink(fn() { th.get().text_quaternary })
+            .rigid()
+          })
+          row.box(fn(lv : view::View) {
+            lv
+            .width(44.0)
+            .words(entry.level, look=type_mono_xs(), one_line=true)
+            .ink(fn() {
+              let t = th.get()
+              if entry.level == "ERROR" {
+                t.err
+              } else if entry.level == "WARN" {
+                t.warn
+              } else {
+                t.ok
+              }
+            })
+            .rigid()
+          })
+          row.box(fn(msg : view::View) {
+            msg
+            .fill()
+            .words(entry.msg, look=type_mono_xs(wrap=true))
+            .ink(fn() { th.get().text_primary })
+          })
+        },
+        at_once=true,
+      )
+    })
+  })
+}
+
+/// Compact styled single-line text input wrapper around `ui::field`.
+pub fn text_input_box(
+  parent : view::View,
+  th : signals::Signal[VmmTheme],
+  fld : ui::Field,
+  placeholder : String,
+  mono~ : Bool = false,
+  edited~ : (String) -> Unit = fn(_s : String) { () },
+) -> Unit {
+  parent.box(fn(box : view::View) {
+    box
+    .fill()
+    .height(30.0)
+    .padding((8.0, 5.0, 8.0, 5.0))
+    .radius(radius_md)
+    .ground(fn() { th.get().bg_panel })
+    .edge(fn() { (1.0, th.get().border_primary) })
+    .lines_up(view::Along::Middle)
+    .clips(true)
+    let _ = ui::field(
+      box,
+      fld,
+      placeholder=placeholder,
+      font_size=12.0,
+      line=18.0,
+      min_lines=1,
+      max_lines=1,
+      mono=mono,
+      edited=edited,
+      colors_by=fn() {
+        let t = th.get()
+        (t.text_primary, t.text_quaternary, t.brand_solid)
+      },
+      label=placeholder,
+    )
+  })
+}
+
+/// Unified Config tab: inline host directory mounts (Worker canonicalizes & allocates unique share IDs),
+/// desired vs bound port forwards, internet toggle (honest restart-to-apply), and basic specs.
+pub fn config_view(
+  parent : view::View,
+  app : VmmAppModel,
+  inst : GuiInstance,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  let th = app.theme
+  let inst_id = inst.id
+
+  ui::scroll_box(parent, fn(scroll : view::View) {
+    scroll.padding((space_xl, 20.0, space_xl, space_xl)).gap(22.0)
+
+    // 1. Host directory mounts (inline input bar + table, 0 modal confirmation)
+    scroll.box(fn(sec : view::View) {
+      sec.gap(10.0)
+      sec.box(fn(head : view::View) {
+        head.row(true).lines_up(view::Along::Middle)
+        head.box(fn(t : view::View) {
+          t.fill().words("本机目录挂载", look=type_sm(weight=600), one_line=true).ink(fn() { th.get().text_primary })
+        })
+      })
+
+      sec.box(fn(add_row : view::View) {
+        add_row.row(true).gap(space_sm).lines_up(view::Along::Middle)
+        text_input_box(add_row, th, app.mount_host_field, "本机目录路径，如 ~/work/docs", mono=true)
+        text_input_box(add_row, th, app.mount_guest_field, "实例内路径，如 /mnt/docs", mono=true)
+        button(add_row, th, fn() { "添加目录" }, kind=ButtonKind::Secondary, small=true, fn() {
+          let hp = trim_ws(app.mount_host_field.text())
+          let gp = trim_ws(app.mount_guest_field.text())
+          if hp.length() == 0 || gp.length() == 0 {
+            app.show_toast("请填写本机目录与实例内路径", is_error=true)
+            return
+          }
+          match app.find_instance(inst_id) {
+            Some(cur) => {
+              let next_mounts = cur.mounts.copy()
+              // Leave id blank so Worker allocates a globally unique share_id inside state lock
+              next_mounts.push(GuiMount::{ id: "", host_path: hp, guest_path: gp, read_only: false })
+              app.mount_host_field.set("")
+              app.mount_guest_field.set("")
+              let _ = worker.send(VmmCmd::SaveHostShares(inst_id, encode_mounts_json(next_mounts)))
+            }
+            None => ()
+          }
+        })
+      })
+
+      inner_card(sec, th, pad=0.0, gap=0.0, fn(card : view::View) {
+        card.box(fn(thdr : view::View) {
+          thdr.row(true).height(32.0).padding((space_md, 0.0, space_md, 0.0)).lines_up(view::Along::Middle)
+          thdr.box(fn(c1 : view::View) { c1.fill().words("本机目录", look=type_micro(), one_line=true).ink(fn() { th.get().text_quaternary }) })
+          thdr.box(fn(c2 : view::View) { c2.width(170.0).words("实例内路径", look=type_micro(), one_line=true).ink(fn() { th.get().text_quaternary }).rigid() })
+          thdr.box(fn(c3 : view::View) { c3.width(80.0).words("权限", look=type_micro(), one_line=true).ink(fn() { th.get().text_quaternary }).rigid() })
+          thdr.box(fn(c4 : view::View) { c4.width(64.0).words("", look=type_micro(), one_line=true).rigid() })
+        })
+
+        card.each_of(
+          fn() {
+            match app.find_instance(inst_id) {
+              Some(cur) => cur.mounts
+              None => []
+            }
+          },
+          fn(slot : view::View, m : GuiMount) {
+            let mid = m.id
+            let m_ro = m.read_only
+            h_divider(slot, th)
+            slot.box(fn(row : view::View) {
+              row.row(true).height(38.0).padding((space_md, 0.0, space_md, 0.0)).lines_up(view::Along::Middle)
+              row.box(fn(c1 : view::View) { c1.fill().words(m.host_path, look=type_mono_xs(), one_line=true).ink(fn() { th.get().text_primary }) })
+              row.box(fn(c2 : view::View) { c2.width(170.0).words(m.guest_path, look=type_mono_xs(), one_line=true).ink(fn() { th.get().text_secondary }).rigid() })
+              row.box(fn(c3 : view::View) {
+                c3.width(80.0).row(true).lines_up(view::Along::Middle).rigid()
+                pill_chip(c3, th, fn() { if m_ro { "只读" } else { "读写" } }, tone="neutral", mono=false, fn() {
+                  match app.find_instance(inst_id) {
+                    Some(cur) => {
+                      let next_mounts : Array[GuiMount] = []
+                      for item in cur.mounts {
+                        if item.id == mid {
+                          next_mounts.push(GuiMount::{ ..item, read_only: !item.read_only })
+                        } else {
+                          next_mounts.push(item)
+                        }
+                      }
+                      let _ = worker.send(VmmCmd::SaveHostShares(inst_id, encode_mounts_json(next_mounts)))
+                    }
+                    None => ()
+                  }
+                })
+              })
+              row.box(fn(c4 : view::View) {
+                c4.width(64.0).row(true).lines_up(view::Along::Middle).rigid()
+                button(c4, th, fn() { "移除" }, kind=ButtonKind::Ghost, small=true, fn() {
+                  match app.find_instance(inst_id) {
+                    Some(cur) => {
+                      let next_mounts : Array[GuiMount] = []
+                      for item in cur.mounts {
+                        if item.id != mid { next_mounts.push(item) }
+                      }
+                      let _ = worker.send(VmmCmd::SaveHostShares(inst_id, encode_mounts_json(next_mounts)))
+                    }
+                    None => ()
+                  }
+                })
+              })
+            })
+          },
+          at_once=true,
+        )
+      })
+    })
+
+    // 2. Port mappings (operates strictly on `desired_ports` so dynamic ports aren't frozen)
+    scroll.box(fn(sec : view::View) {
+      sec.gap(10.0)
+      sec.box(fn(head : view::View) {
+        head.row(true).gap(space_sm).lines_up(view::Along::Middle)
+        head.box(fn(t : view::View) {
+          t
+          .fill()
+          .words(
+            fn() {
+              if app.is_ports_uncertain(inst_id) {
+                "端口映射（待核对，请刷新或重新保存）"
+              } else {
+                "端口映射"
+              }
+            },
+            look=type_sm(weight=600),
+            one_line=true,
+          )
+          .ink(fn() { if app.is_ports_uncertain(inst_id) { th.get().warn } else { th.get().text_primary } })
+        })
+        button(head, th, fn() { "添加端口" }, kind=ButtonKind::Secondary, small=true, fn() {
+          app.port_host_field.set("8080")
+          app.port_guest_field.set("8080")
+          app.port_lan.set(false)
+          let _ = app.open_modal(ActiveModal::AddPort)
+        })
+      })
+
+      inner_card(sec, th, pad=0.0, gap=0.0, fn(card : view::View) {
+        card.box(fn(thdr : view::View) {
+          thdr.row(true).height(32.0).padding((space_md, 0.0, space_md, 0.0)).lines_up(view::Along::Middle)
+          thdr.box(fn(c1 : view::View) { c1.fill().words("本机地址", look=type_micro(), one_line=true).ink(fn() { th.get().text_quaternary }) })
+          thdr.box(fn(c2 : view::View) { c2.width(90.0).words("实例端口", look=type_micro(), one_line=true).ink(fn() { th.get().text_quaternary }).rigid() })
+          thdr.box(fn(c3 : view::View) { c3.width(70.0).words("协议", look=type_micro(), one_line=true).ink(fn() { th.get().text_quaternary }).rigid() })
+          thdr.box(fn(c4 : view::View) { c4.width(96.0).words("范围", look=type_micro(), one_line=true).ink(fn() { th.get().text_quaternary }).rigid() })
+          thdr.box(fn(c5 : view::View) { c5.width(120.0).words("", look=type_micro(), one_line=true).rigid() })
+        })
+
+        card.each_of(
+          fn() {
+            let out : Array[(Int, GuiPort)] = []
+            match app.find_instance(inst_id) {
+              Some(cur) => {
+                for i in 0..<cur.desired_ports.length() {
+                  out.push((i, cur.desired_ports[i]))
+                }
+              }
+              None => ()
+            }
+            out
+          },
+          fn(slot : view::View, pair : (Int, GuiPort)) {
+            let (pidx, p) = pair
+            let pid = p.id
+            h_divider(slot, th)
+            slot.box(fn(row : view::View) {
+              row.row(true).height(38.0).padding((space_md, 0.0, space_md, 0.0)).lines_up(view::Along::Middle)
+              row.box(fn(c1 : view::View) {
+                let host_txt = if p.host_port == 0 { "\{p.bind_host}:动态" } else { "\{p.bind_host}:\{p.host_port}" }
+                c1.fill().words(host_txt, look=type_mono_xs(), one_line=true).ink(fn() { th.get().text_primary })
+              })
+              row.box(fn(c2 : view::View) { c2.width(90.0).words("\{p.guest_port}", look=type_mono_xs(), one_line=true).ink(fn() { th.get().text_secondary }).rigid() })
+              row.box(fn(c3 : view::View) { c3.width(70.0).words(if p.is_http { "HTTP" } else { "TCP" }, look=type_xs(), one_line=true).ink(fn() { th.get().text_tertiary }).rigid() })
+              row.box(fn(c4 : view::View) {
+                c4
+                .width(96.0)
+                .words(if p.is_lan { "局域网可见" } else { "仅本机" }, look=type_xs(weight=500), one_line=true)
+                .ink(fn() { if p.is_lan { th.get().warn } else { th.get().text_tertiary } })
+                .rigid()
+              })
+              row.box(fn(c5 : view::View) {
+                c5.width(120.0).row(true).gap(space_xs).lines_up(view::Along::Middle).rigid()
+                button(
+                  c5,
+                  th,
+                  fn() { if p.is_http { "打开 ↗" } else { "复制" } },
+                  kind=ButtonKind::Ghost,
+                  small=true,
+                  disabled=fn() {
+                    if app.is_ports_uncertain(inst_id) {
+                      return true
+                    }
+                    match app.find_instance(inst_id) {
+                      Some(cur) => cur.find_bound_port_at(pidx, p).is_none()
+                      None => true
+                    }
+                  },
+                  fn() {
+                    if app.is_ports_uncertain(inst_id) {
+                      return
+                    }
+                    let bound = match app.find_instance(inst_id) {
+                      Some(cur) => cur.find_bound_port_at(pidx, p)
+                      None => None
+                    }
+                    match bound {
+                      None => ()
+                      Some(bp) => {
+                        if bp.is_http {
+                          let url = "http://localhost:\{bp.host_port}"
+                          let opened = ui::open_url(url)
+                          if opened {
+                            app.show_toast("已在浏览器中打开 \{url}")
+                          } else {
+                            ui::clipboard_set(url, label="端口地址")
+                            app.show_toast("已复制地址 \{url}")
+                          }
+                        } else {
+                          let addr = "\{bp.bind_host}:\{bp.host_port}"
+                          ui::clipboard_set(addr, label="端口地址")
+                          app.show_toast("已复制 \{addr}")
+                        }
+                      }
+                    }
+                  },
+                )
+                button(c5, th, fn() { "移除" }, kind=ButtonKind::Ghost, small=true, fn() {
+                  match app.find_instance(inst_id) {
+                    Some(cur) => {
+                      let next_ports : Array[GuiPort] = []
+                      for item in cur.desired_ports {
+                        if item.id != pid { next_ports.push(item) }
+                      }
+                      let _ = worker.send(VmmCmd::SavePortForwards(inst_id, encode_ports_json(next_ports), 0))
+                    }
+                    None => ()
+                  }
+                })
+              })
+            })
+          },
+          at_once=true,
+        )
+      })
+    })
+
+    // 3. Internet access toggle (honest persistence: restart required for running instances)
+    inner_card(scroll, th, pad=14.0, gap=space_xs, fn(card : view::View) {
+      card.row(true).lines_up(view::Along::Middle).gap(space_md)
+      card.box(fn(left : view::View) {
+        left.fill().gap(2.0)
+        left.box(fn(t : view::View) { t.words("允许访问外网", look=type_sm(weight=500), one_line=true).ink(fn() { th.get().text_primary }) })
+        left.box(fn(s : view::View) { s.words("关闭后仅保留本机与同网实例互通；运行中实例重启后生效。", look=type_xs(wrap=true)).ink(fn() { th.get().text_tertiary }) })
+      })
+      toggle_switch(
+        card,
+        th,
+        fn() {
+          match app.find_instance(inst_id) {
+            Some(cur) => cur.internet_access
+            None => false
+          }
+        },
+        "允许访问外网",
+        fn() {
+          match app.find_instance(inst_id) {
+            Some(cur) => { let _ = worker.send(VmmCmd::SetInternet(inst_id, !cur.internet_access)) }
+            None => ()
+          }
+        },
+      )
+    })
+
+    // 4. Basic Specs (reactive to current `inst`, separates saved config from runtime state)
+    scroll.box(fn(sec : view::View) {
+      sec.gap(space_sm)
+      sec.box(fn(t : view::View) { t.words("基础规格", look=type_sm(weight=600), one_line=true).ink(fn() { th.get().text_primary }) })
+      inner_card(sec, th, pad=14.0, gap=space_sm, fn(card : view::View) {
+        let kind_str = match inst.kind {
+          InstanceKind::Machine => "Linux 虚拟机"
+          InstanceKind::Container => match inst.project {
+            Some(p) => "容器（\{p}）"
+            None => "容器"
+          }
+        }
+        let spec_row = fn(k : String, val_fn : () -> String, is_mono : Bool) {
+          card.box(fn(line : view::View) {
+            line.row(true).lines_up(view::Along::Middle)
+            line.box(fn(kv : view::View) { kv.width(120.0).words(k, look=type_xs(), one_line=true).ink(fn() { th.get().text_tertiary }).rigid() })
+            line.box(fn(vv : view::View) {
+              vv
+              .fill()
+              .words(val_fn, look=if is_mono { type_mono_xs() } else { type_xs(weight=500) }, one_line=true)
+              .ink(fn() { th.get().text_primary })
+            })
+          })
+        }
+        spec_row("类型", fn() { kind_str }, false)
+        spec_row("基础镜像", fn() {
+          match app.find_instance(inst_id) {
+            Some(cur) => cur.image
+            None => inst.image
+          }
+        }, true)
+        spec_row("计算资源", fn() {
+          match app.find_instance(inst_id) {
+            Some(cur) => match (cur.cpu, cur.memory_gb) {
+              (Some(c), Some(m)) => "\{c} 核  \{m} GB 内存"
+              _ => "—"
+            }
+            None => "—"
+          }
+        }, false)
+        spec_row("当前运行态", fn() {
+          match app.find_instance(inst_id) {
+            Some(cur) => match cur.status {
+              InstanceStatus::Running | InstanceStatus::Paused => match cur.runtime_internet {
+                Some(rn) => {
+                  let live_net = if rn { "联网中" } else { "离线中" }
+                  "\{cur.uptime}（\{live_net}）"
+                }
+                None => "\{cur.uptime}（网络态未知）"
+              }
+              _ => cur.uptime
+            }
+            None => inst.uptime
+          }
+        }, false)
+        spec_row("已保存网络配置", fn() {
+          match app.find_instance(inst_id) {
+            Some(cur) => {
+              let cfg_txt = if cur.internet_access { "允许外网" } else { "仅离线" }
+              match cur.runtime_internet {
+                Some(rn) if rn != cur.internet_access => "\{cfg_txt}（重启后生效）"
+                _ => cfg_txt
+              }
+            }
+            None => "—"
+          }
+        }, false)
+      })
+    })
+  })
+}
+
+/// Images management view.
+pub fn images_view(parent : view::View, app : VmmAppModel) -> Unit {
+  let th = app.theme
+  parent.box(fn(wrap : view::View) {
+    wrap.fill().ground(fn() { th.get().bg_panel }).radius(radius_xl).edge(fn() { (1.0, th.get().border_primary) }).clips(true)
+    wrap.box(fn(hdr : view::View) {
+      hdr.row(true).height(header_height).padding((18.0, 0.0, 14.0, 0.0)).lines_up(view::Along::Middle).rigid()
+      hdr.box(fn(t : view::View) { t.fill().words("镜像", look=type_md(weight=600), one_line=true).ink(fn() { th.get().text_primary }) })
+    })
+    h_divider(wrap, th)
+    ui::scroll_box(wrap, fn(scroll : view::View) {
+      scroll.padding((18.0, 14.0, 18.0, 18.0)).gap(space_sm)
+      inner_card(scroll, th, pad=0.0, gap=0.0, fn(card : view::View) {
+        card.each_of(
+          fn() { app.images.get() },
+          fn(slot : view::View, img : GuiImage) {
+            slot.box(fn(row : view::View) {
+              row.row(true).height(38.0).padding((space_md, 0.0, space_md, 0.0)).lines_up(view::Along::Middle)
+              row.box(fn(c1 : view::View) { c1.fill().words(img.reference, look=type_mono_xs(), one_line=true).ink(fn() { th.get().text_primary }) })
+              row.box(fn(c2 : view::View) { c2.width(72.0).words(img.arch, look=type_xs(), one_line=true).ink(fn() { th.get().text_tertiary }).rigid() })
+              row.box(fn(c3 : view::View) { c3.width(80.0).words("\{img.size_mb} MB", look=type_xs(), one_line=true).ink(fn() { th.get().text_secondary }).rigid() })
+              row.box(fn(c4 : view::View) { c4.width(76.0).words(img.updated, look=type_xs(), one_line=true).ink(fn() { th.get().text_quaternary }).rigid() })
+            })
+            h_divider(slot, th)
+          },
+          at_once=true,
+        )
+      })
+    })
+  })
+}
+
+/// Volumes management view.
+pub fn volumes_view(parent : view::View, app : VmmAppModel) -> Unit {
+  let th = app.theme
+  parent.box(fn(wrap : view::View) {
+    wrap.fill().ground(fn() { th.get().bg_panel }).radius(radius_xl).edge(fn() { (1.0, th.get().border_primary) }).clips(true)
+    wrap.box(fn(hdr : view::View) {
+      hdr.row(true).height(header_height).padding((18.0, 0.0, 14.0, 0.0)).lines_up(view::Along::Middle).rigid()
+      hdr.box(fn(t : view::View) { t.fill().words("数据卷", look=type_md(weight=600), one_line=true).ink(fn() { th.get().text_primary }) })
+    })
+    h_divider(wrap, th)
+    ui::scroll_box(wrap, fn(scroll : view::View) {
+      scroll.padding((18.0, 14.0, 18.0, 18.0)).gap(space_sm)
+      inner_card(scroll, th, pad=0.0, gap=0.0, fn(card : view::View) {
+        card.each_of(
+          fn() { app.volumes.get() },
+          fn(slot : view::View, vol : GuiVolume) {
+            slot.box(fn(row : view::View) {
+              row.row(true).height(38.0).padding((space_md, 0.0, space_md, 0.0)).lines_up(view::Along::Middle)
+              row.box(fn(c1 : view::View) { c1.width(150.0).words(vol.id, look=type_mono_xs(), one_line=true).ink(fn() { th.get().text_primary }).rigid() })
+              row.box(fn(c2 : view::View) { c2.width(130.0).words(vol.instance_name, look=type_xs(), one_line=true).ink(fn() { th.get().text_secondary }).rigid() })
+              row.box(fn(c3 : view::View) { c3.fill().words(vol.mount_path, look=type_mono_xs(), one_line=true).ink(fn() { th.get().text_tertiary }) })
+              row.box(fn(c4 : view::View) {
+                let quota_txt = match vol.quota_bytes {
+                  Some(qb) => format_bytes_human(qb)
+                  None => "—"
+                }
+                let usage = match vol.used_gb {
+                  Some(u) => "\{format_one_decimal(u)} GB / \{quota_txt}"
+                  None => quota_txt
+                }
+                c4.width(120.0).words(usage, look=type_xs(), one_line=true).ink(fn() { th.get().text_secondary }).rigid()
+              })
+            })
+            h_divider(slot, th)
+          },
+          at_once=true,
+        )
+      })
+    })
+  })
+}
+
+/// Complete instance workbench panel (Header + 3-Tab bar + Terminal / Logs / Split / Config).
+pub fn workbench_view(
+  parent : view::View,
+  app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
+) -> Unit {
+  let th = app.theme
+  parent.box(fn(wb : view::View) {
+    wb
+    .fill()
+    .ground(fn() { th.get().bg_panel })
+    .radius(radius_xl)
+    .edge(fn() { (1.0, th.get().border_primary) })
+    .clips(true)
+
+    workbench_header(wb, app, worker)
+    h_divider(wb, th)
+    workbench_tabbar(wb, app, worker)
+    h_divider(wb, th)
+
+    // Body occupies remaining 90%+ viewport height, flush to bottom edge.
+    // `pick` tracks `(selected_id, boot_id, tab, split, term_gen)` so VM restarts (`boot_id`
+    // changes) and instance/tab switches always bind to the fresh `TerminalModel`.
+    wb.box(fn(body : view::View) {
+      body.fill().clips(true)
+      body.pick(
+        fn() {
+          let cur = app.current_instance()
+          let (id, bid) = match cur {
+            Some(i) => (i.id, i.boot_id)
+            None => ("", "")
+          }
+          let tab_k = match app.active_tab.get() {
+            WorkbenchTab::Terminal => "term"
+            WorkbenchTab::Logs => "logs"
+            WorkbenchTab::Config => "cfg"
+          }
+          let sp = if app.split_console.get() { "split" } else { "single" }
+          let tg = app.term_gen.get()
+          (id, bid, tab_k, sp, tg)
+        },
+        fn(slot : view::View, state : (String, String, String, String, Int)) {
+          slot.fill()
+          let (id, _bid, tab_k, sp, _tg) = state
+          let is_split = sp == "split"
+          let cur_opt = app.find_instance_peek(id)
+          match cur_opt {
+            None => {
+              slot.box(fn(empty : view::View) {
+                empty.fill().lies_along(view::Lies::Middle).lines_up(view::Along::Middle).gap(space_sm)
+                empty.box(fn(t : view::View) {
+                  t.words("暂无运行中的实例", look=type_md(weight=500), one_line=true).ink(fn() { th.get().text_secondary })
+                })
+                empty.box(fn(s : view::View) {
+                  s.words("点击左侧「+」创建虚拟机或容器，或点击「Compose」导入编排文件。", look=type_xs(wrap=true)).ink(fn() { th.get().text_tertiary })
+                })
+              })
+            }
+            Some(inst) => {
+              if tab_k == "cfg" {
+                config_view(slot, app, inst, worker)
+              } else if is_split {
+                slot.box(fn(split_row : view::View) {
+                  split_row.row(true).fill()
+                  match inst.kind {
+                    InstanceKind::Machine => {
+                      terminal_pane(split_row, app, inst, worker)
+                      v_divider(split_row, th)
+                      logs_pane(split_row, app, inst)
+                    }
+                    InstanceKind::Container => {
+                      logs_pane(split_row, app, inst)
+                      v_divider(split_row, th)
+                      terminal_pane(split_row, app, inst, worker)
+                    }
+                  }
+                })
+              } else if tab_k == "logs" {
+                logs_pane(slot, app, inst)
+              } else {
+                terminal_pane(slot, app, inst, worker)
+              }
+            }
+          }
+        },
+        at_once=true,
+      )
+    })
+  })
+}
