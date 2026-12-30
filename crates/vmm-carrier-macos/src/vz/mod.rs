@@ -1,7 +1,7 @@
 mod config;
 mod footprint;
 mod netlink;
-mod quic;
+mod transport;
 use crate::{
     bundle::Bundle,
     protocol::*,
@@ -58,7 +58,7 @@ pub struct VzHypervisor {
     boot: Option<String>,
     target: u64,
     shares: Arc<RwLock<Shares>>,
-    quic: Option<quic::CarrierQuicClient>,
+    transport: Option<transport::CarrierTransportClient>,
     /// The VM service processes of the current boot.
     vm_services: Vec<libc::pid_t>,
     last_error: Option<String>,
@@ -73,7 +73,7 @@ impl VzHypervisor {
             target: settings.memory,
             settings,
             shares: Arc::new(RwLock::new(Shares::new())),
-            quic: None,
+            transport: None,
             vm_services: Vec::new(),
             last_error: None,
         }
@@ -89,8 +89,8 @@ impl VzHypervisor {
         result.expect("synchronous dispatch completed")
     }
     fn release(&mut self) {
-        if let Some(quic) = self.quic.take() {
-            quic.close();
+        if let Some(transport) = self.transport.take() {
+            transport.close();
         }
         let _ = self.on_queue(|m, _| {
             m.vm.take();
@@ -187,7 +187,7 @@ impl CarrierHypervisor for VzHypervisor {
         let mut id = [0u8; 16];
         getrandom::getrandom(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
         let (host_sock, guest_fd) = netlink::socket_pair()?;
-        let quic = quic::CarrierQuicClient::new(host_sock, self.shares.clone())?;
+        let transport = transport::CarrierTransportClient::new(host_sock, self.shares.clone())?;
         let settings = &self.settings;
         let slot = &mut self.machine;
         let queue = &*self.queue;
@@ -214,13 +214,16 @@ impl CarrierHypervisor for VzHypervisor {
             Err(err) => Err(err),
         };
         if let Err(e) = started {
-            quic.close();
+            transport.close();
             self.release();
             self.last_error = Some(e.to_string());
             return Err(e);
         }
-        if let Err(e) = quic.wait_ready(std::time::Duration::from_secs(90)).await {
-            quic.close();
+        if let Err(e) = transport
+            .wait_ready(std::time::Duration::from_secs(90))
+            .await
+        {
+            transport.close();
             let _ = self.force_stop().await;
             self.last_error = Some(e.to_string());
             return Err(e);
@@ -245,12 +248,12 @@ impl CarrierHypervisor for VzHypervisor {
             }
             Ok(())
         }) {
-            quic.close();
+            transport.close();
             let _ = self.force_stop().await;
             self.last_error = Some(e.to_string());
             return Err(e);
         }
-        self.quic = Some(quic);
+        self.transport = Some(transport);
         self.boot = Some(hex::encode(id));
         self.target = min_target;
         self.last_error = None;
@@ -271,8 +274,8 @@ impl CarrierHypervisor for VzHypervisor {
             self.release();
             return Ok(());
         }
-        if let Some(quic) = self.quic.clone() {
-            let _ = quic.request_shutdown().await;
+        if let Some(transport) = self.transport.clone() {
+            let _ = transport.request_shutdown().await;
         }
         self.force_stop().await
     }
@@ -310,11 +313,11 @@ impl CarrierHypervisor for VzHypervisor {
         file.sync_all()
     }
     fn begin_open_vsock(&mut self, port: u32) -> io::Result<PendingVsock> {
-        let quic = self
-            .quic
+        let transport = self
+            .transport
             .clone()
             .ok_or_else(|| io::Error::other("carrier stopped"))?;
-        Ok(Box::pin(async move { quic.open_stream(port).await }))
+        Ok(Box::pin(async move { transport.open_stream(port).await }))
     }
 }
 impl Machine {

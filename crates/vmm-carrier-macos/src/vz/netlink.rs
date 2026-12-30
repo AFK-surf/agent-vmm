@@ -1,46 +1,49 @@
-//! Point-to-point L2 Ethernet + ARP + IPv4 + UDP framing over a `UnixDatagram`
-//! socketpair connected to `VZFileHandleNetworkDeviceAttachment`, exposing a
-//! `quinn::AsyncUdpSocket` so `agent-vmm-carrier` talks QUIC directly to
-//! `l4h-dom0d` on `169.254.77.2:8180`.
+//! Point-to-point L2 Ethernet + ARP + IPv4 + TCP stack (`smoltcp`) over a
+//! `UnixDatagram` socketpair connected to `VZFileHandleNetworkDeviceAttachment`,
+//! allowing `agent-vmm-carrier` to connect directly to `l4h-dom0d` on
+//! `169.254.77.2:8180` without QUIC/TLS.
 
-use quinn::{
-    AsyncUdpSocket, UdpPoller,
-    udp::{RecvMeta, Transmit},
+use smoltcp::{
+    iface::{Config, Interface, PollResult, SocketHandle, SocketSet},
+    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+    socket::tcp::{self, SocketBuffer, State},
+    time::{Duration as SmolDuration, Instant as SmolInstant},
+    wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr},
 };
 use std::{
-    fmt,
-    future::Future,
-    io::{self, IoSliceMut},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    collections::VecDeque,
+    future::{Future, poll_fn},
+    io,
+    net::Ipv4Addr,
     os::fd::{AsRawFd, OwnedFd},
     pin::Pin,
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU16, Ordering},
-    },
-    task::{Context, Poll},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
     net::UnixDatagram,
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
     time::{Instant, Sleep},
 };
 
 pub const HOST_MAC: [u8; 6] = [0x02, 0x56, 0x4d, 0x4d, 0x00, 0x01];
+#[cfg(test)]
 pub const GUEST_MAC: [u8; 6] = [0x02, 0x56, 0x4d, 0x4d, 0x00, 0x02];
 pub const GUEST_MAC_STR: &str = "02:56:4d:4d:00:02";
 
 pub const HOST_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 77, 1);
 pub const GUEST_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 77, 2);
-pub const HOST_UDP_PORT: u16 = 41800;
-pub const GUEST_QUIC_PORT: u16 = 8180;
+pub const GUEST_TCP_PORT: u16 = 8180;
 
-const ETH_LEN: usize = 14;
-const IPV4_LEN: usize = 20;
-const UDP_LEN: usize = 8;
-const ETH_TYPE_IPV4: u16 = 0x0800;
-const ETH_TYPE_ARP: u16 = 0x0806;
-const IP_PROTO_UDP: u8 = 17;
+const ETH_MTU: usize = 1514;
+const TCP_BUF_SIZE: usize = 256 * 1024;
+const RX_QUEUE_CAP: usize = 128;
+const TX_QUEUE_CAP: usize = 64;
+const ENOBUFS_BACKOFF: Duration = Duration::from_millis(1);
+const EPHEMERAL_START: u16 = 41800;
+const EPHEMERAL_END: u16 = 60000;
 
 /// Create a `UnixDatagram` pair sized for `VZFileHandleNetworkDeviceAttachment`
 /// (`SO_RCVBUF` = 4x `SO_SNDBUF`). Returns `(host_socket, guest_fd_for_vz)`.
@@ -67,353 +70,711 @@ pub(super) fn socket_pair() -> io::Result<(std::os::unix::net::UnixDatagram, Own
     Ok((host, guest.into()))
 }
 
-fn internet_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let (chunks, rem) = data.as_chunks::<2>();
-    for &c in chunks {
-        sum += u32::from(u16::from_be_bytes(c));
-    }
-    if let Some(&b) = rem.first() {
-        sum += u32::from(b) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
+struct DgramDevice {
+    rx_queue: VecDeque<Vec<u8>>,
+    tx_queue: VecDeque<Vec<u8>>,
 }
 
-fn udp_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp_packet: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let src_octets = src.octets();
-    let dst_octets = dst.octets();
-    for &pair in src_octets
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .chain(dst_octets.as_chunks::<2>().0.iter())
+impl DgramDevice {
+    fn new() -> Self {
+        Self {
+            rx_queue: VecDeque::with_capacity(RX_QUEUE_CAP),
+            tx_queue: VecDeque::with_capacity(TX_QUEUE_CAP),
+        }
+    }
+}
+
+struct DgramRxToken(Vec<u8>);
+
+impl RxToken for DgramRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
     {
-        sum += u32::from(u16::from_be_bytes(pair));
+        f(&self.0)
     }
-    sum += u32::from(IP_PROTO_UDP);
-    sum += udp_packet.len() as u32;
-    let (chunks, rem) = udp_packet.as_chunks::<2>();
-    for &c in chunks {
-        sum += u32::from(u16::from_be_bytes(c));
-    }
-    if let Some(&b) = rem.first() {
-        sum += u32::from(b) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    let res = !(sum as u16);
-    if res == 0 { 0xffff } else { res }
 }
 
-fn build_udp_frame(
-    dst_mac: [u8; 6],
-    ip_id: u16,
-    src_port: u16,
+struct DgramTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl TxToken for DgramTxToken<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let res = f(&mut buf);
+        self.0.push_back(buf);
+        res
+    }
+}
+
+impl Device for DgramDevice {
+    type RxToken<'a> = DgramRxToken;
+    type TxToken<'a> = DgramTxToken<'a>;
+
+    fn receive(
+        &mut self,
+        _timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if self.tx_queue.len() >= TX_QUEUE_CAP {
+            return None;
+        }
+        let frame = self.rx_queue.pop_front()?;
+        Some((DgramRxToken(frame), DgramTxToken(&mut self.tx_queue)))
+    }
+
+    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        if self.tx_queue.len() >= TX_QUEUE_CAP {
+            return None;
+        }
+        Some(DgramTxToken(&mut self.tx_queue))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = ETH_MTU;
+        caps
+    }
+}
+
+struct ConnectReq {
     dst_ip: Ipv4Addr,
     dst_port: u16,
-    payload: &[u8],
-) -> Vec<u8> {
-    let udp_len = (UDP_LEN + payload.len()) as u16;
-    let ip_len = (IPV4_LEN + UDP_LEN + payload.len()) as u16;
-    let mut frame = vec![0u8; ETH_LEN + IPV4_LEN + UDP_LEN + payload.len()];
-    // Ethernet header
-    frame[0..6].copy_from_slice(&dst_mac);
-    frame[6..12].copy_from_slice(&HOST_MAC);
-    frame[12..14].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
-    // IPv4 header
-    let ip = &mut frame[ETH_LEN..ETH_LEN + IPV4_LEN];
-    ip[0] = 0x45;
-    ip[2..4].copy_from_slice(&ip_len.to_be_bytes());
-    ip[4..6].copy_from_slice(&ip_id.to_be_bytes());
-    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
-    ip[8] = 64; // TTL
-    ip[9] = IP_PROTO_UDP;
-    ip[12..16].copy_from_slice(&HOST_IP.octets());
-    ip[16..20].copy_from_slice(&dst_ip.octets());
-    let csum = internet_checksum(ip);
-    ip[10..12].copy_from_slice(&csum.to_be_bytes());
-    // UDP header + payload
-    let udp = &mut frame[ETH_LEN + IPV4_LEN..];
-    udp[0..2].copy_from_slice(&src_port.to_be_bytes());
-    udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-    udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
-    udp[UDP_LEN..].copy_from_slice(payload);
-    let ucsum = udp_checksum(HOST_IP, dst_ip, udp);
-    udp[6..8].copy_from_slice(&ucsum.to_be_bytes());
-    frame
+    reply: oneshot::Sender<io::Result<DuplexStream>>,
 }
 
-fn build_arp_reply(target_mac: [u8; 6], target_ip: [u8; 4]) -> [u8; 42] {
-    let mut pkt = [0u8; 42];
-    pkt[0..6].copy_from_slice(&target_mac);
-    pkt[6..12].copy_from_slice(&HOST_MAC);
-    pkt[12..14].copy_from_slice(&ETH_TYPE_ARP.to_be_bytes());
-    // ARP payload (28 bytes)
-    pkt[14..16].copy_from_slice(&1u16.to_be_bytes()); // Ethernet
-    pkt[16..18].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes()); // IPv4
-    pkt[18] = 6; // hlen
-    pkt[19] = 4; // plen
-    pkt[20..22].copy_from_slice(&2u16.to_be_bytes()); // Reply
-    pkt[22..28].copy_from_slice(&HOST_MAC);
-    pkt[28..32].copy_from_slice(&HOST_IP.octets());
-    pkt[32..38].copy_from_slice(&target_mac);
-    pkt[38..42].copy_from_slice(&target_ip);
-    pkt
+struct ActiveConn {
+    handle: SocketHandle,
+    io: DuplexStream,
+    app_write_closed: bool,
+    peer_eof_sent: bool,
 }
 
-const ENOBUFS_BACKOFF: Duration = Duration::from_millis(1);
-
-pub(super) struct NetlinkSocket {
-    dgram: UnixDatagram,
-    guest_mac: RwLock<[u8; 6]>,
-    ip_id: AtomicU16,
-    backoff_until: Mutex<Option<Instant>>,
+#[derive(Clone)]
+pub(super) struct CarrierTcpStack {
+    connect_tx: mpsc::Sender<ConnectReq>,
+    stop_tx: watch::Sender<bool>,
+    _driver: std::sync::Arc<DriverGuard>,
 }
 
-impl NetlinkSocket {
-    pub(super) fn new(host_socket: std::os::unix::net::UnixDatagram) -> io::Result<Arc<Self>> {
+struct DriverGuard(JoinHandle<()>);
+
+impl Drop for DriverGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl CarrierTcpStack {
+    pub(super) fn new(host_socket: std::os::unix::net::UnixDatagram) -> io::Result<Self> {
+        Self::with_identity(host_socket, HOST_MAC, HOST_IP)
+    }
+
+    fn with_identity(
+        host_socket: std::os::unix::net::UnixDatagram,
+        mac: [u8; 6],
+        ip: Ipv4Addr,
+    ) -> io::Result<Self> {
         let dgram = UnixDatagram::from_std(host_socket)?;
-        Ok(Arc::new(Self {
-            dgram,
-            guest_mac: RwLock::new(GUEST_MAC),
-            ip_id: AtomicU16::new(1),
-            backoff_until: Mutex::new(None),
-        }))
-    }
-
-    fn note_enobufs(&self) {
-        if let Ok(mut until) = self.backoff_until.lock() {
-            *until = Some(Instant::now() + ENOBUFS_BACKOFF);
-        }
-    }
-
-    fn take_backoff_deadline(&self) -> Option<Instant> {
-        self.backoff_until.lock().ok().and_then(|mut g| g.take())
-    }
-}
-
-impl fmt::Debug for NetlinkSocket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NetlinkSocket").finish()
-    }
-}
-
-struct NetlinkPoller {
-    socket: Arc<NetlinkSocket>,
-    backoff: Option<Pin<Box<Sleep>>>,
-}
-
-impl fmt::Debug for NetlinkPoller {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NetlinkPoller").finish()
-    }
-}
-
-impl UdpPoller for NetlinkPoller {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(sleep) = self.backoff.as_mut() {
-            match sleep.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => self.backoff = None,
-            }
-        }
-        if let Some(deadline) = self.socket.take_backoff_deadline()
-            && deadline > Instant::now()
-        {
-            let mut sleep = Box::pin(tokio::time::sleep_until(deadline));
-            if sleep.as_mut().poll(cx).is_pending() {
-                self.backoff = Some(sleep);
-                return Poll::Pending;
-            }
-        }
-        self.socket.dgram.poll_send_ready(cx)
-    }
-}
-
-impl AsyncUdpSocket for NetlinkSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(NetlinkPoller {
-            socket: self,
-            backoff: None,
+        let (connect_tx, connect_rx) = mpsc::channel(4);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = tokio::spawn(run_stack(dgram, mac, ip, connect_rx, stop_rx));
+        Ok(Self {
+            connect_tx,
+            stop_tx,
+            _driver: std::sync::Arc::new(DriverGuard(handle)),
         })
     }
 
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let IpAddr::V4(dst_ip) = transmit.destination.ip() else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "carrier netlink supports IPv4 only",
-            ));
-        };
-        let dst_mac = self.guest_mac.read().map(|g| *g).unwrap_or(GUEST_MAC);
-        let id = self.ip_id.fetch_add(1, Ordering::Relaxed);
-        let frame = build_udp_frame(
-            dst_mac,
-            id,
-            HOST_UDP_PORT,
-            dst_ip,
-            transmit.destination.port(),
-            transmit.contents,
-        );
-        match self.dgram.try_send(&frame) {
-            Ok(_) => Ok(()),
-            // On macOS XNU, AF_UNIX SOCK_DGRAM returns ENOBUFS when the peer
-            // socket buffer is transiently full; surface WouldBlock with a
-            // short timer backoff so QUIC pauses sends cleanly instead of
-            // dropping packets or busy-looping on kqueue writability.
-            Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
-                self.note_enobufs();
-                Err(io::Error::from(io::ErrorKind::WouldBlock))
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    fn poll_recv(
+    pub(super) async fn connect(
         &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        if bufs.is_empty() || meta.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let mut raw = [0u8; 4096];
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+    ) -> io::Result<DuplexStream> {
+        let (reply, rx) = oneshot::channel();
+        self.connect_tx
+            .send(ConnectReq {
+                dst_ip,
+                dst_port,
+                reply,
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "carrier TCP stack stopped"))?;
+        rx.await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "carrier TCP stack stopped"))?
+    }
+
+    pub(super) fn close(&self) {
+        self.stop_tx.send_replace(true);
+    }
+}
+
+fn new_tcp_socket<'a>() -> tcp::Socket<'a> {
+    let mut sock = tcp::Socket::new(
+        SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+        SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+    );
+    sock.set_nagle_enabled(false);
+    sock.set_keep_alive(Some(SmolDuration::from_secs(15)));
+    sock.set_timeout(Some(SmolDuration::from_secs(60)));
+    sock
+}
+
+async fn run_stack(
+    dgram: UnixDatagram,
+    mac: [u8; 6],
+    ip: Ipv4Addr,
+    mut connect_rx: mpsc::Receiver<ConnectReq>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut device = DgramDevice::new();
+    let cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+    let mut iface = Interface::new(cfg, &mut device, SmolInstant::now());
+    iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip), 30));
+    });
+    let mut sockets = SocketSet::new(vec![]);
+    let mut next_port = EPHEMERAL_START;
+    let mut pending_connect: Option<(SocketHandle, oneshot::Sender<io::Result<DuplexStream>>)> =
+        None;
+    let mut active: Option<ActiveConn> = None;
+    let mut enobufs_backoff: Option<Pin<Box<Sleep>>> = None;
+    let mut smoltcp_timer = Box::pin(tokio::time::sleep(Duration::ZERO));
+    let mut raw_rx = [0u8; 4096];
+    let mut app_read_buf = [0u8; 16 * 1024];
+
+    let driver = poll_fn(|cx| {
         loop {
-            match self.dgram.poll_recv_ready(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {}
-            }
-            let n = match self.dgram.try_recv(&mut raw) {
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Poll::Ready(Err(e)),
-            };
-            if n < ETH_LEN {
-                continue;
-            }
-            let eth_type = u16::from_be_bytes([raw[12], raw[13]]);
-            if eth_type == ETH_TYPE_ARP && n >= 42 {
-                let op = u16::from_be_bytes([raw[20], raw[21]]);
-                if op == 1 && raw[38..42] == HOST_IP.octets() {
-                    let mut sender_mac = [0u8; 6];
-                    sender_mac.copy_from_slice(&raw[22..28]);
-                    if let Ok(mut guard) = self.guest_mac.write() {
-                        *guard = sender_mac;
+            let mut progress = false;
+
+            // 1. Accept new outbound connect requests.
+            if let Poll::Ready(req_opt) = connect_rx.poll_recv(cx) {
+                match req_opt {
+                    None => return Poll::Ready(()),
+                    Some(req) => {
+                        if let Some((old_h, old_reply)) = pending_connect.take() {
+                            sockets.get_mut::<tcp::Socket>(old_h).abort();
+                            sockets.remove(old_h);
+                            let _ = old_reply.send(Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "superseded by new carrier TCP connect",
+                            )));
+                        }
+                        if let Some(old_conn) = active.take() {
+                            sockets.get_mut::<tcp::Socket>(old_conn.handle).abort();
+                            sockets.remove(old_conn.handle);
+                        }
+                        let local_port = next_port;
+                        next_port = if next_port >= EPHEMERAL_END {
+                            EPHEMERAL_START
+                        } else {
+                            next_port + 1
+                        };
+                        let mut sock = new_tcp_socket();
+                        match sock.connect(iface.context(), (req.dst_ip, req.dst_port), local_port)
+                        {
+                            Ok(()) => {
+                                let handle = sockets.add(sock);
+                                pending_connect = Some((handle, req.reply));
+                                progress = true;
+                            }
+                            Err(e) => {
+                                let _ = req.reply.send(Err(io::Error::other(format!(
+                                    "carrier TCP connect: {e:?}"
+                                ))));
+                            }
+                        }
                     }
-                    let mut sender_ip = [0u8; 4];
-                    sender_ip.copy_from_slice(&raw[28..32]);
-                    let reply = build_arp_reply(sender_mac, sender_ip);
-                    let _ = self.dgram.try_send(&reply);
                 }
+            }
+
+            // 2. Drain incoming Ethernet frames from UnixDatagram.
+            while device.rx_queue.len() < RX_QUEUE_CAP {
+                match dgram.try_recv(&mut raw_rx) {
+                    Ok(n) if n > 0 => {
+                        device.rx_queue.push_back(raw_rx[..n].to_vec());
+                        progress = true;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        match dgram.poll_recv_ready(cx) {
+                            Poll::Ready(Ok(())) => continue,
+                            Poll::Pending => break,
+                            Poll::Ready(Err(_)) => return Poll::Ready(()),
+                        }
+                    }
+                    Err(_) => return Poll::Ready(()),
+                }
+            }
+
+            // 3. Advance smoltcp state machine.
+            let now = SmolInstant::now();
+            if iface.poll(now, &mut device, &mut sockets) == PollResult::SocketStateChanged {
+                progress = true;
+            }
+
+            // 4. Flush outgoing Ethernet frames with ENOBUFS backoff.
+            if let Some(sleep) = enobufs_backoff.as_mut()
+                && sleep.as_mut().poll(cx).is_ready()
+            {
+                enobufs_backoff = None;
+                progress = true;
+            }
+            if enobufs_backoff.is_none() {
+                while let Some(frame) = device.tx_queue.front() {
+                    match dgram.try_send(frame) {
+                        Ok(_) => {
+                            device.tx_queue.pop_front();
+                            progress = true;
+                        }
+                        // On macOS XNU, AF_UNIX SOCK_DGRAM returns ENOBUFS when the
+                        // peer socket buffer is transiently full; back off briefly
+                        // instead of dropping frames or busy-looping.
+                        Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                            let mut sleep = Box::pin(tokio::time::sleep(ENOBUFS_BACKOFF));
+                            let _ = sleep.as_mut().poll(cx);
+                            enobufs_backoff = Some(sleep);
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            match dgram.poll_send_ready(cx) {
+                                Poll::Ready(Ok(())) => continue,
+                                Poll::Pending => break,
+                                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                            }
+                        }
+                        Err(_) => return Poll::Ready(()),
+                    }
+                }
+            }
+
+            // 5. Check pending TCP handshake.
+            if let Some((handle, reply)) = pending_connect.take() {
+                if reply.is_closed() {
+                    sockets.get_mut::<tcp::Socket>(handle).abort();
+                    sockets.remove(handle);
+                    progress = true;
+                } else {
+                    match sockets.get::<tcp::Socket>(handle).state() {
+                        State::Established => {
+                            let (app_io, driver_io) = tokio::io::duplex(TCP_BUF_SIZE);
+                            if reply.send(Ok(app_io)).is_ok() {
+                                active = Some(ActiveConn {
+                                    handle,
+                                    io: driver_io,
+                                    app_write_closed: false,
+                                    peer_eof_sent: false,
+                                });
+                            } else {
+                                sockets.get_mut::<tcp::Socket>(handle).abort();
+                                sockets.remove(handle);
+                            }
+                            progress = true;
+                        }
+                        State::Closed => {
+                            let _ = reply.send(Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                "dom0 TCP connection refused",
+                            )));
+                            sockets.remove(handle);
+                            progress = true;
+                        }
+                        _ => {
+                            pending_connect = Some((handle, reply));
+                        }
+                    }
+                }
+            }
+
+            // 6. Pump bytes between active smoltcp TCP socket and DuplexStream.
+            if let Some(mut conn) = active.take() {
+                let mut remove_conn = false;
+                {
+                    let sock = sockets.get_mut::<tcp::Socket>(conn.handle);
+
+                    // App -> TCP
+                    if !conn.app_write_closed && sock.can_send() {
+                        let space = sock.send_capacity().saturating_sub(sock.send_queue());
+                        let max_read = space.min(app_read_buf.len());
+                        if max_read > 0 {
+                            let mut rb = ReadBuf::new(&mut app_read_buf[..max_read]);
+                            match Pin::new(&mut conn.io).poll_read(cx, &mut rb) {
+                                Poll::Ready(Ok(())) => {
+                                    let filled = rb.filled();
+                                    if filled.is_empty() {
+                                        conn.app_write_closed = true;
+                                        sock.close();
+                                        progress = true;
+                                    } else if sock.send_slice(filled).is_ok() {
+                                        progress = true;
+                                    }
+                                }
+                                Poll::Ready(Err(_)) => {
+                                    conn.app_write_closed = true;
+                                    sock.abort();
+                                    progress = true;
+                                }
+                                Poll::Pending => {}
+                            }
+                        }
+                    }
+
+                    // TCP -> App (zero-copy backpressure via poll_write)
+                    if sock.can_recv() {
+                        let mut app_broken = false;
+                        let wrote = sock
+                            .recv(|data| match Pin::new(&mut conn.io).poll_write(cx, data) {
+                                Poll::Ready(Ok(n)) => (n, n),
+                                Poll::Ready(Err(_)) => {
+                                    app_broken = true;
+                                    (0, 0)
+                                }
+                                Poll::Pending => (0, 0),
+                            })
+                            .unwrap_or(0);
+                        if wrote > 0 {
+                            progress = true;
+                        }
+                        if app_broken {
+                            sock.abort();
+                            remove_conn = true;
+                            progress = true;
+                        }
+                    }
+
+                    // Remote FIN -> App shutdown
+                    if !remove_conn
+                        && !sock.may_recv()
+                        && !sock.can_recv()
+                        && !conn.peer_eof_sent
+                        && Pin::new(&mut conn.io).poll_shutdown(cx).is_ready()
+                    {
+                        conn.peer_eof_sent = true;
+                        progress = true;
+                    }
+
+                    if matches!(sock.state(), State::Closed | State::TimeWait) {
+                        remove_conn = true;
+                    }
+                }
+
+                if remove_conn {
+                    sockets.get_mut::<tcp::Socket>(conn.handle).abort();
+                    sockets.remove(conn.handle);
+                    progress = true;
+                } else {
+                    active = Some(conn);
+                }
+            }
+
+            if progress {
                 continue;
             }
-            if eth_type != ETH_TYPE_IPV4 || n < ETH_LEN + IPV4_LEN {
-                continue;
+
+            // 7. Schedule smoltcp retransmit/keepalive timer.
+            let now = SmolInstant::now();
+            match iface.poll_delay(now, &sockets) {
+                Some(delay) if delay == SmolDuration::ZERO => continue,
+                Some(delay) => {
+                    let deadline = Instant::now() + Duration::from_micros(delay.total_micros());
+                    smoltcp_timer.as_mut().reset(deadline);
+                    if smoltcp_timer.as_mut().poll(cx).is_ready() {
+                        continue;
+                    }
+                }
+                None => {}
             }
-            let ihl = ((raw[ETH_LEN] & 0x0f) as usize) * 4;
-            if ihl < IPV4_LEN || n < ETH_LEN + ihl + UDP_LEN {
-                continue;
-            }
-            if raw[ETH_LEN + 9] != IP_PROTO_UDP {
-                continue;
-            }
-            let dst_ip = Ipv4Addr::new(
-                raw[ETH_LEN + 16],
-                raw[ETH_LEN + 17],
-                raw[ETH_LEN + 18],
-                raw[ETH_LEN + 19],
-            );
-            if dst_ip != HOST_IP {
-                continue;
-            }
-            let src_ip = Ipv4Addr::new(
-                raw[ETH_LEN + 12],
-                raw[ETH_LEN + 13],
-                raw[ETH_LEN + 14],
-                raw[ETH_LEN + 15],
-            );
-            let udp_off = ETH_LEN + ihl;
-            let src_port = u16::from_be_bytes([raw[udp_off], raw[udp_off + 1]]);
-            let dst_port = u16::from_be_bytes([raw[udp_off + 2], raw[udp_off + 3]]);
-            let udp_len = u16::from_be_bytes([raw[udp_off + 4], raw[udp_off + 5]]) as usize;
-            if dst_port != HOST_UDP_PORT || udp_len < UDP_LEN || udp_off + udp_len > n {
-                continue;
-            }
-            if let Ok(mut guard) = self.guest_mac.write() {
-                guard.copy_from_slice(&raw[6..12]);
-            }
-            let payload = &raw[udp_off + UDP_LEN..udp_off + udp_len];
-            let copy_len = payload.len().min(bufs[0].len());
-            bufs[0][..copy_len].copy_from_slice(&payload[..copy_len]);
-            meta[0] = RecvMeta {
-                addr: SocketAddr::V4(SocketAddrV4::new(src_ip, src_port)),
-                len: copy_len,
-                stride: copy_len,
-                ecn: None,
-                dst_ip: Some(IpAddr::V4(HOST_IP)),
-            };
-            return Poll::Ready(Ok(1));
+
+            return Poll::Pending;
         }
+    });
+
+    tokio::select! {
+        _ = driver => {}
+        _ = async {
+            while !*stop_rx.borrow_and_update() {
+                if stop_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {}
+    }
+}
+
+/// Test helper: a minimal smoltcp TCP listener over the peer end of a
+/// `UnixDatagram` pair, simulating `l4h-dom0d`'s kernel TCP stack on
+/// `169.254.77.2:8180` in unit tests without Virtualization.framework.
+#[cfg(test)]
+pub(super) struct TestPeerTcpListener {
+    accept_rx: mpsc::Receiver<DuplexStream>,
+    stop_tx: watch::Sender<bool>,
+    _driver: DriverGuard,
+}
+
+#[cfg(test)]
+impl TestPeerTcpListener {
+    pub(super) fn start(
+        guest_socket: std::os::unix::net::UnixDatagram,
+        listen_port: u16,
+    ) -> io::Result<Self> {
+        guest_socket.set_nonblocking(true)?;
+        let dgram = UnixDatagram::from_std(guest_socket)?;
+        let (accept_tx, accept_rx) = mpsc::channel(8);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = tokio::spawn(run_peer_listener(dgram, listen_port, accept_tx, stop_rx));
+        Ok(Self {
+            accept_rx,
+            stop_tx,
+            _driver: DriverGuard(handle),
+        })
     }
 
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(SocketAddr::V4(SocketAddrV4::new(HOST_IP, HOST_UDP_PORT)))
+    pub(super) async fn accept(&mut self) -> Option<DuplexStream> {
+        self.accept_rx.recv().await
     }
 
-    fn may_fragment(&self) -> bool {
-        false
+    pub(super) fn stop(&self) {
+        self.stop_tx.send_replace(true);
+    }
+}
+
+#[cfg(test)]
+async fn run_peer_listener(
+    dgram: UnixDatagram,
+    listen_port: u16,
+    accept_tx: mpsc::Sender<DuplexStream>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut device = DgramDevice::new();
+    let cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(GUEST_MAC)));
+    let mut iface = Interface::new(cfg, &mut device, SmolInstant::now());
+    iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(GUEST_IP), 30));
+    });
+    let mut sockets = SocketSet::new(vec![]);
+    let mut listener_handle: Option<SocketHandle> = None;
+    let mut conns: Vec<ActiveConn> = Vec::new();
+    let mut raw_rx = [0u8; 4096];
+    let mut app_read_buf = [0u8; 16 * 1024];
+    let mut smoltcp_timer = Box::pin(tokio::time::sleep(Duration::ZERO));
+
+    let driver = poll_fn(|cx| {
+        loop {
+            let mut progress = false;
+
+            if listener_handle.is_none() {
+                let mut s = new_tcp_socket();
+                s.listen(listen_port).expect("listen port");
+                listener_handle = Some(sockets.add(s));
+                progress = true;
+            }
+
+            while device.rx_queue.len() < RX_QUEUE_CAP {
+                match dgram.try_recv(&mut raw_rx) {
+                    Ok(n) if n > 0 => {
+                        device.rx_queue.push_back(raw_rx[..n].to_vec());
+                        progress = true;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        match dgram.poll_recv_ready(cx) {
+                            Poll::Ready(Ok(())) => continue,
+                            Poll::Pending => break,
+                            Poll::Ready(Err(_)) => return Poll::Ready(()),
+                        }
+                    }
+                    Err(_) => return Poll::Ready(()),
+                }
+            }
+
+            let now = SmolInstant::now();
+            if iface.poll(now, &mut device, &mut sockets) == PollResult::SocketStateChanged {
+                progress = true;
+            }
+
+            while let Some(frame) = device.tx_queue.front() {
+                match dgram.try_send(frame) {
+                    Ok(_) => {
+                        device.tx_queue.pop_front();
+                        progress = true;
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.raw_os_error() == Some(libc::ENOBUFS) =>
+                    {
+                        match dgram.poll_send_ready(cx) {
+                            Poll::Ready(Ok(())) => continue,
+                            Poll::Pending => break,
+                            Poll::Ready(Err(_)) => return Poll::Ready(()),
+                        }
+                    }
+                    Err(_) => return Poll::Ready(()),
+                }
+            }
+
+            if let Some(lh) = listener_handle
+                && sockets.get::<tcp::Socket>(lh).state() == State::Established
+            {
+                let (app_io, driver_io) = tokio::io::duplex(TCP_BUF_SIZE);
+                if accept_tx.try_send(app_io).is_ok() {
+                    conns.push(ActiveConn {
+                        handle: lh,
+                        io: driver_io,
+                        app_write_closed: false,
+                        peer_eof_sent: false,
+                    });
+                    listener_handle = None;
+                    progress = true;
+                }
+            }
+
+            let mut i = 0;
+            while i < conns.len() {
+                let mut remove = false;
+                {
+                    let conn = &mut conns[i];
+                    let sock = sockets.get_mut::<tcp::Socket>(conn.handle);
+                    if !conn.app_write_closed && sock.can_send() {
+                        let space = sock.send_capacity().saturating_sub(sock.send_queue());
+                        let max_read = space.min(app_read_buf.len());
+                        if max_read > 0 {
+                            let mut rb = ReadBuf::new(&mut app_read_buf[..max_read]);
+                            match Pin::new(&mut conn.io).poll_read(cx, &mut rb) {
+                                Poll::Ready(Ok(())) => {
+                                    let filled = rb.filled();
+                                    if filled.is_empty() {
+                                        conn.app_write_closed = true;
+                                        sock.close();
+                                        progress = true;
+                                    } else if sock.send_slice(filled).is_ok() {
+                                        progress = true;
+                                    }
+                                }
+                                Poll::Ready(Err(_)) => {
+                                    conn.app_write_closed = true;
+                                    sock.abort();
+                                    progress = true;
+                                }
+                                Poll::Pending => {}
+                            }
+                        }
+                    }
+                    if sock.can_recv() {
+                        let mut broken = false;
+                        let wrote = sock
+                            .recv(|data| match Pin::new(&mut conn.io).poll_write(cx, data) {
+                                Poll::Ready(Ok(n)) => (n, n),
+                                Poll::Ready(Err(_)) => {
+                                    broken = true;
+                                    (0, 0)
+                                }
+                                Poll::Pending => (0, 0),
+                            })
+                            .unwrap_or(0);
+                        if wrote > 0 {
+                            progress = true;
+                        }
+                        if broken {
+                            sock.abort();
+                            remove = true;
+                            progress = true;
+                        }
+                    }
+                    if !remove
+                        && !sock.may_recv()
+                        && !sock.can_recv()
+                        && !conn.peer_eof_sent
+                        && Pin::new(&mut conn.io).poll_shutdown(cx).is_ready()
+                    {
+                        conn.peer_eof_sent = true;
+                        progress = true;
+                    }
+                    if matches!(sock.state(), State::Closed | State::TimeWait) {
+                        remove = true;
+                    }
+                }
+                if remove {
+                    let conn = conns.swap_remove(i);
+                    sockets.get_mut::<tcp::Socket>(conn.handle).abort();
+                    sockets.remove(conn.handle);
+                    progress = true;
+                } else {
+                    i += 1;
+                }
+            }
+
+            if progress {
+                continue;
+            }
+
+            let now = SmolInstant::now();
+            match iface.poll_delay(now, &sockets) {
+                Some(delay) if delay == SmolDuration::ZERO => continue,
+                Some(delay) => {
+                    let deadline = Instant::now() + Duration::from_micros(delay.total_micros());
+                    smoltcp_timer.as_mut().reset(deadline);
+                    if smoltcp_timer.as_mut().poll(cx).is_ready() {
+                        continue;
+                    }
+                }
+                None => {}
+            }
+
+            return Poll::Pending;
+        }
+    });
+
+    tokio::select! {
+        _ = driver => {}
+        _ = async {
+            while !*stop_rx.borrow_and_update() {
+                if stop_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn udp_and_arp_framing_roundtrip() {
-        let frame = build_udp_frame(
-            GUEST_MAC,
-            42,
-            HOST_UDP_PORT,
-            GUEST_IP,
-            GUEST_QUIC_PORT,
-            b"hello",
-        );
-        assert_eq!(frame.len(), ETH_LEN + IPV4_LEN + UDP_LEN + 5);
-        assert_eq!(&frame[0..6], &GUEST_MAC);
-        assert_eq!(&frame[6..12], &HOST_MAC);
-        assert_eq!(u16::from_be_bytes([frame[12], frame[13]]), ETH_TYPE_IPV4);
-        assert_eq!(internet_checksum(&frame[ETH_LEN..ETH_LEN + IPV4_LEN]), 0);
-        assert_eq!(&frame[ETH_LEN + IPV4_LEN + UDP_LEN..], b"hello");
-
-        let arp = build_arp_reply(GUEST_MAC, GUEST_IP.octets());
-        assert_eq!(u16::from_be_bytes([arp[12], arp[13]]), ETH_TYPE_ARP);
-        assert_eq!(u16::from_be_bytes([arp[20], arp[21]]), 2);
-        assert_eq!(&arp[22..28], &HOST_MAC);
-        assert_eq!(&arp[28..32], &HOST_IP.octets());
-    }
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn enobufs_backoff_pends_and_wakes_poller() {
-        use std::future::poll_fn;
-        let (host, _guest) = socket_pair().unwrap();
-        let sock = NetlinkSocket::new(host).unwrap();
-        sock.note_enobufs();
-        let mut poller = sock.clone().create_io_poller();
-        let started = Instant::now();
-        poll_fn(|cx| poller.as_mut().poll_writable(cx))
-            .await
-            .unwrap();
-        assert!(
-            started.elapsed() >= Duration::from_micros(500),
-            "poller returned before ENOBUFS backoff elapsed"
-        );
+    async fn l2_tcp_roundtrip_and_reconnect_over_unix_datagram() {
+        let (host, guest_fd) = socket_pair().unwrap();
+        let guest: std::os::unix::net::UnixDatagram = guest_fd.into();
+        let mut peer = TestPeerTcpListener::start(guest, GUEST_TCP_PORT).unwrap();
+        let stack = CarrierTcpStack::new(host).unwrap();
+
+        for round in 0..2 {
+            let (client_res, server_opt) =
+                tokio::join!(stack.connect(GUEST_IP, GUEST_TCP_PORT), peer.accept());
+            let mut client = client_res.unwrap();
+            let mut server = server_opt.unwrap();
+
+            let msg = format!("l2-tcp-round-{round}");
+            client.write_all(msg.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; msg.len()];
+            server.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, msg.as_bytes());
+
+            let reply = format!("ack-{round}");
+            server.write_all(reply.as_bytes()).await.unwrap();
+            server.shutdown().await.unwrap();
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, reply.as_bytes());
+
+            client.shutdown().await.unwrap();
+            drop(client);
+            drop(server);
+        }
+
+        stack.close();
+        peer.stop();
     }
 }

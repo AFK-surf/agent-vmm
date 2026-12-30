@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
-mod linux;
+mod carrier;
 #[cfg(target_os = "linux")]
-mod quic;
+mod linux;
 #[cfg(target_os = "linux")]
 mod relay;
 #[cfg(target_os = "linux")]

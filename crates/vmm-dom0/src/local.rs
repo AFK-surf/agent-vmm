@@ -48,8 +48,8 @@ pub struct Dom0Config {
     #[serde(default)]
     host_shares: BTreeMap<String, PathBuf>,
     pub socket: Option<PathBuf>,
-    #[serde(default)]
-    pub carrier_quic_listen: Option<SocketAddr>,
+    #[serde(default, alias = "carrier_quic_listen")]
+    pub carrier_listen: Option<SocketAddr>,
     pub tls: Option<TlsConfig>,
 }
 #[derive(Deserialize)]

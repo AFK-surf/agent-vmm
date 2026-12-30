@@ -46,18 +46,18 @@ pub async fn run() -> Result<()> {
     };
     let mut config = Dom0Config::read(Path::new(&path))?;
     let socket = config.socket.take();
-    if socket.is_none() && config.carrier_quic_listen.is_none() {
-        return Err("configure a Unix or carrier QUIC control listener".into());
+    if socket.is_none() && config.carrier_listen.is_none() {
+        return Err("configure a Unix or carrier control listener".into());
     }
-    let quic = config
-        .carrier_quic_listen
-        .map(crate::quic::Server::bind)
-        .transpose()?;
+    let carrier = match config.carrier_listen {
+        Some(addr) => Some(crate::carrier::Server::bind(addr).await?),
+        None => None,
+    };
     let tls_config = config.tls.take();
     let mut handle = config.open(init).await?;
     let backend = handle.backend.clone();
-    if let Some(q) = &quic {
-        backend.set_remote_share_dialer(q.dialer());
+    if let Some(c) = &carrier {
+        backend.set_remote_share_dialer(c.dialer());
     }
     let tls = match tls_config {
         Some(t) => Some((TcpListener::bind(t.listen).await?, acceptor(&t)?)),
@@ -84,8 +84,8 @@ pub async fn run() -> Result<()> {
             }
         }
     };
-    let quic_server = async {
-        match quic {
+    let carrier_server = async {
+        match carrier {
             Some(server) => server.serve(backend.clone()).await,
             None => std::future::pending().await,
         }
@@ -93,7 +93,7 @@ pub async fn run() -> Result<()> {
     tokio::select! {
         result = handle.wait() => result,
         result = control_server => result,
-        result = quic_server => result,
+        result = carrier_server => result,
     }
 }
 
