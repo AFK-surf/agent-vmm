@@ -65,31 +65,39 @@ async fn inspect_keeps_retiring_and_unauthenticated_vms_visible() -> Result<()> 
 
     let (dir, pool, ctl) = setup()?;
     let backend = open(&pool, &ctl, options(dir.path()))?;
-    for (slot, (name, retiring)) in [("unreachable", false), ("retiring", true)]
+    let mut mismatched = None;
+    for (slot, name) in ["unreachable", "retiring", "mismatched", "helper"]
         .into_iter()
         .enumerate()
     {
         let def = support::definition("scope", name, AccessMode::ReadWrite);
+        let identity = BootIdentity {
+            sandbox: def.key.clone(),
+            instance_id: name.into(),
+            boot_token_hash: [1; 32],
+        };
         backend.catalog().save(&SavedBoot {
-            identity: BootIdentity {
-                sandbox: def.key.clone(),
-                instance_id: name.into(),
-                boot_token_hash: [1; 32],
-            },
+            identity: identity.clone(),
             name: name.into(),
             slot: slot as u32,
-            vm: None,
+            vm: (name == "mismatched").then(|| VMIncarnation {
+                boot: identity,
+                slot_ip: Ipv4Addr::LOCALHOST,
+                l4h_vm_id: "stale".into(),
+                started_at: 0,
+            }),
             scope: support::scope("scope"),
             definition: def,
             encrypted_token: vec![],
             disks: vec![],
             writers: vec![],
-            retiring,
+            retiring: name == "retiring",
             retired: false,
-            helper: false,
+            helper: name == "helper",
             share_ports: Default::default(),
         })?;
-        ctl.lock()
+        let id = ctl
+            .lock()
             .unwrap()
             .create_vm(&VmSpec {
                 name,
@@ -100,6 +108,9 @@ async fn inspect_keeps_retiring_and_unauthenticated_vms_visible() -> Result<()> 
                 volumes: &[],
             })
             .unwrap();
+        if name == "mismatched" {
+            mismatched = Some(id.to_string());
+        }
     }
     let before = backend.inventory()?.len();
     let report = backend.inspect_live_vms().await?;
@@ -115,6 +126,12 @@ async fn inspect_keeps_retiring_and_unauthenticated_vms_visible() -> Result<()> 
                     .is_some_and(|boot| boot.instance_id == name)
         }));
     }
+    assert_eq!(report.len(), before - 1);
+    assert!(report.iter().any(|vm| {
+        Some(&vm.l4h_vm_id) == mismatched.as_ref()
+            && vm.boot.is_none()
+            && vm.state == InspectionState::Unverified
+    }));
     assert_eq!(backend.inventory()?.len(), before);
     Ok(())
 }

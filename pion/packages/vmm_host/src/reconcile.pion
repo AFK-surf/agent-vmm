@@ -22,18 +22,24 @@ pub fn reconcile_after_restart(w : World, host : Host, endpoint : Endpoint) -> R
   if saved == "" {
     let _ = query(host.db, "UPDATE pool SET endpoint=? WHERE id=1", [binding])?
   }
-  let (retired, blocked) = resume_retirements(w, host, endpoint, inventory)?
+  let progress = RetirementProgress::{ attempted_destroy: false }
+  let (retired, blocked) = resume_retirements(w, host, endpoint, inventory, progress)?
+  let inventory = if progress.attempted_destroy || retired > 0 { list_live(w, endpoint)? } else { inventory }
   let report = record_inventory(host, inventory, retired, blocked)?
   host.reconciled = true
   Ok(report)
 }
 
-fn resume_retirements(w : World, host : Host, endpoint : Endpoint, inventory : Array[LiveVm]) -> Result[(Int, Array[(String, String)]), String] {
+struct RetirementProgress {
+  mut attempted_destroy : Bool
+}
+
+fn resume_retirements(w : World, host : Host, endpoint : Endpoint, inventory : Array[LiveVm], progress : RetirementProgress) -> Result[(Int, Array[(String, String)]), String] {
   let rows = query(host.db, "SELECT id FROM registrations WHERE phase='retiring' ORDER BY id")?
   let blocked : Array[(String, String)] = []
   let mut retired = 0
   for row in rows {
-    match resume_retirement(w, host, endpoint, inventory, row[0]) {
+    match resume_retirement(w, host, endpoint, inventory, row[0], progress) {
       Ok(_) => retired = retired + 1
       Err(error) => blocked.push((row[0], error))
     }
@@ -41,22 +47,23 @@ fn resume_retirements(w : World, host : Host, endpoint : Endpoint, inventory : A
   Ok((retired, blocked))
 }
 
-fn resume_retirement(w : World, host : Host, endpoint : Endpoint, inventory : Array[LiveVm], id : String) -> Result[Unit, String] {
+fn resume_retirement(w : World, host : Host, endpoint : Endpoint, inventory : Array[LiveVm], id : String, progress : RetirementProgress) -> Result[Unit, String] {
   let db = host.db
   let scopes : Map[String, Bool] = Map::new()
   for row in query(db, "SELECT id FROM scopes WHERE registration=?", [id])? { scopes.set(row[0], true) }
-  let boots = query(db, "SELECT b.identity FROM boots b JOIN scopes s ON s.id=b.scope WHERE s.registration=?", [id])?
-  let identities : Map[String, Bool] = Map::new()
-  for row in boots { identities.set(row[0], true) }
+  let boots = query(db, "SELECT b.identity,COALESCE(o.vm_id,'') FROM boots b JOIN scopes s ON s.id=b.scope LEFT JOIN observations o USING(scope,sandbox) WHERE s.registration=?", [id])?
+  let identities : Map[String, String] = Map::new()
   let prior_ids : Map[String, Bool] = Map::new()
-  for row in query(db, "SELECT o.vm_id FROM observations o JOIN scopes s ON s.id=o.scope WHERE s.registration=? AND o.vm_id IS NOT NULL", [id])? {
-    prior_ids.set(row[0], true)
+  for row in boots {
+    identities.set(row[0], row[1])
+    if row[1] != "" { prior_ids.set(row[1], true) }
   }
   for vm in inventory {
     match vm.boot {
       Some(boot) if scopes.get(boot.scope_id).unwrap_or(false) => {
-        if vm.state == "unverified" || !identities.get(encode_boot(boot)).unwrap_or(false) {
-          return Err("Unverified VM in retiring registration")
+        match identities.get(encode_boot(boot)) {
+          Some(prior) if prior == "" || prior == vm.vm_id => ()
+          _ => return Err("Unverified VM in retiring registration")
         }
       }
       None if prior_ids.get(vm.vm_id).unwrap_or(false) => return Err("Unidentified VM in retiring registration")
@@ -64,7 +71,11 @@ fn resume_retirement(w : World, host : Host, endpoint : Endpoint, inventory : Ar
     }
   }
   // Dom0 can have unfinished disk cleanup after the VM disappears.
-  for row in boots { destroy(w, endpoint, parse_boot(json::parse(row[0])?)?)? }
+  for row in boots {
+    let boot = parse_boot(json::parse(row[0])?)?
+    progress.attempted_destroy = true
+    destroy(w, endpoint, boot)?
+  }
   if boots.length() > 0 {
     for vm in list_live(w, endpoint)? {
       match vm.boot {

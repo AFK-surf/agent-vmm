@@ -405,19 +405,23 @@ impl LocalDom0Backend {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         let mut out = Vec::with_capacity(vms.len());
         for vm in &vms {
+            let saved = boots.iter().find(|b| b.name == vm.name);
+            if saved.is_some_and(|b| b.helper) {
+                continue;
+            }
             let mut status = InspectedVm {
                 boot: None,
                 l4h_vm_id: vm.id.to_string(),
                 state: InspectionState::Unverified,
                 quiesced: false,
             };
-            if let Some(saved) = boots.iter().find(|b| b.name == vm.name && !b.helper) {
+            if let Some(saved) = saved
+                && matches!(self.present(saved, &vms), Ok(Some(found)) if found.id == vm.id)
+            {
                 status.boot = Some(saved.identity.clone());
                 if saved.retiring || saved.retired {
                     status.state = InspectionState::Retiring;
-                } else if vm.state == VmState::Running
-                    && matches!(self.present(saved, &vms), Ok(Some(_)))
-                {
+                } else if vm.state == VmState::Running {
                     let now = tokio::time::Instant::now();
                     if now < deadline {
                         let attempt = async {

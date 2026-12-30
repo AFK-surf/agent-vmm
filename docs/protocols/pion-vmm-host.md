@@ -22,7 +22,7 @@ The Host holds `vmm.lock` until close or process exit. The six SQLite tables sto
 
 Use a unique request ID per authorized mutation. The mutation and result commit together. After a lost response, retry with the same ID and payload. A replay returns the original result even if the registration changes phase. The caller authorizes requests and controls VM launch.
 
-Retirement commits the `retiring` state before sending a dom0 request. The Host retries cleanup of the recorded boots and verifies their absence before it commits a `retired` tombstone. The tombstone rejects registration ID reuse. An unexpected or unverified boot in an owned scope blocks its retirement. Other registrations continue. The caller serializes boot recording, external launches, and reconciliation.
+Retirement commits the `retiring` state before sending a dom0 request. The Host retries cleanup of the recorded boots and verifies their absence before it commits a `retired` tombstone. The tombstone rejects registration ID reuse. A boot identity or VM ID conflict blocks retirement of that registration. A matching dom0 catalog entry permits explicit retirement when Guest health fails. Other registrations continue. The caller serializes boot recording, external launches, and reconciliation.
 
 ## Connect to dom0
 
@@ -67,4 +67,4 @@ python3 pion/tests/host_test.py ./vmm-cli -v
 
 The integration tests use SQLite and Unix sockets with framed carrier and dom0 fixtures. Live hypervisor validation requires an independent VM test environment.
 
-The Linux CI job runs these checks when `AGENT_VMM_PION_TOOLCHAIN` points to a Pion installation on its runner. The runner also needs the SQLite development library.
+The Linux CI job uses a pinned public Pion toolchain and installs the SQLite development library. A runner can select an existing Pion installation with `AGENT_VMM_PION_TOOLCHAIN`.
