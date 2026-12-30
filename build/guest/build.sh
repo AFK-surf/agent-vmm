@@ -21,6 +21,12 @@ fi
 if [ -n "${AGENT_VMM_BUILDX_BUILDER:-}" ]; then
   set -- "$@" --builder "$AGENT_VMM_BUILDX_BUILDER"
 fi
+if [ -n "${AGENT_VMM_BUILDX_CACHE_FROM:-}" ]; then
+  set -- "$@" --cache-from "$AGENT_VMM_BUILDX_CACHE_FROM"
+fi
+if [ -n "${AGENT_VMM_BUILDX_CACHE_TO:-}" ]; then
+  set -- "$@" --cache-to "$AGENT_VMM_BUILDX_CACHE_TO"
+fi
 "$@" "$repository"
 rm -f "$output/mcp-appliance.digest" "$output/mcp-appliance/manifest.pb"
 if [ -d "$output/mcp-appliance" ]; then
