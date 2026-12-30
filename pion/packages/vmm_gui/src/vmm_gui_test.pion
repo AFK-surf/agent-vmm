@@ -5,6 +5,7 @@ import "json"
 import "os"
 import "terminal"
 import "ui"
+import "updater"
 import "view"
 import "vmm_dev"
 
@@ -773,6 +774,41 @@ test "vmm_gui: VT resize preserves split CSI sequences, uncertain ports survive 
     None => debug_assert(false, "emit handle must be captured")
   }
 
+  worker.close()
+  t.dispose()
+}
+
+test "vmm_gui: updater defaults fail closed and Preferences updater UI checks cleanly" {
+  let cfg = default_update_config()
+  debug_assert(cfg.feed_url == "https://cue-release.afk.surf/agent-vmm/nightly/latest-macos-arm64.json", "default feed URL points to cue-release")
+  debug_assert(cfg.kind == "agent-vmm-macos-arm64", "domain-separated kind matches agent-vmm-macos-arm64")
+  debug_assert(cfg.channel == "nightly", "default channel is nightly")
+  debug_assert(cfg.pinned_pubkeys.length() == 0, "dev build has no pinned pubkey and fails closed")
+  debug_assert(update_feed_url("https://cue-release.afk.surf/agent-vmm/", "stable") == "https://cue-release.afk.surf/agent-vmm/stable/latest-macos-arm64.json", "trims trailing slash")
+
+  let app = VmmAppModel::demo(dark=false)
+  let upd_worker : ui::Worker[updater::UpdateCommand, updater::UpdateEvent] = ui::Worker::inline(fn(cmd : updater::UpdateCommand, emit : (updater::UpdateEvent) -> Unit) {
+    emit(updater::answer_update_command(cmd, fn(_url : String) -> Result[String, String] { Err("offline test") }))
+  })
+  let ctrl = updater::UpdateController::new(upd_worker, cfg)
+  app.updater = Some(ctrl)
+  app.active_modal.set(ActiveModal::Preferences)
+
+  let worker = ui::Worker::inline(handle_cmd_test)
+  let t = ui::Tester::tree(
+    fn(root : view::View) { vmm_gui_root(root, app, worker) },
+    w=1200.0,
+    h=760.0,
+    theme=vmm_ui_theme_light,
+  )
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label="检查更新")
+  t.frame(ms=16.0)
+  match ctrl.state() {
+    updater::UpdateState::Failed(why) => debug_assert(why.contains("signing keys"), "empty pubkey fails closed: \{why}")
+    _ => debug_assert(false, "expected Failed state when no pinned pubkeys are configured")
+  }
+  upd_worker.close()
   worker.close()
   t.dispose()
 }

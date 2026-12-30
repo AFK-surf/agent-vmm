@@ -1,0 +1,42 @@
+// Update feed configuration and version badge helpers built on `build_info.pion`.
+
+import "updater"
+
+/// Construct the signed `cue-release` feed URL for macOS arm64.
+pub fn update_feed_url(base_url : String, channel : String) -> String {
+  let clean = if base_url.ends_with("/") {
+    base_url.slice(0, base_url.length() - 1)
+  } else {
+    base_url
+  }
+  "\{clean}/\{channel}/latest-macos-arm64.json"
+}
+
+/// Build the `UpdateConfig` from stamped release metadata.
+/// Empty keys fail closed inside `updater::UpdateController`.
+pub fn default_update_config() -> updater::UpdateConfig {
+  let keys : Array[String] = []
+  if UPDATER_ED25519_PUBLIC_KEY.length() > 0 {
+    keys.push(UPDATER_ED25519_PUBLIC_KEY)
+  }
+  if UPDATER_ED25519_NEXT_PUBLIC_KEY.length() > 0 {
+    keys.push(UPDATER_ED25519_NEXT_PUBLIC_KEY)
+  }
+  updater::UpdateConfig::{
+    feed_url: update_feed_url(UPDATE_BASE_URL, BUILD_CHANNEL),
+    current_build: BUILD_NUMBER.to_int(),
+    pinned_pubkeys: keys.to_imm(),
+    kind: "agent-vmm-macos-arm64",
+    channel: BUILD_CHANNEL,
+    current_os: "macos",
+  }
+}
+
+/// Human-readable version badge for Preferences (e.g. `v0.1.30000042 (#30000042) · nightly`).
+pub fn build_version_badge() -> String {
+  if BUILD_NUMBER > 0L {
+    "v\{BUILD_VERSION} (#\{BUILD_NUMBER}) · \{BUILD_CHANNEL}"
+  } else {
+    "v\{BUILD_VERSION} · \{BUILD_CHANNEL}"
+  }
+}

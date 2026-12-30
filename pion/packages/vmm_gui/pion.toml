@@ -10,3 +10,4 @@ text = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c
 view = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/view" }
 ui = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/ui" }
 terminal = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/terminal" }
+updater = { git = "https://github.com/AFK-surf/invar.git", rev = "d745a162375d4764c5c1a615e5ebe12c585f9b52", subdir = "packages/updater" }

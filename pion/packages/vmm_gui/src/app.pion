@@ -170,6 +170,21 @@ pub fn bind_worker_events(app : VmmAppModel, worker : ui::Worker[VmmCmd, VmmEven
       VmmEvent::ModalClose(kind, req_seq) => {
         app.close_modal_if(kind, req_seq)
       }
+      VmmEvent::ReadyForUpdateRestart => {
+        match app.updater {
+          Some(ctrl) => {
+            if !ctrl.restart() {
+              app.update_restarting.set(false)
+              app.show_toast("暂无就绪的更新可安装", is_error=true)
+            }
+          }
+          None => app.update_restarting.set(false)
+        }
+      }
+      VmmEvent::UpdateRestartBlocked(msg) => {
+        app.update_restarting.set(false)
+        app.show_toast(msg, is_error=true)
+      }
     }
   })
 }

@@ -1,0 +1,266 @@
+// Bundle-aware discovery and on-demand lifecycle for the bundled `agent-vmm-carrier` helper
+// inside the single self-contained `Agent VMM.app` macOS application bundle.
+
+import "fs"
+import "os"
+import "proc"
+
+extern "C" fn vmm_dev_chmod_private(path : Ptr) -> Int
+extern "C" fn vmm_dev_sigterm_pid(pid : Int) -> Int
+
+pub let DEFAULT_MANAGED_CARRIER_CPUS : String = "4"
+pub let DEFAULT_MANAGED_CARRIER_MEMORY_BYTES : String = "4294967296"
+
+fn path_parent_dir(path : String) -> String {
+  let b = path.to_bytes()
+  let mut end = b.length()
+  while end > 1 && b[end - 1] == 47.to_byte() {
+    end = end - 1
+  }
+  let mut i = end - 1
+  while i >= 0 {
+    if b[i] == 47.to_byte() {
+      if i == 0 { return "/" }
+      return str_slice(path, 0, i)
+    }
+    i = i - 1
+  }
+  ""
+}
+
+fn cstr_chmod_private(path : String) -> Int {
+  let b = path.to_bytes()
+  let n = b.length()
+  let buf = unsafe { ptr_alloc((n + 1).to_int64()) }
+  if n > 0 {
+    unsafe { bytes_copy_to_ptr(b, 0, buf, n) }
+  }
+  let nul = Bytes::new(1)
+  nul[0] = 0.to_byte()
+  unsafe { bytes_copy_to_ptr(nul, 0, ptr_offset(buf, n.to_int64()), 1) }
+  let rc = unsafe { vmm_dev_chmod_private(buf) }
+  unsafe { ptr_free(buf) }
+  rc
+}
+
+fn existing_file(w : World, path : String) -> Bool {
+  match fs::stat(w, path) {
+    Ok(meta) => meta.kind is fs::FileKind::File
+    Err(_) => false
+  }
+}
+
+/// Locate the `.app/Contents` directory enclosing `exe_path`, walking up at most 6 levels.
+/// Works for both `Agent VMM.app/Contents/MacOS/agent-vmm-gui` and
+/// `Agent VMM.app/Contents/Resources/bin/vmm` (after symlink canonicalization).
+pub fn find_app_contents_dir(exe_path : String) -> Option[String] {
+  let mut cur = path_parent_dir(exe_path)
+  let mut depth = 0
+  while cur != "" && cur != "/" && depth < 6 {
+    if cur.ends_with(".app/Contents") {
+      return Some(cur)
+    }
+    cur = path_parent_dir(cur)
+    depth = depth + 1
+  }
+  None
+}
+
+/// Discover `(carrier_bin, guest_bundle_dir)` from explicit env overrides or the enclosing
+/// `Agent VMM.app/Contents` bundle of `exe_path`.
+pub fn discover_bundled_carrier_from_exe(w : World, exe_path : String) -> Option[(String, String)] {
+  match (env_lookup(w, "VMM_CARRIER_BIN"), env_lookup(w, "VMM_GUEST_BUNDLE")) {
+    (Some(bin), Some(guest)) if bin != "" && guest != "" => {
+      if existing_file(w, bin) && existing_file(w, guest + "/manifest.json") {
+        return Some((bin, guest))
+      }
+    }
+    _ => ()
+  }
+  if exe_path == "" {
+    return None
+  }
+  let resolved = match fs::canonicalize_existing(w, exe_path) {
+    Ok(p) => p
+    Err(_) => exe_path
+  }
+  let contents = match find_app_contents_dir(resolved) {
+    Some(c) => c
+    None => return None
+  }
+  let carrier_bin = contents + "/Helpers/agent-vmm-carrier"
+  let guest_dir = contents + "/Resources/Guest"
+  if existing_file(w, carrier_bin) && existing_file(w, guest_dir + "/manifest.json") {
+    Some((carrier_bin, guest_dir))
+  } else {
+    None
+  }
+}
+
+/// Discover `(carrier_bin, guest_bundle_dir)` for the currently running executable.
+pub fn discover_bundled_carrier(w : World) -> Option[(String, String)] {
+  let exe = match os::current_exe(w) {
+    Ok(p) => p
+    Err(_) => ""
+  }
+  discover_bundled_carrier_from_exe(w, exe)
+}
+
+/// Build the argv used to spawn the bundled `agent-vmm-carrier` with restrained default quotas.
+pub fn managed_carrier_argv(
+  carrier_bin : String,
+  guest_dir : String,
+  instance_dir : String,
+  sock_path : String,
+  cpus : String,
+  memory_bytes : String,
+) -> Array[String] {
+  [
+    carrier_bin,
+    "--bundle", guest_dir,
+    "--instance", instance_dir,
+    "--socket", sock_path,
+    "--serial-log", instance_dir + "/serial.log",
+    "--cpus", cpus,
+    "--memory-bytes", memory_bytes,
+  ]
+}
+
+fn ensure_private_dir(w : World, dir : String) -> Result[Unit, String] {
+  if dir == "" || dir == "/" {
+    return Err("Invalid carrier directory path")
+  }
+  let _ = io(fs::create_dir_all(w, dir))?
+  let _ = cstr_chmod_private(dir)
+  Ok(())
+}
+
+/// Ensure the carrier behind `(lock_path, sock_path)` is alive. If it is not running and a
+/// bundled `agent-vmm-carrier` + `Guest` directory is available, serialize startup via
+/// `with_state_lock`, spawn it on demand with restrained default quotas (4 vCPU / 4 GiB unless
+/// overridden via env), and wait for readiness.
+pub fn ensure_carrier_running(w : World, lock_path : String, sock_path : String) -> Result[Unit, String] {
+  match carrier_alive(w, lock_path) {
+    Ok(_) => return Ok(())
+    Err(initial_err) => {
+      // Do not hijack an explicitly configured external carrier socket.
+      match env_lookup(w, "VMM_CARRIER_SOCK") {
+        Some(v) if v != "" => return Err(initial_err)
+        _ => ()
+      }
+      let (carrier_bin, guest_dir) = match discover_bundled_carrier(w) {
+        Some(pair) => pair
+        None => return Err(initial_err)
+      }
+      if lock_path == "" {
+        return Err(initial_err)
+      }
+      let instance_dir = path_parent_dir(lock_path)
+      let sock_dir = path_parent_dir(sock_path)
+      ensure_private_dir(w, instance_dir)?
+      if sock_dir != "" && sock_dir != instance_dir {
+        ensure_private_dir(w, sock_dir)?
+      }
+      let cpus = match env_lookup(w, "VMM_CARRIER_CPUS") {
+        Some(v) if v != "" => v
+        _ => DEFAULT_MANAGED_CARRIER_CPUS
+      }
+      let mem = match env_lookup(w, "VMM_CARRIER_MEMORY_BYTES") {
+        Some(v) if v != "" => v
+        _ => DEFAULT_MANAGED_CARRIER_MEMORY_BYTES
+      }
+      with_state_lock(w, instance_dir, fn() {
+        // Re-check inside lock so concurrent GUI/CLI callers never double-spawn or clobber carrier.pid.
+        if carrier_alive(w, lock_path).is_ok() {
+          return Ok(())
+        }
+        let args = managed_carrier_argv(carrier_bin, guest_dir, instance_dir, sock_path, cpus, mem)
+        let options = proc::SpawnOptions::{
+          ..proc::spawn_options(),
+          stdin: proc::Stdio::Null,
+          stdout: proc::Stdio::Null,
+          stderr: proc::Stdio::Null,
+        }
+        let pid = io(proc::spawn_detached(w, args, options))?
+        let pid_file = instance_dir + "/carrier.pid"
+        let _ = fs::write_file(w, pid_file, (pid.to_string() + "\n").to_bytes())
+
+        let deadline = proc::monotonic_ms(w) + 5000L
+        while proc::monotonic_ms(w) < deadline {
+          if carrier_alive(w, lock_path).is_ok() {
+            match fs::lstat(w, sock_path) {
+              Ok(_) => return Ok(())
+              Err(_) => ()
+            }
+          }
+          if os::terminated_signal(w) != 0 {
+            return Err("Interrupted while waiting for agent-vmm-carrier")
+          }
+          let _ = os::wait_terminated(w, 50)
+        }
+        Err("Timed out waiting for bundled agent-vmm-carrier to start")
+      })
+    }
+  }
+}
+
+fn parse_positive_pid(raw : String) -> Option[Int] {
+  let b = raw.to_bytes()
+  let mut i = 0
+  while i < b.length() && (b[i] == 32.to_byte() || b[i] == 9.to_byte() || b[i] == 10.to_byte() || b[i] == 13.to_byte()) {
+    i = i + 1
+  }
+  let mut acc = 0L
+  let mut digits = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    if c >= 48 && c <= 57 {
+      acc = acc * 10L + (c - 48).to_int64()
+      if acc > 2147483647L { return None }
+      digits = digits + 1
+      i = i + 1
+    } else if c == 32 || c == 9 || c == 10 || c == 13 {
+      break
+    } else {
+      return None
+    }
+  }
+  if digits == 0 || acc <= 1L { None } else { Some(acc.to_int()) }
+}
+
+/// Gracefully stop a managed `agent-vmm-carrier` process (if running and holding `carrier.lock`)
+/// before replacing `Agent VMM.app` during an in-app update. Returns `true` when `carrier.lock`
+/// is free (either already stopped or cleanly terminated within `timeout_ms`).
+pub fn stop_managed_carrier(w : World, endpoint : Endpoint, timeout_ms~ : Int64 = 5000L) -> Bool {
+  let lock_path = match endpoint {
+    Endpoint::Carrier(lock, _) => lock
+    Endpoint::Linux(_) => return true
+  }
+  if lock_path == "" || carrier_alive(w, lock_path).is_err() {
+    return true
+  }
+  let instance_dir = path_parent_dir(lock_path)
+  let pid_file = instance_dir + "/carrier.pid"
+  let pid = match fs::read_file(w, pid_file) {
+    Ok(bytes) => match parse_positive_pid(bytes.to_string()) {
+      Some(p) => p
+      None => return false
+    }
+    Err(_) => return false
+  }
+  let _ = unsafe { vmm_dev_sigterm_pid(pid) }
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  while proc::monotonic_ms(w) < deadline {
+    if carrier_alive(w, lock_path).is_err() {
+      let _ = fs::remove_file(w, pid_file)
+      return true
+    }
+    let _ = os::wait_terminated(w, 50)
+  }
+  if carrier_alive(w, lock_path).is_err() {
+    let _ = fs::remove_file(w, pid_file)
+    true
+  } else {
+    false
+  }
+}

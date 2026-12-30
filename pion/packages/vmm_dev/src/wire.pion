@@ -150,7 +150,7 @@ fn spawn_fd_watchdog(w : World, fd : Int, timeout_ms : Int64, done_flag : Atomic
 
 fn open_dom0_fd(w : World, endpoint : Endpoint, handshake_ms : Int64) -> Result[Int, String] {
   let path = match endpoint {
-    Endpoint::Carrier(lock, sock) => { carrier_alive(w, lock)?; sock }
+    Endpoint::Carrier(lock, sock) => { ensure_carrier_running(w, lock, sock)?; sock }
     Endpoint::Linux(sock) => sock
   }
   let connect_ms = if handshake_ms > 0L && handshake_ms < 5000L { handshake_ms.to_int() } else { 5000 }
@@ -414,7 +414,7 @@ fn carrier_alive(w : World, lock_path : String) -> Result[Unit, String] {
 
 fn open_dom0_conn(w : World, endpoint : Endpoint) -> Result[dial::LocalConn, String] {
   let path = match endpoint {
-    Endpoint::Carrier(lock, sock) => { carrier_alive(w, lock)?; sock }
+    Endpoint::Carrier(lock, sock) => { ensure_carrier_running(w, lock, sock)?; sock }
     Endpoint::Linux(sock) => sock
   }
   let conn = io(dial::local_connect_timeout(w, path, 5000))?
@@ -745,7 +745,7 @@ pub fn set_port_forwards(w : World, endpoint : Endpoint, boot : BootIdentity, fo
   ])
   match endpoint {
     Endpoint::Carrier(lock, sock) => {
-      carrier_alive(w, lock)?
+      ensure_carrier_running(w, lock, sock)?
       let conn = io(dial::local_connect_timeout(w, sock, 5000))?
       let res = carrier_port_forwards_on(w, conn, "[1," + json::stringify(payload) + "]")
       dial::local_close(w, conn)
@@ -822,7 +822,7 @@ pub fn set_host_shares(w : World, endpoint : Endpoint, shares : Array[(String, S
   ])
   match endpoint {
     Endpoint::Carrier(lock, sock) => {
-      carrier_alive(w, lock)?
+      ensure_carrier_running(w, lock, sock)?
       let conn = io(dial::local_connect_timeout(w, sock, 5000))?
       let res = carrier_host_shares_on(w, conn, "[1," + json::stringify(payload) + "]")
       dial::local_close(w, conn)

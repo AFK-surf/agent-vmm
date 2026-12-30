@@ -3,11 +3,13 @@ set -eu
 
 repo=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 version=${AGENT_VMM_VERSION:-0.1.0-dev}
+build_number=${AGENT_VMM_BUILD_NUMBER:-1}
 release_id=${AGENT_VMM_RELEASE_ID:-$version}
 output=${OUTPUT_DIRECTORY:-"$repo/dist"}
 guest=${AGENT_VMM_GUEST_BUNDLE:?set AGENT_VMM_GUEST_BUNDLE to the Guest bundle directory}
+updater_helper=${AGENT_VMM_UPDATER_HELPER:-}
+skip_dmg=${AGENT_VMM_SKIP_DMG:-0}
 identity=${CODE_SIGN_IDENTITY:-}
-profile=${AGENT_VMM_PROVISIONING_PROFILE:-}
 notary_profile=${NOTARYTOOL_PROFILE:-}
 asc_key_path=${ASC_KEY_PATH:-}
 asc_key_id=${ASC_KEY_ID:-}
@@ -16,6 +18,12 @@ asc_issuer_id=${ASC_ISSUER_ID:-}
 case "$version" in
 	''|latest|*[!A-Za-z0-9._+-]*)
 		echo "AGENT_VMM_VERSION must be a stable non-latest version string" >&2
+		exit 1
+		;;
+esac
+case "$build_number" in
+	''|*[!0-9]*|0)
+		echo "AGENT_VMM_BUILD_NUMBER must be a positive integer" >&2
 		exit 1
 		;;
 esac
@@ -43,6 +51,9 @@ test -f "$PION_RT_LIB"
 mkdir -p "$output"
 output=$(CDPATH= cd -- "$output" && pwd)
 guest=$(CDPATH= cd -- "$guest" && pwd)
+for artifact in Image initramfs.xz rootfs.squashfs manifest.json THIRD_PARTY_NOTICES; do
+	test -s "$guest/$artifact"
+done
 
 pkg_name="agent-vmm-${version}-darwin-arm64"
 work=$(mktemp -d "$output/.release-stage.XXXXXX")
@@ -50,58 +61,76 @@ work=$(CDPATH= cd -- "$work" && pwd)
 trap 'rm -rf "$work"' EXIT
 
 stage="$work/$pkg_name"
-mkdir -p "$stage/bin" "$stage/host"
+gui_app="$stage/Agent VMM.app"
+gui_macos="$gui_app/Contents/MacOS"
+gui_helpers="$gui_app/Contents/Helpers"
+gui_resources="$gui_app/Contents/Resources"
+gui_bin="$gui_macos/agent-vmm-gui"
+carrier_bin="$gui_helpers/agent-vmm-carrier"
+updater_bin="$gui_helpers/agent-vmm-updater"
+vmm_bin="$gui_resources/bin/vmm"
 
-echo "==> Assembling Agent VMM Host.app ($release_id)..."
-AGENT_VMM_PACKAGE_PHASE=assemble \
-AGENT_VMM_RELEASE_ID="$release_id" \
-AGENT_VMM_GUEST_BUNDLE="$guest" \
-OUTPUT_DIRECTORY="$stage" \
-	sh "$repo/build/host/package.sh"
+mkdir -p "$gui_macos" "$gui_helpers" "$gui_resources/bin" "$gui_resources/Guest"
 
-host_app="$stage/Agent VMM Host.app"
-host_bin="$host_app/Contents/MacOS/agent-vmm-host"
-host_helpers="$host_app/Contents/Helpers"
+echo "==> Building agent-vmm-carrier (aarch64-apple-darwin)..."
+rust_target=${CARGO_TARGET_DIR:-"$repo/target/host-rust"}
+mkdir -p "$rust_target"
+CARGO_TARGET_DIR=$(CDPATH= cd -- "$rust_target" && pwd)
+export CARGO_TARGET_DIR
+target=aarch64-apple-darwin
+(
+	cd "$repo"
+	cargo build --locked --release --target "$target" -p agent-vmm-carrier
+)
+cp "$CARGO_TARGET_DIR/$target/release/agent-vmm-carrier" "$carrier_bin"
+chmod 0755 "$carrier_bin"
+
+echo "==> Bundling Linux arm64 Guest artifacts..."
+for artifact in Image initramfs.xz rootfs.squashfs manifest.json THIRD_PARTY_NOTICES; do
+	cp "$guest/$artifact" "$gui_resources/Guest/$artifact"
+done
 
 echo "==> Building vmm CLI..."
 (
 	cd "$repo"
-	"$PIONC" build --package vmm -o "$stage/bin/vmm" pion
+	"$PIONC" build --package vmm -o "$vmm_bin" pion
 )
-chmod 0755 "$stage/bin/vmm"
-"$stage/bin/vmm" --help >/dev/null
+chmod 0755 "$vmm_bin"
+"$vmm_bin" --help >/dev/null
 
 echo "==> Building Agent VMM.app (Pion + Invar GUI)..."
-gui_app="$stage/Agent VMM.app"
-gui_bin="$gui_app/Contents/MacOS/agent-vmm-gui"
-mkdir -p "$gui_app/Contents/MacOS" "$gui_app/Contents/Resources"
 cp "$repo/build/host/GuiInfo.plist" "$gui_app/Contents/Info.plist"
+printf 'APPL????' > "$gui_app/Contents/PkgInfo"
 
-bundle_version=${version#v}
-bundle_short_version=$bundle_version
-bundle_build_version=${bundle_version%%[-+]*}
-case "$bundle_build_version" in
-	[0-9]*)
-		/usr/bin/plutil -replace CFBundleShortVersionString -string "$bundle_short_version" "$gui_app/Contents/Info.plist"
-		/usr/bin/plutil -replace CFBundleVersion -string "$bundle_build_version" "$gui_app/Contents/Info.plist"
-		;;
-esac
+bundle_short_version=${version#v}
+/usr/bin/plutil -replace CFBundleShortVersionString -string "$bundle_short_version" "$gui_app/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleVersion -string "$build_number" "$gui_app/Contents/Info.plist"
 /usr/bin/plutil -lint "$gui_app/Contents/Info.plist"
 test "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$gui_app/Contents/Info.plist")" = "surf.afk.agent-vmm.gui"
 test "$(/usr/bin/plutil -extract CFBundleName raw -o - "$gui_app/Contents/Info.plist")" = "Agent VMM"
 test "$(/usr/bin/plutil -extract LSMinimumSystemVersion raw -o - "$gui_app/Contents/Info.plist")" = "15.0"
 test "$(/usr/bin/plutil -extract NSHighResolutionCapable raw -o - "$gui_app/Contents/Info.plist")" = "true"
+test "$(/usr/bin/plutil -extract InvarUpdaterHelper raw -o - "$gui_app/Contents/Info.plist")" = "Contents/Helpers/agent-vmm-updater"
 
 (
 	cd "$repo"
 	"$PIONC" build -o "$gui_bin" pion/apps/vmm_gui_app
 )
 chmod 0755 "$gui_bin"
-cp "$repo/LICENSE" "$repo/NOTICE" "$gui_app/Contents/Resources/"
+
+if [ -n "$updater_helper" ]; then
+	test -x "$updater_helper"
+	cp "$updater_helper" "$updater_bin"
+	chmod 0755 "$updater_bin"
+else
+	echo "==> Building bundled agent-vmm-updater helper..."
+	python3 -B "$repo/scripts/publish-pion-release.py" build-updater-helper --out "$updater_bin"
+	chmod 0755 "$updater_bin"
+fi
+
+cp "$repo/LICENSE" "$repo/NOTICE" "$gui_resources/"
 
 echo "==> Bundling local installer scripts..."
-install -m 0755 "$repo/build/host/install.sh" "$stage/host/install.sh"
-install -m 0755 "$repo/build/host/uninstall.sh" "$stage/host/uninstall.sh"
 install -m 0755 "$repo/build/host/install-local.sh" "$stage/install-local.sh"
 install -m 0755 "$repo/build/host/uninstall-local.sh" "$stage/uninstall-local.sh"
 
@@ -117,50 +146,33 @@ sign_binary() {
 	if [ "$sign_mode" = developer-id ]; then
 		codesign --force --sign "$identity" --options runtime --timestamp "$@"
 	else
-		codesign --force --sign "$identity" --options runtime "$@"
+		codesign --force --sign "$identity" "$@"
 	fi
 }
 
-echo "==> Signing Agent VMM Host.app ($sign_mode)..."
-rm -f "$host_app/Contents/embedded.provisionprofile"
-host_entitlements_arg=
-if [ "$sign_mode" = developer-id ] && [ -n "$profile" ]; then
-	test -s "$profile"
-	cp "$profile" "$host_app/Contents/embedded.provisionprofile"
-	host_entitlements_arg="$repo/build/host/keychain.entitlements.plist"
-fi
-
-sign_binary --entitlements "$repo/build/host/vz.entitlements.plist" "$host_helpers/agent-vmm-carrier"
-for helper in agent-vmm-lifecycle agent-vmm agent-vmm-service-executor; do
-	sign_binary "$host_helpers/$helper"
-done
-if [ -n "$host_entitlements_arg" ]; then
-	sign_binary --entitlements "$host_entitlements_arg" "$host_app"
+echo "==> Signing single Agent VMM.app ($sign_mode)..."
+sign_binary --entitlements "$repo/build/host/vz.entitlements.plist" "$carrier_bin"
+sign_binary "$updater_bin"
+sign_binary "$vmm_bin"
+sign_binary "$gui_bin"
+if [ "$sign_mode" = developer-id ]; then
+	codesign --force --sign "$identity" --options runtime --timestamp "$gui_app"
 else
-	sign_binary "$host_app"
+	codesign --force --sign - --identifier surf.afk.agent-vmm.gui "$gui_app"
 fi
-codesign --verify --deep --strict --verbose=2 "$host_app"
+codesign --verify --deep --strict --verbose=2 "$gui_app"
 
 carrier_entitlements="$work/agent-vmm-carrier-entitlements.plist"
-codesign -d --xml --entitlements "$carrier_entitlements" "$host_helpers/agent-vmm-carrier"
+codesign -d --xml --entitlements "$carrier_entitlements" "$carrier_bin"
 plutil -convert json -o - "$carrier_entitlements" |
 	jq -e '.["com.apple.security.virtualization"] == true and (has("keychain-access-groups") | not)' >/dev/null
 
-echo "==> Signing Agent VMM.app ($sign_mode)..."
-sign_binary "$gui_bin"
-sign_binary "$gui_app"
-codesign --verify --deep --strict --verbose=2 "$gui_app"
-
-echo "==> Signing bin/vmm ($sign_mode)..."
-sign_binary "$stage/bin/vmm"
-codesign --verify --strict --verbose=2 "$stage/bin/vmm"
-
 if [ "$sign_mode" = developer-id ]; then
-	for check_target in "$host_bin" "$gui_bin" "$stage/bin/vmm"; do
+	for check_target in "$carrier_bin" "$updater_bin" "$vmm_bin" "$gui_bin"; do
 		codesign -dv --verbose=4 "$check_target" 2>&1 | grep -q 'Authority=Developer ID Application'
 	done
 else
-	for check_target in "$host_bin" "$gui_bin" "$stage/bin/vmm"; do
+	for check_target in "$carrier_bin" "$updater_bin" "$vmm_bin" "$gui_bin"; do
 		codesign -dv --verbose=4 "$check_target" 2>&1 | grep -q 'Signature=adhoc'
 	done
 fi
@@ -169,22 +181,20 @@ notarized=false
 if [ "$sign_mode" = developer-id ]; then
 	notarize_zip="$work/notarize-payload.zip"
 	if [ -n "$notary_profile" ]; then
-		echo "==> Submitting macOS bundles for Apple notarization (keychain profile)..."
-		ditto -c -k --norsrc --noextattr --keepParent "$stage" "$notarize_zip"
+		echo "==> Submitting Agent VMM.app for Apple notarization (keychain profile)..."
+		ditto -c -k --norsrc --noextattr --keepParent "$gui_app" "$notarize_zip"
 		xcrun notarytool submit "$notarize_zip" --keychain-profile "$notary_profile" --wait
-		xcrun stapler staple "$host_app"
 		xcrun stapler staple "$gui_app"
 		notarized=true
 	elif [ -n "$asc_key_path" ] && [ -n "$asc_key_id" ] && [ -n "$asc_issuer_id" ]; then
 		test -s "$asc_key_path"
-		echo "==> Submitting macOS bundles for Apple notarization (ASC API key)..."
-		ditto -c -k --norsrc --noextattr --keepParent "$stage" "$notarize_zip"
+		echo "==> Submitting Agent VMM.app for Apple notarization (ASC API key)..."
+		ditto -c -k --norsrc --noextattr --keepParent "$gui_app" "$notarize_zip"
 		xcrun notarytool submit "$notarize_zip" \
 			--key "$asc_key_path" \
 			--key-id "$asc_key_id" \
 			--issuer "$asc_issuer_id" \
 			--wait
-		xcrun stapler staple "$host_app"
 		xcrun stapler staple "$gui_app"
 		notarized=true
 	else
@@ -192,31 +202,67 @@ if [ "$sign_mode" = developer-id ]; then
 	fi
 fi
 
+app_zip="$output/Agent-VMM-macos-arm64.app.zip"
+dmg_out="$output/Agent-VMM-macos-arm64.dmg"
 archive="$output/${pkg_name}.tar.gz"
 checksums="$output/SHA256SUMS.txt"
 metadata="$output/release-metadata.json"
 
-echo "==> Creating release archive $archive..."
+echo "==> Creating updater bundle archive $app_zip..."
+rm -f "$app_zip"
+ditto -c -k --norsrc --noextattr --keepParent "$gui_app" "$app_zip"
+
+dmg_name=""
+if [ "$skip_dmg" != "1" ]; then
+	echo "==> Creating disk image $dmg_out..."
+	dmg_stage="$work/dmg-root"
+	mkdir -p "$dmg_stage"
+	ditto "$gui_app" "$dmg_stage/Agent VMM.app"
+	ln -s /Applications "$dmg_stage/Applications"
+	rm -f "$dmg_out"
+	hdiutil create \
+		-srcfolder "$dmg_stage" \
+		-volname "Agent VMM" \
+		-fs HFS+ \
+		-format UDZO \
+		-ov \
+		"$dmg_out" >/dev/null
+	dmg_name=$(basename "$dmg_out")
+fi
+
+echo "==> Creating release tarball $archive..."
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$work" -czf "$archive" "$pkg_name"
 
 (
 	cd "$output"
-	shasum -a 256 "$(basename "$archive")" > "$checksums"
+	if [ -n "$dmg_name" ]; then
+		shasum -a 256 "$(basename "$app_zip")" "$dmg_name" "$(basename "$archive")" > "$checksums"
+	else
+		shasum -a 256 "$(basename "$app_zip")" "$(basename "$archive")" > "$checksums"
+	fi
 )
 
-archive_sha256=$(awk '{print $1}' "$checksums")
+app_zip_sha256=$(shasum -a 256 "$app_zip" | awk '{print $1}')
+app_zip_size=$(wc -c < "$app_zip" | tr -d ' ')
+archive_sha256=$(shasum -a 256 "$archive" | awk '{print $1}')
 archive_size=$(wc -c < "$archive" | tr -d ' ')
 jq -n \
 	--arg version "$version" \
+	--argjson build_number "$build_number" \
 	--arg release_id "$release_id" \
 	--arg sign_mode "$sign_mode" \
 	--argjson notarized "$notarized" \
+	--arg app_zip "$(basename "$app_zip")" \
+	--arg app_zip_sha256 "$app_zip_sha256" \
+	--argjson app_zip_size "$app_zip_size" \
+	--arg dmg "$dmg_name" \
 	--arg artifact "$(basename "$archive")" \
 	--arg artifact_sha256 "$archive_sha256" \
 	--argjson artifact_size "$archive_size" \
-	'{schema_version: 1, platform: "darwin/arm64", version: $version, release_id: $release_id,
-	  sign_mode: $sign_mode, notarized: $notarized,
-	  artifact: $artifact, artifact_sha256: $artifact_sha256, artifact_size: $artifact_size}' \
+	'{schema_version: 2, platform: "darwin/arm64", version: $version, build_number: $build_number,
+	  release_id: $release_id, sign_mode: $sign_mode, notarized: $notarized,
+	  app_zip: $app_zip, app_zip_sha256: $app_zip_sha256, app_zip_size: $app_zip_size,
+	  dmg: $dmg, artifact: $artifact, artifact_sha256: $artifact_sha256, artifact_size: $artifact_size}' \
 	> "$metadata"
 
 cat "$checksums"

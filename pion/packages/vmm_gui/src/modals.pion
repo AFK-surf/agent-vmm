@@ -3,6 +3,7 @@
 // Create Instance, Add Port, Confirm Delete).
 
 import "ui"
+import "updater"
 import "view"
 
 fn dialog_shell(
@@ -63,7 +64,7 @@ fn dialog_shell(
       h_divider(dlg, th)
 
       dlg.box(fn(body_wrap : view::View) {
-        body_wrap.max_height(520.0).clips(true)
+        body_wrap.max_height(585.0).clips(true)
         ui::scroll_box(body_wrap, fn(b : view::View) {
           b.padding((18.0, space_lg, 18.0, space_lg)).gap(14.0)
           body(b)
@@ -88,10 +89,11 @@ fn dialog_shell(
   })
 }
 
-/// Preferences modal: local engine limits, appearance theme switch, and MCP 6 tools & copy.
+/// Preferences modal: local engine limits, appearance theme switch, software updates, and MCP 6 tools & copy.
 fn preferences_modal(
   parent : view::View,
   app : VmmAppModel,
+  worker : ui::Worker[VmmCmd, VmmEvent],
 ) -> Unit {
   let th = app.theme
 
@@ -167,7 +169,121 @@ fn preferences_modal(
         })
       })
 
-      // Section 2: MCP 6 Tools & Client Config
+      // Section 2: Software Updates (`cue-release` + Invar Updater)
+      body.box(fn(sec : view::View) {
+        sec.gap(space_sm)
+        sec.box(fn(head : view::View) {
+          head.row(true).lines_up(view::Along::Middle)
+          head.box(fn(t : view::View) {
+            t.fill().words("软件更新", look=type_sm(weight=600), one_line=true).ink(fn() { th.get().text_primary })
+          })
+          head.box(fn(v : view::View) {
+            v.words(build_version_badge(), look=type_mono_xs(), one_line=true).ink(fn() { th.get().text_tertiary }).rigid()
+          })
+        })
+
+        inner_card(sec, th, pad=10.0, gap=space_sm, fn(row : view::View) {
+          row.row(true).lines_up(view::Along::Middle)
+          row.box(fn(st : view::View) {
+            st
+            .fill()
+            .words(
+              fn() {
+                if app.update_restarting.get() {
+                  return "正在停止虚拟机并重启安装更新…"
+                }
+                match app.updater {
+                  None => "当前开发构建未启用自动更新"
+                  Some(ctrl) => match ctrl.state() {
+                    updater::UpdateState::Idle => "点击检查最新可用版本"
+                    updater::UpdateState::Checking => "正在检查更新…"
+                    updater::UpdateState::UpToDate => "已是最新版本"
+                    updater::UpdateState::Available(offer) => "发现新版本 v\{offer.version} (#\{offer.build})"
+                    updater::UpdateState::Downloading(pct) => {
+                      if pct >= 0 { "正在下载更新… \{pct}%" } else { "正在下载更新…" }
+                    }
+                    updater::UpdateState::Ready(offer) => "v\{offer.version} 已就绪，重启后生效"
+                    updater::UpdateState::Restarting => "正在重启并安装更新…"
+                    updater::UpdateState::Failed(why) => "更新检查失败：\{why}"
+                  }
+                }
+              },
+              look=type_xs(),
+              one_line=true,
+            )
+            .ink(fn() {
+              let t = th.get()
+              match app.updater {
+                Some(ctrl) => match ctrl.state() {
+                  updater::UpdateState::Failed(_) => t.err
+                  updater::UpdateState::Available(_) | updater::UpdateState::Ready(_) => t.text_primary
+                  _ => t.text_secondary
+                }
+                None => t.text_tertiary
+              }
+            })
+          })
+
+          row.pick(
+            fn() {
+              if app.update_restarting.get() {
+                return 5
+              }
+              match app.updater {
+                None => 0
+                Some(ctrl) => match ctrl.state() {
+                  updater::UpdateState::Idle | updater::UpdateState::UpToDate | updater::UpdateState::Failed(_) => 1
+                  updater::UpdateState::Checking => 2
+                  updater::UpdateState::Available(_) => 3
+                  updater::UpdateState::Downloading(_) => 4
+                  updater::UpdateState::Ready(_) => 6
+                  updater::UpdateState::Restarting => 5
+                }
+              }
+            },
+            fn(slot : view::View, mode : Int) {
+              if mode == 0 {
+                button(slot, th, fn() { "检查更新" }, kind=ButtonKind::Secondary, small=true, fn() {
+                  app.show_toast("当前开发构建未配置更新公钥", is_error=true)
+                })
+              } else if mode == 1 {
+                button(slot, th, fn() { "检查更新" }, kind=ButtonKind::Secondary, small=true, fn() {
+                  match app.updater {
+                    Some(ctrl) => { let _ = ctrl.check() }
+                    None => ()
+                  }
+                })
+              } else if mode == 2 {
+                button(slot, th, fn() { "检查中…" }, kind=ButtonKind::Secondary, small=true, fn() { () })
+              } else if mode == 3 {
+                button(slot, th, fn() { "下载更新" }, kind=ButtonKind::Primary, small=true, fn() {
+                  match app.updater {
+                    Some(ctrl) => { let _ = ctrl.download() }
+                    None => ()
+                  }
+                })
+              } else if mode == 4 {
+                button(slot, th, fn() { "下载中…" }, kind=ButtonKind::Secondary, small=true, fn() { () })
+              } else if mode == 6 {
+                button(slot, th, fn() { "重启并安装" }, kind=ButtonKind::Primary, small=true, fn() {
+                  if !app.update_restarting.untracked() {
+                    app.update_restarting.set(true)
+                    if !worker.send(VmmCmd::PrepareForUpdateRestart) {
+                      app.update_restarting.set(false)
+                      app.show_toast("后台工作线程已关闭，请重启应用后重试", is_error=true)
+                    }
+                  }
+                })
+              } else {
+                button(slot, th, fn() { "正在重启…" }, kind=ButtonKind::Secondary, small=true, fn() { () })
+              }
+            },
+            at_once=true,
+          )
+        })
+      })
+
+      // Section 3: MCP 6 Tools & Client Config
       body.box(fn(sec : view::View) {
         sec.gap(10.0)
         sec.box(fn(head : view::View) {
@@ -719,7 +835,7 @@ pub fn modal_layer(
     fn(slot : view::View, state : (Int, String, String)) {
       let (kind, did, dname) = state
       if kind == 1 {
-        preferences_modal(slot, app)
+        preferences_modal(slot, app, worker)
       } else if kind == 2 {
         compose_review_modal(slot, app, worker)
       } else if kind == 3 {

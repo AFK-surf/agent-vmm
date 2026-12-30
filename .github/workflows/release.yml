@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       prerelease:
-        description: 'Publish as a GitHub prerelease'
+        description: 'Publish as a GitHub prerelease (also selects nightly channel)'
         required: false
         type: boolean
         default: true
@@ -95,6 +95,8 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
       - name: Resolve release metadata
         id: meta
         env:
@@ -119,8 +121,16 @@ jobs:
               exit 1
               ;;
           esac
+          build_number=$(python3 -B scripts/publish-pion-release.py build-number)
+          if [ "$prerelease" = "true" ]; then
+            channel=nightly
+          else
+            channel=stable
+          fi
           {
             echo "version=$version"
+            echo "build=$build_number"
+            echo "channel=$channel"
             echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
       - name: Download Guest bundle
@@ -176,6 +186,34 @@ jobs:
           mkdir -p "$toolchain"
           tar -xzf "$archive" -C "$toolchain" --strip-components=1
           echo "PION_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      - name: Restore prebuilt pion_release and updater helper
+        id: updater-tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/agent-vmm-updater-tools
+          key: updater-tools-darwin-arm64-278fa512-${{ hashFiles('scripts/publish-pion-release.py') }}
+      - name: Build pinned pion_release and updater helper
+        run: |
+          cache_dir="$HOME/.cache/agent-vmm-updater-tools"
+          mkdir -p "$cache_dir"
+          if [ ! -x "$cache_dir/pion-release" ]; then
+            python3 -B scripts/publish-pion-release.py build-bin --out "$cache_dir/pion-release"
+            chmod 0755 "$cache_dir/pion-release"
+          fi
+          if [ ! -x "$cache_dir/agent-vmm-updater" ]; then
+            python3 -B scripts/publish-pion-release.py build-updater-helper --out "$cache_dir/agent-vmm-updater"
+            chmod 0755 "$cache_dir/agent-vmm-updater"
+          fi
+          {
+            echo "PION_RELEASE_BIN=$cache_dir/pion-release"
+            echo "AGENT_VMM_UPDATER_HELPER=$cache_dir/agent-vmm-updater"
+          } >> "$GITHUB_ENV"
+      - name: Save prebuilt pion_release and updater helper
+        if: steps.updater-tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/agent-vmm-updater-tools
+          key: updater-tools-darwin-arm64-278fa512-${{ hashFiles('scripts/publish-pion-release.py') }}
       - name: Configure macOS code signing and notarization
         id: signing
         env:
@@ -233,14 +271,22 @@ jobs:
             echo "::notice::MAC_DEVELOPER_P12_B64 is not configured; falling back to ad-hoc (-) signing."
             echo "CODE_SIGN_IDENTITY=-" >> "$GITHUB_ENV"
           fi
-      - name: Package macOS arm64 release
+      - name: Stamp updater metadata and package single Agent VMM.app release
         env:
           AGENT_VMM_VERSION: ${{ steps.meta.outputs.version }}
+          AGENT_VMM_BUILD_NUMBER: ${{ steps.meta.outputs.build }}
+          AGENT_VMM_UPDATE_CHANNEL: ${{ steps.meta.outputs.channel }}
+          AGENT_VMM_UPDATE_BASE_URL: ${{ vars.AGENT_VMM_UPDATE_BASE_URL }}
+          PION_RELEASE_PUBKEY: ${{ vars.PION_RELEASE_PUBKEY }}
+          PION_RELEASE_NEXT_PUBKEY: ${{ vars.PION_RELEASE_NEXT_PUBKEY }}
           AGENT_VMM_RELEASE_ID: agent-vmm-${{ steps.meta.outputs.version }}
           AGENT_VMM_GUEST_BUNDLE: ${{ runner.temp }}/guest-bundle
           OUTPUT_DIRECTORY: ${{ runner.temp }}/dist
           CARGO_INCREMENTAL: '0'
-        run: sh build/host/package-release.sh
+        run: |
+          python3 -B scripts/publish-pion-release.py package-build \
+            --meta-out "$RUNNER_TEMP/dist/updater-build-meta.json" -- \
+            sh build/host/package-release.sh
       - name: Clean up signing materials
         if: always()
         run: |
@@ -248,13 +294,55 @@ jobs:
             security delete-keychain "$RELEASE_KEYCHAIN" || true
           fi
           rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/asc-key.p8"
+      - name: Validate cue-release R2 and Ed25519 publication gate
+        id: r2_config
+        env:
+          AGENT_VMM_R2_ACCESS_KEY_ID: ${{ secrets.AGENT_VMM_R2_ACCESS_KEY_ID }}
+          AGENT_VMM_R2_SECRET_ACCESS_KEY: ${{ secrets.AGENT_VMM_R2_SECRET_ACCESS_KEY }}
+          AGENT_VMM_R2_ENDPOINT: ${{ vars.AGENT_VMM_R2_ENDPOINT }}
+          AGENT_VMM_R2_BUCKET: ${{ vars.AGENT_VMM_R2_BUCKET }}
+          AGENT_VMM_R2_PREFIX: ${{ vars.AGENT_VMM_R2_PREFIX }}
+          AGENT_VMM_UPDATE_BASE_URL: ${{ vars.AGENT_VMM_UPDATE_BASE_URL }}
+          PION_RELEASE_ED25519_SEED: ${{ secrets.PION_RELEASE_ED25519_SEED }}
+          PION_RELEASE_PUBKEY: ${{ vars.PION_RELEASE_PUBKEY }}
+        run: |
+          ready=$(python3 -B scripts/publish-pion-release.py configured \
+            --build-meta "$RUNNER_TEMP/dist/updater-build-meta.json")
+          echo "ready=$ready" >> "$GITHUB_OUTPUT"
+          if [ "$ready" != "true" ]; then
+            echo "::notice::R2 or Ed25519 update credentials not configured yet. Skipping cue-release publication."
+          fi
+      - name: Publish macOS bundle to cue-release R2 (latest-macos-arm64.json)
+        if: steps.r2_config.outputs.ready == 'true'
+        env:
+          AGENT_VMM_R2_ACCESS_KEY_ID: ${{ secrets.AGENT_VMM_R2_ACCESS_KEY_ID }}
+          AGENT_VMM_R2_SECRET_ACCESS_KEY: ${{ secrets.AGENT_VMM_R2_SECRET_ACCESS_KEY }}
+          AGENT_VMM_R2_ENDPOINT: ${{ vars.AGENT_VMM_R2_ENDPOINT }}
+          AGENT_VMM_R2_BUCKET: ${{ vars.AGENT_VMM_R2_BUCKET }}
+          AGENT_VMM_R2_PREFIX: ${{ vars.AGENT_VMM_R2_PREFIX }}
+          AGENT_VMM_UPDATE_BASE_URL: ${{ vars.AGENT_VMM_UPDATE_BASE_URL }}
+          PION_RELEASE_ED25519_SEED: ${{ secrets.PION_RELEASE_ED25519_SEED }}
+          PION_RELEASE_PUBKEY: ${{ vars.PION_RELEASE_PUBKEY }}
+          PION_RELEASE_PREV_PUBKEY: ${{ vars.PION_RELEASE_PREV_PUBKEY }}
+        run: |
+          JOB_START_EPOCH=$(date +%s) python3 -B scripts/publish-pion-release.py publish \
+            --target macos-arm64 \
+            --channel "${{ steps.meta.outputs.channel }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --build "${{ steps.meta.outputs.build }}" \
+            --archive "$RUNNER_TEMP/dist/Agent-VMM-macos-arm64.app.zip"
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
           PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          R2_PUBLISHED: ${{ steps.r2_config.outputs.ready }}
           DIST_DIR: ${{ runner.temp }}/dist
         run: |
+          app_zip="$DIST_DIR/Agent-VMM-macos-arm64.app.zip"
+          dmg="$DIST_DIR/Agent-VMM-macos-arm64.dmg"
           archive="$DIST_DIR/agent-vmm-${VERSION}-darwin-arm64.tar.gz"
           checksums="$DIST_DIR/SHA256SUMS.txt"
           metadata="$DIST_DIR/release-metadata.json"
@@ -268,21 +356,23 @@ jobs:
             quarantine_note=""
           elif [ "$sign_mode" = "developer-id" ]; then
             signing_note="Signed with Developer ID Application (Team \`D9AAN3VJK8\`). Notarization was skipped because ASC credentials were not configured."
-            quarantine_note="If Gatekeeper blocks first launch, run: \`xattr -dr com.apple.quarantine ./agent-vmm-${VERSION}-darwin-arm64\`"
+            quarantine_note="If Gatekeeper blocks first launch, run: \`xattr -dr com.apple.quarantine \"/Applications/Agent VMM.app\"\`"
           else
             signing_note="Ad-hoc signed (\`-\`) with Virtualization.framework entitlement on \`agent-vmm-carrier\` (Developer ID signing secrets were not configured for this repository)."
-            quarantine_note="First run on macOS requires removing the download quarantine attribute before installing: \`xattr -dr com.apple.quarantine ./agent-vmm-${VERSION}-darwin-arm64\`"
+            quarantine_note="First run on macOS requires removing the download quarantine attribute: \`xattr -dr com.apple.quarantine \"/Applications/Agent VMM.app\"\`"
           fi
 
           {
-            echo "## Agent VMM ${VERSION} (macOS Apple Silicon)"
+            echo "## Agent VMM ${VERSION} (build ${BUILD_NUMBER}, ${CHANNEL} · macOS Apple Silicon)"
             echo ""
             echo "### Included artifacts"
-            echo "- \`Agent VMM Host.app\` (Host runtime, helpers, and Linux arm64 Guest bundle)"
-            echo "- \`Agent VMM.app\` (Pion + Invar desktop app)"
-            echo "- \`bin/vmm\` (Pion developer CLI, Compose, and 6-tool MCP server)"
-            echo "- \`install-local.sh\` and \`uninstall-local.sh\`"
+            echo "- \`Agent-VMM-macos-arm64.dmg\` — Drag-and-drop single self-contained \`Agent VMM.app\` (GUI + bundled \`agent-vmm-carrier\`, \`vmm\` CLI, \`agent-vmm-updater\`, and Linux arm64 Guest bundle)"
+            echo "- \`Agent-VMM-macos-arm64.app.zip\` — Updater bundle archive"
+            echo "- \`agent-vmm-${VERSION}-darwin-arm64.tar.gz\` — Archive with \`Agent VMM.app\`, \`install-local.sh\`, and \`uninstall-local.sh\`"
             echo "- \`SHA256SUMS.txt\`"
+            if [ "$R2_PUBLISHED" = "true" ]; then
+              echo "- Auto-update feed published to \`cue-release\` (\`${CHANNEL}/latest-macos-arm64.json\`)"
+            fi
             echo ""
             echo "### Signing status"
             echo "$signing_note"
@@ -303,16 +393,16 @@ jobs:
           } > "$notes"
 
           if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" "$archive" "$checksums" --clobber
+            gh release upload "$VERSION" "$app_zip" "$dmg" "$archive" "$checksums" --clobber
             gh release edit "$VERSION" --notes-file "$notes"
           else
             if [ "$PRERELEASE" = "true" ]; then
-              gh release create "$VERSION" "$archive" "$checksums" \
+              gh release create "$VERSION" "$app_zip" "$dmg" "$archive" "$checksums" \
                 --title "Agent VMM ${VERSION}" \
                 --notes-file "$notes" \
                 --prerelease
             else
-              gh release create "$VERSION" "$archive" "$checksums" \
+              gh release create "$VERSION" "$app_zip" "$dmg" "$archive" "$checksums" \
                 --title "Agent VMM ${VERSION}" \
                 --notes-file "$notes"
             fi
