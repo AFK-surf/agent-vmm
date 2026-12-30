@@ -14,17 +14,27 @@ option go_package = "github.com/AFK-surf/agent-vmm/api/appliance/v1;appliancev1"
 service ApplianceAdminService {
   // CreateApplianceServiceImport approves service access from the current installation's private
   // controller domain.
-  rpc CreateApplianceServiceImport(CreateApplianceServiceImportRequest) returns (CreateApplianceServiceImportResponse);
+  rpc CreateApplianceServiceImport(CreateApplianceServiceImportRequest) returns (CreateApplianceServiceImportResponse) {
+    option deprecated = true;
+  }
   // CreateApplianceFrontendServiceImport approves a workload service as the selected static
   // appliance frontend target.
-  rpc CreateApplianceFrontendServiceImport(CreateApplianceFrontendServiceImportRequest) returns (CreateApplianceFrontendServiceImportResponse);
+  rpc CreateApplianceFrontendServiceImport(CreateApplianceFrontendServiceImportRequest) returns (CreateApplianceFrontendServiceImportResponse) {
+    option deprecated = true;
+  }
   // ListApplianceServiceImports reads only imports owned by the selected installation.
-  rpc ListApplianceServiceImports(ListApplianceServiceImportsRequest) returns (ListApplianceServiceImportsResponse);
+  rpc ListApplianceServiceImports(ListApplianceServiceImportsRequest) returns (ListApplianceServiceImportsResponse) {
+    option deprecated = true;
+  }
   // RevokeApplianceServiceImport revokes the exact installation-owned service import revision.
-  rpc RevokeApplianceServiceImport(RevokeApplianceServiceImportRequest) returns (RevokeApplianceServiceImportResponse);
+  rpc RevokeApplianceServiceImport(RevokeApplianceServiceImportRequest) returns (RevokeApplianceServiceImportResponse) {
+    option deprecated = true;
+  }
   // BuildArtifact builds an appliance archive and streams its bytes with a final size and digest
   // commitment.
-  rpc BuildArtifact(stream BuildArtifactRequest) returns (stream BuildArtifactResponse);
+  rpc BuildArtifact(stream BuildArtifactRequest) returns (stream BuildArtifactResponse) {
+    option deprecated = true;
+  }
   // StageContent stages one content-addressed archive after checking its header, size, and hash.
   rpc StageContent(stream StageContentRequest) returns (StageContentResponse);
   // GetContentStatus reads whether the exact approved content archive is staged and available.
@@ -39,18 +49,28 @@ service ApplianceAdminService {
   rpc Install(InstallRequest) returns (InstallResponse);
   // PlanUpdate reads impacts for the selected artifact and grant at the current installation
   // revision.
-  rpc PlanUpdate(PlanUpdateRequest) returns (PlanUpdateResponse);
+  rpc PlanUpdate(PlanUpdateRequest) returns (PlanUpdateResponse) {
+    option deprecated = true;
+  }
   // UpdateAppliance persists drain, stop, switch, and activation while preserving installation
   // identity and private data.
-  rpc UpdateAppliance(UpdateApplianceRequest) returns (UpdateApplianceResponse);
+  rpc UpdateAppliance(UpdateApplianceRequest) returns (UpdateApplianceResponse) {
+    option deprecated = true;
+  }
   // RecoverApplianceUpdate resumes the original failed update with a current observation fence and
   // explicit extended deadline.
-  rpc RecoverApplianceUpdate(RecoverApplianceUpdateRequest) returns (RecoverApplianceUpdateResponse);
+  rpc RecoverApplianceUpdate(RecoverApplianceUpdateRequest) returns (RecoverApplianceUpdateResponse) {
+    option deprecated = true;
+  }
   // PlanActivation reads the current installation's activation impacts without starting it.
-  rpc PlanActivation(PlanActivationRequest) returns (PlanActivationResponse);
+  rpc PlanActivation(PlanActivationRequest) returns (PlanActivationResponse) {
+    option deprecated = true;
+  }
   // Activate activates the exact installation revision and publishes only its current boot and
   // instance.
-  rpc Activate(ActivateRequest) returns (ActivateResponse);
+  rpc Activate(ActivateRequest) returns (ActivateResponse) {
+    option deprecated = true;
+  }
   // ListAppliances reads installation status and current frontend availability for the operator.
   rpc ListAppliances(ListAppliancesRequest) returns (ListAppliancesResponse);
   // GetApplianceStatus reads one installation and preserves unknown runtime-stop observations.
@@ -60,17 +80,27 @@ service ApplianceAdminService {
   rpc WatchApplianceOperation(WatchApplianceOperationRequest) returns (stream WatchApplianceOperationResponse);
   // StopAppliance stops one installation's runtime publication while retaining its private data
   // and trust.
-  rpc StopAppliance(StopApplianceRequest) returns (StopApplianceResponse);
+  rpc StopAppliance(StopApplianceRequest) returns (StopApplianceResponse) {
+    option deprecated = true;
+  }
   // RestartAppliance confirms the exact old writer stopped before launching another instance.
-  rpc RestartAppliance(RestartApplianceRequest) returns (RestartApplianceResponse);
+  rpc RestartAppliance(RestartApplianceRequest) returns (RestartApplianceResponse) {
+    option deprecated = true;
+  }
   // RevokeAppliance retires the installation's private controller authority and its owned
   // workloads.
-  rpc RevokeAppliance(RevokeApplianceRequest) returns (RevokeApplianceResponse);
+  rpc RevokeAppliance(RevokeApplianceRequest) returns (RevokeApplianceResponse) {
+    option deprecated = true;
+  }
   // PlanRemove reads the exact installation domain and data impacts before irreversible removal.
-  rpc PlanRemove(PlanRemoveRequest) returns (PlanRemoveResponse);
+  rpc PlanRemove(PlanRemoveRequest) returns (PlanRemoveResponse) {
+    option deprecated = true;
+  }
   // ExecuteRemove accepts the reviewed revision and exact confirmed resources, retaining its
   // receipt until cleanup completes.
-  rpc ExecuteRemove(ExecuteRemoveRequest) returns (ExecuteRemoveResponse);
+  rpc ExecuteRemove(ExecuteRemoveRequest) returns (ExecuteRemoveResponse) {
+    option deprecated = true;
+  }
 }
 
 // BuildArtifactHeader selects an appliance build request and context-relative Dockerfile options.
