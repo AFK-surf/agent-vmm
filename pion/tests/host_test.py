@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 
@@ -116,7 +117,7 @@ class HostTest(unittest.TestCase):
         return result.stdout.strip()
 
     def sql(self, statement):
-        with sqlite3.connect(self.root / "vmm.sqlite") as db:
+        with closing(sqlite3.connect(self.root / "vmm.sqlite")) as db, db:
             return db.execute(statement).fetchall()
 
     def dom0(self, carrier=False):
@@ -172,7 +173,9 @@ class HostTest(unittest.TestCase):
         dom0.drop_reply = True
         self.assertEqual(self.cli("retire", "retire", "reg"), "retiring")
         endpoint = ("linux", str(self.root / "dom0.sock"))
-        self.assertIn("blocked=1", self.cli("reconcile", *endpoint))
+        report = self.cli("reconcile", *endpoint)
+        self.assertIn("blocked=1", report)
+        self.assertIn("unowned=0", report)
         self.assertEqual(dom0.live, [])
         self.assertEqual(self.cli("phase", "reg"), "retiring")
         self.cli("register", "new", "reg", succeeds=False)
@@ -244,7 +247,25 @@ class HostTest(unittest.TestCase):
         dom0.live = [live(BOOT, state="unverified")]
         dom0.destroyed.clear()
         self.assertIn("blocked=1", self.cli("reconcile", *self.endpoint()))
-        self.assertEqual(dom0.destroyed, [])
+        self.assertEqual(dom0.destroyed, [BOOT])
+
+    def test_retirement_destroys_matching_vm_without_guest_health(self):
+        dom0 = self.dom0()
+        self.seed()
+        dom0.live = [live(BOOT, vm_id="known")]
+        self.assertIn("adopted=1", self.cli("reconcile", *self.endpoint()))
+        self.cli("retire", "retire", "reg")
+        for candidate in (live(BOOT, vm_id="different", state="unverified"),
+                          live(None, vm_id="known", state="unverified")):
+            dom0.live = [candidate]
+            self.assertIn("blocked=1", self.cli("reconcile", *self.endpoint()))
+            self.assertEqual(dom0.destroyed, [])
+        dom0.live = [live(BOOT, vm_id="known", state="unverified")]
+        report = self.cli("reconcile", *self.endpoint())
+        self.assertIn("retired=1", report)
+        self.assertIn("unowned=0", report)
+        self.assertEqual(dom0.destroyed, [BOOT])
+        self.assertEqual(self.cli("phase", "reg"), "retired")
 
     def test_absent_releases_id_and_admits_only_one_replacement(self):
         dom0 = self.dom0()

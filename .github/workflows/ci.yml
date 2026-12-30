@@ -21,10 +21,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Install Protobuf compiler and console build packages
+      - name: Install build packages
         run: |
           sudo apt-get update
-          sudo apt-get install --yes protobuf-compiler libfontconfig1-dev mesa-vulkan-drivers
+          sudo apt-get install --yes protobuf-compiler libfontconfig1-dev mesa-vulkan-drivers libsqlite3-dev
       - name: Install Rust toolchain
         run: |
           rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
@@ -38,8 +38,13 @@ jobs:
           PION_TOOLCHAIN: ${{ vars.AGENT_VMM_PION_TOOLCHAIN }}
         run: |
           if [ -z "$PION_TOOLCHAIN" ]; then
-            echo "::notice::Set AGENT_VMM_PION_TOOLCHAIN on a runner with Pion and the SQLite development library to enable these checks."
-            exit 0
+            asset=pion-278fa512027bc86f2c00671e14c244ad882c13db-linux-x86_64.tar.gz
+            archive="$RUNNER_TEMP/$asset"
+            curl --fail --location --retry 3 -o "$archive" "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-2/$asset"
+            printf '%s  %s\n' '66c0b2a65a081787af36f99b11ed7b2fbaf79ec2a88edfed2b9f4aaf200902b2' "$archive" | sha256sum -c -
+            PION_TOOLCHAIN="$RUNNER_TEMP/pion-toolchain"
+            mkdir -p "$PION_TOOLCHAIN"
+            tar -xzf "$archive" -C "$PION_TOOLCHAIN" --strip-components=1
           fi
           export PIONC="$PION_TOOLCHAIN/bin/pionc"
           export PION_QBE="$PION_TOOLCHAIN/bin/qbe"
