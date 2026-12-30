@@ -19,6 +19,7 @@ pub(crate) struct HelperSpec<'a> {
     pub digest: Digest,
     pub access: AccessMode,
     pub build: bool,
+    pub cache: Option<Volume>,
 }
 
 #[derive(Default)]
@@ -291,6 +292,7 @@ impl LocalDom0Backend {
                 digest,
                 access,
                 build: false,
+                cache: None,
             },
             v,
             &object,
@@ -309,6 +311,7 @@ impl LocalDom0Backend {
             digest,
             access,
             build,
+            cache,
         } = spec;
         let scope_id = &scope.id;
         let scratch = build.then(|| RootOverlay {
@@ -339,6 +342,20 @@ impl LocalDom0Backend {
             instance_id: instance,
             boot_token_hash: Sha256::digest(token.as_ref()).into(),
         };
+        let mut volumes = vec![v.clone()];
+        let mut mounts = vec![Mount {
+            volume_id: v.volume_id.clone(),
+            guest_path: "/workspace".into(),
+            access,
+        }];
+        if let Some(cache) = cache {
+            mounts.push(Mount {
+                volume_id: cache.volume_id.clone(),
+                guest_path: "/var/lib/buildkit".into(),
+                access: AccessMode::ReadWrite,
+            });
+            volumes.push(cache);
+        }
         let def = SandboxDefinition {
             pids_max: None,
             key,
@@ -346,11 +363,7 @@ impl LocalDom0Backend {
             manifest_digest: digest,
             read_only_root: scratch.is_none(),
             root_overlay: scratch,
-            mounts: vec![Mount {
-                volume_id: v.volume_id.clone(),
-                guest_path: "/workspace".into(),
-                access,
-            }],
+            mounts,
             host_shares: Vec::new(),
             entrypoint: Some(vec![]),
             command: Some(vec![]),
@@ -365,11 +378,12 @@ impl LocalDom0Backend {
                     definition: &def,
                     scope,
                     image: &image,
-                    volumes: std::slice::from_ref(v),
+                    volumes: &volumes,
                     boot: &boot,
                     boot_token: token.as_ref(),
                 },
                 Some((object, build)),
+                None,
             )
             .await;
         if let Err(e) = launched {

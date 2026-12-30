@@ -94,6 +94,8 @@ async fn inspect_keeps_retiring_and_unauthenticated_vms_visible() -> Result<()> 
             retiring: name == "retiring",
             retired: false,
             helper: name == "helper",
+            auto_stop: false,
+            exit_code: None,
             share_ports: Default::default(),
         })?;
         let id = ctl
@@ -357,7 +359,10 @@ async fn gateway_dns_scopes_aliases_and_upstream_by_live_source_over_udp_and_tcp
         name: "vm".into(),
         slot: 0,
         vm: None,
-        scope: support::scope("scope"),
+        scope: Scope {
+            generation: 2,
+            ..support::scope("scope")
+        },
         definition: def,
         encrypted_token: vec![],
         disks: vec![],
@@ -365,6 +370,8 @@ async fn gateway_dns_scopes_aliases_and_upstream_by_live_source_over_udp_and_tcp
         retiring: false,
         retired: false,
         helper: false,
+        auto_stop: false,
+        exit_code: None,
         share_ports: Default::default(),
     };
     ctl.lock()
@@ -394,6 +401,37 @@ async fn gateway_dns_scopes_aliases_and_upstream_by_live_source_over_udp_and_tcp
         .await
         .external
         .insert(route.id.clone(), route);
+    let service_generation = boot.scope.generation;
+    let project_vip = b
+        .set_project_service(crate::project_service::Service {
+            project_scope: boot.scope.id.clone(),
+            scope_generation: service_generation,
+            service_name: "internal-db".into(),
+            sandbox_id: boot.identity.sandbox.sandbox_id.clone(),
+            guest_port: 80,
+        })
+        .await?;
+    assert_eq!(project_vip, Ipv4Addr::new(100, 127, 253, 1));
+    for tcp in [false, true] {
+        let answer = query(dns, "internal-db", TYPE::A.into(), tcp).await;
+        assert_eq!(answer.answers[0].rdata, RData::A(project_vip.into()));
+        assert_eq!(answer.answers[0].ttl, 1);
+        let mesh = query(dns, "db", TYPE::A.into(), tcp).await;
+        assert_eq!(mesh.answers[0].rdata, RData::A(vip.into()));
+    }
+    assert!(matches!(
+        b.remove_project_service(&boot.scope.id, service_generation - 1, "internal-db")
+            .await,
+        Err(Error::Fenced)
+    ));
+    b.remove_project_service(&boot.scope.id, service_generation + 1, "internal-db")
+        .await?;
+    assert_eq!(
+        query(dns, "internal-db", TYPE::A.into(), false)
+            .await
+            .rcode(),
+        RCODE::NameError
+    );
     for tcp in [false, true] {
         let edns = query_wire(dns, EDNS_QUERY, tcp).await;
         assert_eq!(edns.rcode(), RCODE::NoError);
@@ -522,6 +560,8 @@ async fn dns_registers_resolved_fake_ips_and_blocks_reserved_fake_ips() -> Resul
         retiring: false,
         retired: false,
         helper: false,
+        auto_stop: false,
+        exit_code: None,
         share_ports: Default::default(),
     };
     ctl.lock()
@@ -754,6 +794,8 @@ async fn memory_summary_adds_running_workload_vms_by_environment_for_the_host_on
             retiring: false,
             retired: false,
             helper,
+            auto_stop: false,
+            exit_code: None,
             share_ports: Default::default(),
         })?;
         if name == "lost" {
@@ -1227,5 +1269,252 @@ async fn erofs_bundle_local_and_remote_streaming_short_circuit_and_rejects_adver
         assert_eq!(b.disk_accounting()?.0, 0);
     }
 
+    Ok(())
+}
+
+async fn running_guest_fixture() -> Result<(
+    tempfile::TempDir,
+    Arc<LocalDom0Backend>,
+    TcpListener,
+    BootIdentity,
+)> {
+    let (dir, pool, ctl) = setup()?;
+    let guest = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let mut cfg = options(dir.path());
+    cfg.rpc_port = guest.local_addr()?.port();
+    cfg.slot_address = |_| Some(Ipv4Addr::LOCALHOST);
+    let backend = Arc::new(open(&pool, &ctl, cfg)?);
+    let definition = support::definition("project", "server", AccessMode::ReadWrite);
+    let identity = BootIdentity {
+        sandbox: definition.key.clone(),
+        instance_id: "instance".into(),
+        boot_token_hash: [7; 32],
+    };
+    let id = ctl
+        .lock()
+        .unwrap()
+        .create_vm(&VmSpec {
+            name: "stream-vm",
+            memory_bytes: 128 << 20,
+            vcpus: 1,
+            initrd: &[],
+            cmdline: "",
+            volumes: &[],
+        })
+        .unwrap();
+    backend.catalog().save(&SavedBoot {
+        identity: identity.clone(),
+        name: "stream-vm".into(),
+        slot: 0,
+        vm: Some(VMIncarnation {
+            boot: identity.clone(),
+            l4h_vm_id: id.to_string(),
+            slot_ip: Ipv4Addr::LOCALHOST,
+            started_at: 0,
+        }),
+        encrypted_token: backend
+            .sealer
+            .seal(identity.instance_id.as_bytes(), b"test-token")?,
+        definition,
+        scope: support::scope("project"),
+        disks: vec![],
+        writers: vec![],
+        retiring: false,
+        retired: false,
+        helper: false,
+        share_ports: Default::default(),
+        auto_stop: false,
+        exit_code: None,
+    })?;
+
+    Ok((dir, backend, guest, identity))
+}
+
+#[tokio::test]
+async fn live_guest_stream_keeps_control_slot_available() -> Result<()> {
+    let (_dir, backend, guest_listener, identity) = running_guest_fixture().await?;
+    let control = Arc::new(tokio::sync::Semaphore::new(1));
+    let streams = Arc::new(tokio::sync::Semaphore::new(1));
+    let (mut client, server) = tokio::io::duplex(4096);
+    let task = tokio::spawn({
+        let backend = backend.clone();
+        let permit = control.clone().try_acquire_owned().unwrap();
+        let streams = streams.clone();
+        async move {
+            crate::remote::serve_daemon_connection(
+                server,
+                &backend,
+                crate::remote::DaemonAccess::Carrier,
+                permit,
+                streams,
+            )
+            .await
+        }
+    });
+    let request = serde_json::json!([1, {"StreamLogs": {
+        "boot": identity, "request": {
+            "tail_records": 3, "follow": true, "after_cursor": null, "since_unix_nanos": null
+        }
+    }}]);
+    let request = serde_json::to_vec(&request)?;
+    client.write_u32(request.len() as u32).await?;
+    client.write_all(&request).await?;
+    let (guest, _) = guest_listener.accept().await?;
+    let n = client.read_u32().await?;
+    let mut response = vec![0; n as usize];
+    client.read_exact(&mut response).await?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response)?,
+        serde_json::json!({"Ok":null})
+    );
+    assert_eq!(streams.available_permits(), 0);
+
+    let permit = control.try_acquire_owned().unwrap();
+    let (mut inspect, server) = tokio::io::duplex(4096);
+    let check = async {
+        let request = serde_json::to_vec(&serde_json::json!([1, {"InspectExit": identity}]))?;
+        inspect.write_u32(request.len() as u32).await?;
+        inspect.write_all(&request).await?;
+        let n = inspect.read_u32().await?;
+        let mut response = vec![0; n as usize];
+        inspect.read_exact(&mut response).await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response)?,
+            serde_json::json!({"Ok":null})
+        );
+        Result::Ok(())
+    };
+    let (served, checked) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            crate::remote::serve_daemon_connection(
+                server,
+                &backend,
+                crate::remote::DaemonAccess::Carrier,
+                permit,
+                streams
+            ),
+            check
+        )
+    })
+    .await
+    .unwrap();
+    served?;
+    checked?;
+    drop(client);
+    drop(guest);
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn main_exit_observer_records_exit_and_retires_the_exact_boot() -> Result<()> {
+    use vmm_guest_proto::{
+        frame::{ServerFrame, write_frame},
+        rpc::{ExitStatus, MainState, Reply},
+    };
+    let (_dir, backend, listener, boot) = running_guest_fixture().await?;
+    let mut saved = backend.catalog().boot(&boot)?;
+    saved.auto_stop = true;
+    backend.catalog().save(&saved)?;
+    backend
+        .main_exits
+        .lock()
+        .await
+        .insert(boot.instance_id.clone(), boot.clone());
+
+    let watcher = tokio::spawn(crate::main_exit::watch(backend.clone()));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut wait, _) = listener.accept().await?;
+        let n = wait.read_u32().await?;
+        wait.read_exact(&mut vec![0; n as usize]).await?;
+        let mut response = Vec::new();
+        write_frame(
+            &mut response,
+            &ServerFrame::Done(Ok(Reply::Main(MainState::Exited {
+                exit: ExitStatus {
+                    code: 23,
+                    signal: None,
+                },
+                exited_unix_nanos: 0,
+            }))),
+        )?;
+        wait.write_all(&response).await?;
+        // Closing the power-off connection exercises forced cleanup.
+        let (power, _) = listener.accept().await?;
+        drop(power);
+        loop {
+            if backend.catalog().boot(&boot)?.retired {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Result::Ok(())
+    })
+    .await
+    .unwrap()?;
+    watcher.abort();
+    assert_eq!(backend.exit_code(&boot)?, Some(23));
+    assert!(backend.inventory()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconcile_retains_only_an_allocated_build_cache() -> Result<()> {
+    use crate::{build_vm::CACHE_DISK, inventory::AllocationInventory};
+    let (dir, pool, ctl) = setup()?;
+    let backend = open(&pool, &ctl, options(dir.path()))?;
+    let inventory = AllocationInventory::default();
+
+    pool.allocate("orphan-before-cache", 1)?;
+    assert_eq!(
+        backend.reconcile_allocations(&inventory).await?,
+        ["orphan-before-cache"]
+    );
+    backend.ensure_disk(CACHE_DISK, crate::extent::BLOCK_BYTES)?;
+    assert!(backend.reconcile_allocations(&inventory).await?.is_empty());
+    assert!(pool.has_object(CACHE_DISK)?);
+    backend.clear_buildkit_cache().await?;
+    pool.allocate("orphan-after-cache", 1)?;
+    assert_eq!(
+        backend.reconcile_allocations(&inventory).await?,
+        ["orphan-after-cache"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn newer_scope_generation_rekeys_build_cache_and_other_scopes_skip_lease() -> Result<()> {
+    use crate::build_vm::CACHE_DISK;
+    let (dir, pool, ctl) = setup()?;
+    let mut cfg = options(dir.path());
+    cfg.buildkit_cache_bytes = Some(crate::extent::BLOCK_BYTES);
+    let backend = open(&pool, &ctl, cfg)?;
+    let mut owner = Scope {
+        generation: 1,
+        ..support::scope("owner")
+    };
+    let (_, lock) = backend.acquire_build_cache(&owner).await?.unwrap();
+    let (old_key, _) = backend
+        .catalog()
+        .disk_secret(CACHE_DISK, backend.sealer.as_ref())?;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            backend.acquire_build_cache(&support::scope("other"))
+        )
+        .await
+        .unwrap()?
+        .is_none()
+    );
+    drop(lock);
+    owner.generation += 1;
+    let (_, lock) = backend.acquire_build_cache(&owner).await?.unwrap();
+    let (new_key, _) = backend
+        .catalog()
+        .disk_secret(CACHE_DISK, backend.sealer.as_ref())?;
+    assert!(old_key != new_key);
+    owner.generation -= 1;
+    assert!(backend.acquire_build_cache(&owner).await?.is_none());
+    drop(lock);
     Ok(())
 }

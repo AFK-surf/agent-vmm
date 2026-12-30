@@ -106,6 +106,18 @@ impl LocalDom0Backend {
                 return Ok(Resolution::Local(Some(r.vip)));
             }
         }
+        for route in self.project_services()? {
+            let service = route.service;
+            let alias = service.service_name;
+            if service.project_scope == b.scope.id
+                && service.scope_generation == b.scope.generation
+                && (name.eq_ignore_ascii_case(&alias)
+                    || name.eq_ignore_ascii_case(&format!("{alias}.services.agent"))
+                    || name.eq_ignore_ascii_case(&format!("{alias}.{}.agent", b.scope.id)))
+            {
+                return Ok(Resolution::Local(Some(route.vip)));
+            }
+        }
         if !name.contains('.') || name.ends_with(".agent") {
             return Ok(Resolution::Local(None));
         }

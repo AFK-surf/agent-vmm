@@ -4,7 +4,7 @@
 //!
 //! Listens on the dedicated point-to-point carrier link (`169.254.77.2:8180`)
 //! and multiplexes:
-//! - `0x01` (`OP_CONTROL`): carrier -> dom0 control RPC (`serve_host_connection`)
+//! - `0x01` (`OP_CONTROL`): carrier -> dom0 control RPC (`serve_daemon_connection`)
 //! - `0x02` (`OP_GUEST_RELAY`): carrier -> dom0 guest TCP relay (`serve_guest_relay`)
 //! - `0x03` (`OP_HOST_SHARE`): dom0 -> carrier reverse 9p2000.L stream for host shares
 //! - `0x04` (`OP_SHUTDOWN`): carrier -> dom0 graceful shutdown request
@@ -26,8 +26,10 @@ use tokio::{
 };
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use vmm_dom0::{
-    backend::LocalDom0Backend, host_share::RemoteShareDialer, local::Result,
-    remote::serve_host_connection,
+    backend::LocalDom0Backend,
+    host_share::RemoteShareDialer,
+    local::Result,
+    remote::{DaemonAccess, serve_daemon_connection},
 };
 
 pub const OP_CONTROL: u8 = 0x01;
@@ -72,7 +74,7 @@ where
     let mut config = yamux::Config::default();
     config
         .set_split_send_size(16 * 1024)
-        .set_max_num_streams(2048);
+        .set_max_num_streams(2560);
     let mut connection = yamux::Connection::new(io.compat(), config, yamux::Mode::Server);
     let (tx, mut requests) = mpsc::channel::<OpenReply>(128);
     let (closed_tx, closed_rx) = watch::channel(false);
@@ -212,16 +214,19 @@ impl Server {
 
     pub async fn serve(self, backend: Arc<LocalDom0Backend>) -> Result<()> {
         let control_permits = Arc::new(Semaphore::new(128));
+        let stream_permits = Arc::new(Semaphore::new(1024));
         let relay_permits = Arc::new(Semaphore::new(1024));
         loop {
             let (tcp, _) = self.listener.accept().await?;
             let _ = tcp.set_nodelay(true);
             let backend = backend.clone();
             let control_permits = control_permits.clone();
+            let stream_permits = stream_permits.clone();
             let relay_permits = relay_permits.clone();
             let opener = spawn_mux_session(tcp, move |stream, mut session_closed| {
                 let backend = backend.clone();
                 let control_permits = control_permits.clone();
+                let stream_permits = stream_permits.clone();
                 let relay_permits = relay_permits.clone();
                 async move {
                     let mut stream = stream.compat();
@@ -230,10 +235,17 @@ impl Server {
                     };
                     match op {
                         OP_CONTROL => {
-                            let Ok(_permit) = control_permits.acquire_owned().await else {
+                            let Ok(permit) = control_permits.acquire_owned().await else {
                                 return;
                             };
-                            let _ = serve_host_connection(stream, &backend).await;
+                            let _ = serve_daemon_connection(
+                                stream,
+                                &backend,
+                                DaemonAccess::Carrier,
+                                permit,
+                                stream_permits,
+                            )
+                            .await;
                         }
                         OP_GUEST_RELAY => {
                             let Ok(_permit) = relay_permits.acquire_owned().await else {

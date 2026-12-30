@@ -41,6 +41,21 @@ impl CarrierClient {
             _ => Err(io::Error::other("expected carrier status")),
         }
     }
+    pub async fn set_port_forwards(
+        &self,
+        boot: vmm_core::BootIdentity,
+        forwards: Vec<vmm_dom0::port_forward::PortForward>,
+    ) -> io::Result<Vec<vmm_dom0::port_forward::PortForward>> {
+        match self
+            .exchange(Request::SetPortForwards { boot, forwards })
+            .await?
+            .1
+        {
+            Reply::PortForwards(bound) => Ok(bound),
+            _ => Err(io::Error::other("expected bound port forwards")),
+        }
+    }
+
     pub async fn open_vsock(&self, port: u32) -> io::Result<UnixStream> {
         match self.exchange(Request::OpenVsock { port }).await? {
             (stream, Reply::Stream) => Ok(stream),

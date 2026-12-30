@@ -41,7 +41,14 @@ async fn grants_bind_the_peer_name_access_and_lifetime() -> vmm_core::Result<()>
     let grants = Shares::default();
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     let port = grants
-        .export("instance", "src", &root, true, Ipv4Addr::LOCALHOST, address)
+        .export(
+            "instance",
+            "src",
+            Some(&root),
+            true,
+            Ipv4Addr::LOCALHOST,
+            address,
+        )
         .await?;
     let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
     let mut version = (1_u32 << 20).to_le_bytes().to_vec();
@@ -65,7 +72,7 @@ async fn grants_bind_the_peer_name_access_and_lifetime() -> vmm_core::Result<()>
         .export(
             "another",
             "src",
-            &root,
+            Some(&root),
             false,
             Ipv4Addr::new(192, 0, 2, 8),
             address,
