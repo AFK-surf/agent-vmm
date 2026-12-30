@@ -190,7 +190,7 @@ impl CarrierTransportClient {
         }
     }
 
-    pub(super) async fn open_stream(&self, port: u32) -> io::Result<UnixStream> {
+    pub(super) async fn open_stream(&self, port: u32) -> io::Result<crate::server::GuestStream> {
         let op = match port {
             CONTROL_PORT => OP_CONTROL,
             GUEST_PORT => OP_GUEST_RELAY,
@@ -209,6 +209,7 @@ impl CarrierTransportClient {
                 self.session().await?.open_stream().await?
             }
         };
+        let outer_closed = session_closed.clone();
         let mut mux_stream = raw_stream.compat();
         mux_stream.write_u8(op).await?;
         mux_stream.flush().await?;
@@ -219,7 +220,10 @@ impl CarrierTransportClient {
                 _ = session_closed.wait_for(|&closed| closed) => {}
             }
         });
-        Ok(client_end)
+        Ok(crate::server::GuestStream::new(
+            client_end,
+            Some(outer_closed),
+        ))
     }
 
     pub(super) async fn request_shutdown(&self) -> io::Result<()> {
@@ -441,8 +445,8 @@ mod tests {
         let server1 = start_test_server_mux(server_io1.unwrap());
 
         // Concurrent forward OP_CONTROL + OP_GUEST_RELAY streams.
-        let mut ctl = client.open_stream(CONTROL_PORT).await.unwrap();
-        let mut relay = client.open_stream(GUEST_PORT).await.unwrap();
+        let mut ctl = client.open_stream(CONTROL_PORT).await.unwrap().stream;
+        let mut relay = client.open_stream(GUEST_PORT).await.unwrap().stream;
         ctl.write_all(b"ping").await.unwrap();
         ctl.shutdown().await.unwrap();
         relay.write_all(b"guest").await.unwrap();
@@ -496,7 +500,7 @@ mod tests {
         // Round 2: reconnect automatically over the same UnixDatagram pair.
         let (ctl2_res, server_io2) = tokio::join!(client.open_stream(CONTROL_PORT), peer.accept());
         let server2 = start_test_server_mux(server_io2.unwrap());
-        let mut ctl2 = ctl2_res.unwrap();
+        let mut ctl2 = ctl2_res.unwrap().stream;
         ctl2.write_all(b"after-reconnect").await.unwrap();
         ctl2.shutdown().await.unwrap();
         let mut ctl2_resp = Vec::new();
@@ -538,7 +542,7 @@ mod tests {
 
         // Stream 512 KiB (> TCP_BUF_SIZE and SO_SNDBUF) to exercise TCP windowing and mux flow control.
         let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
-        let mut ctl = client.open_stream(CONTROL_PORT).await.unwrap();
+        let mut ctl = client.open_stream(CONTROL_PORT).await.unwrap().stream;
         let send_payload = payload.clone();
         let writer = tokio::spawn(async move {
             ctl.write_all(&send_payload).await.unwrap();
@@ -573,7 +577,7 @@ mod tests {
         let server = start_test_server_mux(server_io.unwrap());
 
         // Open a forward control stream and keep the local write half open.
-        let mut ctl = client.open_stream(CONTROL_PORT).await.unwrap();
+        let mut ctl = client.open_stream(CONTROL_PORT).await.unwrap().stream;
         ctl.write_all(b"half-open").await.unwrap();
 
         // Disconnect the server session while the local UnixStream never sends EOF.

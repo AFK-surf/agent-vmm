@@ -79,6 +79,10 @@ impl CarrierHypervisor for MockCarrierHypervisor {
             .get(&port)
             .ok_or_else(|| io::Error::other("unknown Guest port"))?
             .clone();
-        Ok(Box::pin(UnixStream::connect(path)))
+        Ok(Box::pin(async move {
+            Ok(crate::server::GuestStream::from(
+                UnixStream::connect(path).await?,
+            ))
+        }))
     }
 }

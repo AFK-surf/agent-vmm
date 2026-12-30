@@ -28,7 +28,11 @@ impl CarrierHypervisor for UnresponsiveGuest {
                 Err(io::ErrorKind::ConnectionReset.into())
             }));
         }
-        Ok(Box::pin(async { Ok(UnixStream::pair()?.0) }))
+        Ok(Box::pin(async {
+            Ok(vmm_carrier_macos::server::GuestStream::from(
+                UnixStream::pair()?.0,
+            ))
+        }))
     }
     fn request_stop(&mut self) -> io::Result<()> {
         self.stopping.take().unwrap().send(()).unwrap();
