@@ -53,6 +53,8 @@ jobs:
           "$PIONC" check --workspace --include-tests pion
           "$PIONC" test --package vmm_host pion
           "$PIONC" build --package vmm_cli -o "$RUNNER_TEMP/vmm-cli" pion
+          cargo build --locked -p vmm-host-io
+          export VMM_HOST_IO="$PWD/target/debug/vmm-host-io"
           python3 pion/tests/host_test.py "$RUNNER_TEMP/vmm-cli" -v
       - name: Test and lint the console
         env:

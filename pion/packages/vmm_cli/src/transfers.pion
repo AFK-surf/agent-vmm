@@ -1,0 +1,137 @@
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "term"
+import "vmm_host"
+
+fn string_field(key : String, value : String) -> json::JsonField { json::field(key, json::JsonValue::JStr(value)) }
+
+fn action(method : String, args : Array[json::JsonField]) -> String {
+  let fields = [string_field("method", method)]
+  for field in args { fields.push(field) }
+  json::stringify(json::JsonValue::JObj(fields))
+}
+
+fn call_io[T](result : Result[T, ioerr::IoError]) -> Result[T, String] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(error) => Err(error.to_string())
+  }
+}
+
+fn invoke_guest(w : World, root : String, plan : String, source : vmm_host::StreamSource) -> Result[json::JsonValue, String] {
+  vmm_host::call_guest(w, root, plan, source, fn(tag, bytes) {
+    if tag == 1 { call_io(os::stderr_write(w, bytes)) } else { call_io(os::stdout_write(w, bytes)) }
+  })
+}
+
+fn exec_plan(id : String, command : Array[String], tty : json::JsonValue, interactive : Bool) -> String {
+  let argv : Array[json::JsonValue] = []
+  for arg in command { argv.push(json::JsonValue::JStr(arg)) }
+  action("exec", [
+    string_field("sandbox", id),
+    json::field("argv", json::JsonValue::JArr(argv)),
+    json::field("tty", tty),
+    json::field("interactive", json::JsonValue::JBool(interactive)),
+  ])
+}
+
+fn cli_exec(w : World, root : String, args : Array[String]) -> Result[Int, String] {
+  let interactive = args.length() > 0 && args[0] == "-it"
+  let start = if interactive { 1 } else { 0 }
+  if args.length() <= start + 1 { return Err("Usage: exec [-it] ID COMMAND [ARG ...]") }
+  let tty = if interactive {
+    let (rows, columns) = match term::size(w, 0) {
+      Some(size) => (size.rows, size.cols)
+      None => (24, 80)
+    }
+    json::JsonValue::JObj([
+      json::field("rows", json::JsonValue::JInt(rows.to_int64())),
+      json::field("columns", json::JsonValue::JInt(columns.to_int64())),
+    ])
+  } else { json::JsonValue::JNull }
+  let raw = interactive && term::is_terminal(w, 0)
+  if raw { call_io(term::make_raw(w, 0))? }
+  let source = if interactive { vmm_host::StreamSource::Terminal } else { vmm_host::StreamSource::NoInput }
+  let reply = invoke_guest(w, root, exec_plan(args[start], trailing(args, start + 1), tty, interactive), source)
+  if raw { call_io(term::restore(w, 0))? }
+  let exit = json::obj_get(reply?, "exit").unwrap_or(json::JsonValue::JNull)
+  let code = json::as_int(json::obj_get(exit, "code").unwrap_or(json::JsonValue::JNull))
+  match code {
+    Some(value) => Ok(value.to_int())
+    None => Err("Guest did not report an exit code")
+  }
+}
+
+fn target_path(value : String) -> Option[(String, String)] {
+  let pieces = value.split(":")
+  if pieces.length() != 2 || pieces[0] == "" || pieces[1] == "" { None } else { Some((pieces[0], pieces[1])) }
+}
+
+fn local_transfer(w : World, root : String, plan : String, path : String, upload : Bool) -> Result[json::JsonValue, String] {
+  let opts = if upload {
+    fs::OpenOptions::{ ..fs::open_options(), nofollow: true, nonblock: true }
+  } else {
+    fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, create_new: true, nofollow: true, mode: 0x180 }
+  }
+  let file = call_io(fs::open(w, path, opts))?
+  let result = if upload {
+    invoke_guest(w, root, plan, vmm_host::StreamSource::File(file))
+  } else {
+    vmm_host::call_guest(w, root, plan, vmm_host::StreamSource::NoInput, fn(_, bytes) { call_io(fs::write_all(w, file, bytes)) })
+  }
+  let closed = fs::close(w, file)
+  if result.is_err() && !upload { let _ = fs::remove_file(w, path) }
+  call_io(closed)?
+  result
+}
+
+fn cli_copy(w : World, root : String, args : Array[String]) -> Result[String, String] {
+  if args.length() != 2 { return Err("Usage: cp SOURCE DESTINATION") }
+  let result = match (target_path(args[0]), target_path(args[1])) {
+    (Some((id, path)), None) => local_transfer(w, root, action("file_read", [
+      string_field("sandbox", id), string_field("path", path),
+      json::field("max_bytes", json::JsonValue::JInt(0L)),
+    ]), args[1], false)
+    (None, Some((id, path))) => local_transfer(w, root, action("file_write", [
+      string_field("sandbox", id), string_field("path", path), string_field("request", request_key(w)?),
+    ]), args[0], true)
+    _ => Err("Use one guest path in ID:PATH form")
+  }
+  Ok(json::stringify(result?))
+}
+
+fn cli_volume(w : World, root : String, args : Array[String]) -> Result[String, String] {
+  let result = match args.length() {
+    4 if args[0] == "export" => local_transfer(w, root, action("volume_export", [
+      string_field("sandbox", args[1]), string_field("volume", args[2]),
+    ]), args[3], false)
+    5 if args[0] == "import" => local_transfer(w, root, action("volume_import", [
+      string_field("sandbox", args[1]), string_field("volume", args[2]), string_field("path", args[3]),
+      string_field("request", request_key(w)?),
+    ]), args[4], true)
+    _ => Err("Usage: volume export ID VOLUME ARCHIVE | volume import ID VOLUME GUEST_PATH ARCHIVE")
+  }
+  Ok(json::stringify(result?))
+}
+
+fn cli_build(w : World, root : String, args : Array[String]) -> Result[String, String] {
+  if args.length() == 3 && args[0] == "--oci" && args[1].starts_with("/") {
+    let result = invoke_guest(w, root, action("install_image", [
+      string_field("archive", args[1]), string_field("manifest", args[2]),
+    ]), vmm_host::StreamSource::NoInput)?
+    let _ = vmm_host::call_service(w, root, ["image-record", args[2]])?
+    return Ok(json::stringify(result))
+  }
+  if args.length() < 2 || args.length() > 3 || !args[0].starts_with("/") || (args.length() == 3 && args[2] != "--internet") {
+    return Err("Usage: build ABSOLUTE_CONTEXT_TAR DOCKERFILE [--internet] | build --oci ABSOLUTE_ARCHIVE MANIFEST")
+  }
+  let result = invoke_guest(w, root, action("build", [
+    string_field("context", args[0]), string_field("dockerfile", args[1]), string_field("request", request_key(w)?),
+    json::field("internet", json::JsonValue::JBool(args.length() == 3)),
+  ]), vmm_host::StreamSource::NoInput)?
+  let manifest = json::as_str(jget(result, "manifest")).unwrap_or("")
+  let _ = vmm_host::call_service(w, root, ["image-record", manifest])?
+  Ok(json::stringify(result))
+}

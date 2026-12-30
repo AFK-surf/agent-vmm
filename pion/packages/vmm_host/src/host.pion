@@ -34,13 +34,14 @@ fn initialize(db : Database) -> Result[Unit, String] {
   let _ = query(db, "PRAGMA busy_timeout=5000")?
   let app = query(db, "PRAGMA application_id")?[0][0]
   let version = query(db, "PRAGMA user_version")?[0][0]
-  if app == "1447906610" && version == "1" {
+  if app == "1447906610" && (version == "1" || version == "2") {
     transaction(db, fn() {
-      let _ = query(db, "ALTER TABLE pool DROP COLUMN reconcile_epoch")?
-      let _ = query(db, "PRAGMA user_version=2")?
+      if version == "1" { let _ = query(db, "ALTER TABLE pool DROP COLUMN reconcile_epoch")? }
+      install_developer_schema(db)?
+      let _ = query(db, "PRAGMA user_version=3")?
       Ok(())
     })?
-  } else if app != "1447906610" || version != "2" {
+  } else if app != "1447906610" || version != "3" {
     if app != "0" || version != "0" || query(db, "SELECT name FROM sqlite_schema")?.length() != 0 {
       return Err("Unsupported VMM database")
     }
@@ -53,7 +54,8 @@ fn initialize(db : Database) -> Result[Unit, String] {
       let _ = query(db, "CREATE TABLE boots (scope TEXT NOT NULL REFERENCES scopes(id), sandbox TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(scope,sandbox))")?
       let _ = query(db, "CREATE TABLE observations (scope TEXT NOT NULL, sandbox TEXT NOT NULL, vm_id TEXT, phase TEXT NOT NULL CHECK(phase IN ('running','quiesced','absent','unverified')), PRIMARY KEY(scope,sandbox), FOREIGN KEY(scope,sandbox) REFERENCES boots(scope,sandbox) ON DELETE CASCADE)")?
       let _ = query(db, "PRAGMA application_id=1447906610")?
-      let _ = query(db, "PRAGMA user_version=2")?
+      install_developer_schema(db)?
+      let _ = query(db, "PRAGMA user_version=3")?
       Ok(())
     })?
   }
@@ -118,8 +120,13 @@ fn payload(operation : String, args : Array[String]) -> String {
   json::stringify(json::JsonValue::JArr(fields))
 }
 
+fn register_developer(host : Host, id : String) -> Result[Unit, String] {
+  let _ = query(host.db, "INSERT INTO registrations VALUES (?,'active') ON CONFLICT DO NOTHING", [id])?
+  Ok(())
+}
+
 pub fn register(host : Host, request_id : String, id : String) -> Result[String, String] {
-  if id == "" || id.contains("\u{0}") { return Err("Registration ID is required") }
+  if id == "" || id.contains("\u{0}") || id.starts_with("developer:") { return Err("Invalid registration ID") }
   change(host, request_id, payload("register", [id]), fn() {
     let _ = query(host.db, "INSERT INTO registrations VALUES (?,'active')", [id])?
     Ok("active")

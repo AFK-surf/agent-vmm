@@ -77,8 +77,7 @@ fn read_exact(w : World, conn : dial::LocalConn, n : Int, deadline : Int64) -> R
   Ok(bytes)
 }
 
-fn write_frame(w : World, conn : dial::LocalConn, request : String, limit : Int) -> Result[Unit, String] {
-  let data = request.to_bytes()
+fn write_payload(w : World, conn : dial::LocalConn, data : Bytes, limit : Int) -> Result[Unit, String] {
   let n = data.length()
   if n > limit { return Err("Request exceeds frame limit") }
   let frame = Bytes::new(4 + n)
@@ -87,13 +86,21 @@ fn write_frame(w : World, conn : dial::LocalConn, request : String, limit : Int)
   io(dial::local_write_all(w, conn, frame))
 }
 
-fn read_frame(w : World, conn : dial::LocalConn, limit : Int, timeout_ms : Int64) -> Result[json::JsonValue, String] {
+fn write_frame(w : World, conn : dial::LocalConn, request : String, limit : Int) -> Result[Unit, String] {
+  write_payload(w, conn, request.to_bytes(), limit)
+}
+
+fn read_payload(w : World, conn : dial::LocalConn, limit : Int, timeout_ms : Int64) -> Result[Bytes, String] {
   let deadline = proc::monotonic_ms(w) + timeout_ms
   let header = read_exact(w, conn, 4, deadline)?
   let mut size = 0L
   for i in 0..<4 { size = size * 256L + header[i].to_int().to_int64() }
   if size <= 0L || size > limit.to_int64() { return Err("Invalid socket frame size") }
-  json::parse(read_exact(w, conn, size.to_int(), deadline)?.to_string())
+  read_exact(w, conn, size.to_int(), deadline)
+}
+
+fn read_frame(w : World, conn : dial::LocalConn, limit : Int, timeout_ms : Int64) -> Result[json::JsonValue, String] {
+  json::parse(read_payload(w, conn, limit, timeout_ms)?.to_string())
 }
 
 fn exchange(w : World, conn : dial::LocalConn, request : String, limit : Int) -> Result[json::JsonValue, String] {

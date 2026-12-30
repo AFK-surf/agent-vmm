@@ -76,10 +76,11 @@ fn transaction[T](db : Database, run : () -> Result[T, String]) -> Result[T, Str
   }
 }
 
-fn open_db(path : String) -> Result[Database, String] {
+fn open_db(path : String, read_only : Bool = false) -> Result[Database, String] {
   let out = unsafe { ptr_alloc(8L) }
-  // READWRITE | CREATE | NOFOLLOW
-  let rc = unsafe { sqlite3_open_v2(path.as_cstr(), out, 0x01000006, ptr_null()) }
+  // Use NOFOLLOW for both the writer and event readers.
+  let flags = if read_only { 0x01000001 } else { 0x01000006 }
+  let rc = unsafe { sqlite3_open_v2(path.as_cstr(), out, flags, ptr_null()) }
   let db = unsafe { ptr_read_ptr(out, 0L) }
   unsafe { ptr_free(out) }
   if rc == 0 { return Ok(Database::{ handle: db }) }

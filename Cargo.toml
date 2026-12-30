@@ -10,6 +10,7 @@ members = [
     "bins/agent-vmm-service-executor",
     "bins/l4h-dom0d",
     "bins/vmm-guest-init",
+    "bins/vmm-host-io",
     "crates/agent-vmm-proto",
     "crates/netdev-compat",
     "crates/vmm-carrier-macos",

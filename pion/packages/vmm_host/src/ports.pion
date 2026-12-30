@@ -1,0 +1,68 @@
+import "json"
+import "os"
+import "proc"
+
+struct Forward {
+  identity : String
+  worker : proc::Child
+}
+
+fn close_forward(w : World, child : proc::Child) -> Unit {
+  proc::child_close_stdin(w, child)
+  match proc::child_wait_timeout(w, child, 150) {
+    Ok(Some(_)) => ()
+    _ => { let _ = proc::child_terminate_tree(w, child) }
+  }
+  proc::child_close(w, child)
+}
+
+fn tidy_forwards(w : World, workers : Map[String, Forward], desired : Map[String, String]) -> Unit {
+  for name in workers.keys() {
+    match workers.get(name) {
+      None => ()
+      Some(forward) => {
+        let status = proc::child_try_wait(w, forward.worker)
+        if desired.get(name).unwrap_or("") != forward.identity || !status.is_ok() || status.unwrap_or(None).is_some() {
+          close_forward(w, forward.worker)
+          let _ = workers.remove(name)
+        }
+      }
+    }
+  }
+}
+
+fn sync_forwards(w : World, host : Host, endpoint : Endpoint, workers : Map[String, Forward]) -> Result[Unit, String] {
+  let program = env_get(w, "VMM_HOST_IO").unwrap_or("")
+  let desired : Map[String, String] = Map::new()
+  if !program.starts_with("/") {
+    tidy_forwards(w, workers, desired)
+    return Ok(())
+  }
+  let endpoint_json = worker_endpoint(w, endpoint)?
+  let rows = query(host.db, "SELECT p.host_port,p.address,p.guest_port,b.identity FROM developer_ports p JOIN boots b ON b.scope='developer:' || p.config AND b.sandbox=p.config JOIN observations o USING(scope,sandbox) JOIN registrations r ON r.id=b.scope WHERE o.phase='running' AND r.phase='active' ORDER BY p.host_port,p.config")?
+  for row in rows {
+    if desired.get(row[0]).is_some() { continue }
+    let plan = json::JsonValue::JObj([
+      json::field("endpoint", endpoint_json),
+      json::field("action", json::JsonValue::JObj([
+        json::field("method", json::JsonValue::JStr("forward")),
+        json::field("address", json::JsonValue::JStr(row[1])),
+        json::field("host_port", json::parse(row[0])?),
+        json::field("guest_port", json::parse(row[2])?),
+        json::field("boot", json::parse(row[3])?),
+      ])),
+    ])
+    desired.set(row[0], json::stringify(plan))
+  }
+  tidy_forwards(w, workers, desired)
+  for name in desired.keys() {
+    if workers.get(name).is_some() { continue }
+    let plan = desired.get(name).unwrap_or("")
+    let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true, stdin: proc::Stdio::Pipe, stdout: proc::Stdio::Null }
+    match proc::start(w, [program, plan], opts) {
+      Ok(worker) => workers.set(name, Forward::{ identity: plan, worker })
+      Err(error) => { let _ = os::stderr_write_str(w, "Port " + name + ": " + error.to_string() + "\n") }
+    }
+  }
+  Ok(())
+}

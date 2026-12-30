@@ -1,11 +1,11 @@
 use std::{
     os::unix::fs::{FileTypeExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
-    net::{TcpListener, UnixListener},
+    net::{TcpListener, UnixListener, UnixStream},
     sync::Semaphore,
 };
 use tokio_rustls::{
@@ -18,8 +18,10 @@ use tokio_rustls::{
 };
 use vmm_dom0::{
     local::{Dom0Config, Result, TlsConfig, private_dir},
-    remote::serve_connection,
+    remote::{serve_connection, serve_host_connection},
 };
+
+const USAGE: &str = "usage: l4h-dom0d CONFIG.json [--init-pool] [--trusted-unix SOCKET]";
 
 fn acceptor(c: &TlsConfig) -> Result<TlsAcceptor> {
     let mut roots = RootCertStore::empty();
@@ -36,17 +38,21 @@ fn acceptor(c: &TlsConfig) -> Result<TlsAcceptor> {
 }
 pub async fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let path = args
-        .next()
-        .ok_or("usage: l4h-dom0d CONFIG.json [--init-pool]")?;
-    let init = match args.next() {
-        None => false,
-        Some(flag) if flag == "--init-pool" && args.next().is_none() => true,
-        _ => return Err("usage: l4h-dom0d CONFIG.json [--init-pool]".into()),
-    };
+    let path = args.next().ok_or(USAGE)?;
+    let mut init = false;
+    let mut trusted_path = None;
+    while let Some(flag) = args.next() {
+        if flag == "--init-pool" && !init {
+            init = true;
+        } else if flag == "--trusted-unix" && trusted_path.is_none() {
+            trusted_path = Some(PathBuf::from(args.next().ok_or(USAGE)?));
+        } else {
+            return Err(USAGE.into());
+        }
+    }
     let mut config = Dom0Config::read(Path::new(&path))?;
     let socket = config.socket.take();
-    if socket.is_none() && config.carrier_quic_listen.is_none() {
+    if socket.is_none() && trusted_path.is_none() && config.carrier_quic_listen.is_none() {
         return Err("configure a Unix or carrier QUIC control listener".into());
     }
     let quic = config
@@ -64,6 +70,10 @@ pub async fn run() -> Result<()> {
         None => None,
     };
     let unix = match socket {
+        Some(path) => Some(bind_unix(&path).await?),
+        None => None,
+    };
+    let trusted = match trusted_path {
         Some(path) => Some(bind_unix(&path).await?),
         None => None,
     };
@@ -90,11 +100,40 @@ pub async fn run() -> Result<()> {
             None => std::future::pending().await,
         }
     };
+    let trusted_server = async {
+        let Some(listener) = trusted else {
+            return std::future::pending().await;
+        };
+        // SO_PEERCRED identifies the connector at connect time.
+        let uid = unsafe { libc::geteuid() };
+        let permits = Arc::new(Semaphore::new(128));
+        loop {
+            let (stream, _) = listener.accept().await?;
+            if !same_uid(&stream, uid) {
+                continue;
+            }
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                continue;
+            };
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = serve_host_connection(stream, &backend).await;
+            });
+        }
+    };
     tokio::select! {
         result = handle.wait() => result,
         result = control_server => result,
         result = quic_server => result,
+        result = trusted_server => result,
     }
+}
+
+fn same_uid(stream: &UnixStream, uid: libc::uid_t) -> bool {
+    stream
+        .peer_cred()
+        .is_ok_and(|credential| credential.uid() == uid)
 }
 
 async fn optional<F: Future>(future: Option<F>) -> F::Output {
@@ -122,4 +161,17 @@ async fn bind_unix(socket: &Path) -> Result<UnixListener> {
     let unix = UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     Ok(unix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn trusted_unix_requires_the_current_uid() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert!(same_uid(&stream, uid));
+        assert!(!same_uid(&stream, uid ^ 1));
+    }
 }

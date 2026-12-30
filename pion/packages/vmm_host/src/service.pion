@@ -15,7 +15,19 @@ pub fn control(host : Host, args : Array[String]) -> Result[String, String] {
     "record-boot" if args.length() == 4 => record_boot(host, args[1], args[2], args[3])
     "phase" if args.length() == 2 => registration_phase(host, args[1])
     "observations" if args.length() == 2 => observation_json(host, args[1])
-    _ => Err("Expected register, retire, record-boot, phase, or observations")
+    "config-define" if args.length() == 8 => configure(host, args[1], args[2], args[3], args[4], args[5], args[6], args[7])
+    "config-clone" if args.length() == 4 => clone_config(host, args[1], args[2], args[3])
+    "port-add" if args.length() == 5 => add_port(host, args[1], args[2], args[3], args[4], false)
+    "port-add" if args.length() == 6 && args[5] == "--public" => add_port(host, args[1], args[2], args[3], args[4], true)
+    "port-rm" if args.length() == 4 => remove_port(host, args[1], args[2], args[3])
+    "share-resolve" if args.length() == 3 => resolve_share(host, args[1], args[2])
+    "share-revoke" if args.length() == 4 => revoke_share(host, args[1], args[2], args[3])
+    "image-list" if args.length() == 1 => developer_names(host, "", true)
+    "volume-list" if args.length() == 2 => developer_names(host, args[1], false)
+    "sandbox-status" if args.length() == 2 => developer_status(host, args[1])
+    "ps" if args.length() == 1 => list_developer(host)
+    "port-list" if args.length() == 2 => port_list(host, args[1])
+    _ => Err("Unknown or malformed control command")
   }
 }
 
@@ -55,13 +67,28 @@ fn decode_request(w : World, conn : dial::LocalConn) -> Result[Array[String], St
   Ok(args)
 }
 
-fn handle_control(w : World, host : Host, conn : dial::LocalConn) -> Bool {
+fn send_result(w : World, conn : dial::LocalConn, request : Result[String, String]) -> Unit {
+  let (key, result) = match request {
+    Ok(value) => ("ok", value)
+    Err(error) => ("error", error)
+  }
+  let response = json::JsonValue::JObj([json::field(key, json::JsonValue::JStr(result))])
+  let _ = write_frame(w, conn, json::stringify(response), CONTROL_LIMIT)
+}
+
+fn handle_control(w : World, host : Host, endpoint : Endpoint, request : Result[Array[String], String]) -> (Bool, Result[String, String]) {
   let mut schedule = false
-  let request = match decode_request(w, conn) {
+  let result = match request {
     Ok(args) if args.length() == 1 && args[0] == "reconcile" => {
       schedule = true
       Ok("scheduled")
     }
+    Ok(args) if args.length() == 5 && args[0] == "share-grant" => grant_share(w, host, args[1], args[2], args[3], args[4])
+    Ok(args) if args.length() == 2 && args[0] == "image-record" => record_image(w, host, endpoint, args[1])
+    Ok(args) if args.length() == 2 && args[0] == "network-tighten" => tighten_network(w, host, endpoint, args[1])
+    Ok(args) if args.length() == 2 && args[0] == "start" => launch_developer(w, host, endpoint, args[1])
+    Ok(args) if args.length() == 2 && args[0] == "stop" => stop_developer(w, host, endpoint, args[1])
+    Ok(args) if args.length() == 2 && args[0] == "rm" => remove_developer(w, host, endpoint, args[1])
     Ok(args) => {
       let result = control(host, args)
       schedule = args.length() == 3 && args[0] == "retire" && result.is_ok()
@@ -69,26 +96,19 @@ fn handle_control(w : World, host : Host, conn : dial::LocalConn) -> Bool {
     }
     Err(error) => Err(error)
   }
-  let (key, result) = match request {
-    Ok(value) => ("ok", value)
-    Err(error) => ("error", error)
-  }
-  let response = json::JsonValue::JObj([json::field(key, json::JsonValue::JStr(result))])
-  let _ = write_frame(w, conn, json::stringify(response), CONTROL_LIMIT)
-  dial::local_close(w, conn)
-  schedule
+  (schedule, result)
 }
 
 pub fn serve(w : World, root : String, endpoint : Endpoint) -> Result[Unit, String] {
   io(os::install_terminate_handler(w))?
   let host = open(w, root)?
-  let path = root + "/vmm.sock"
-  let result = serve_pool(w, host, path, endpoint)
+  let result = serve_pool(w, host, root, endpoint)
   close(w, host)
   result
 }
 
-fn serve_pool(w : World, host : Host, path : String, endpoint : Endpoint) -> Result[Unit, String] {
+fn serve_pool(w : World, host : Host, root : String, endpoint : Endpoint) -> Result[Unit, String] {
+  let path = root + "/vmm.sock"
   // A process killed while holding the pool lock can leave its socket path.
   match fs::lstat(w, path) {
     Ok(info) => {
@@ -100,13 +120,17 @@ fn serve_pool(w : World, host : Host, path : String, endpoint : Endpoint) -> Res
     }
   }
   let listener = io(dial::local_listen(w, path))?
-  let result = run_service(w, host, listener, endpoint)
+  let workers : Map[String, Forward] = Map::new()
+  let result = run_service(w, host, listener, endpoint, root, workers)
+  tidy_forwards(w, workers, Map::new())
   dial::local_listener_close(w, listener)
   result
 }
 
-fn run_service(w : World, host : Host, listener : dial::LocalListener, endpoint : Endpoint) -> Result[Unit, String] {
+fn run_service(w : World, host : Host, listener : dial::LocalListener, endpoint : Endpoint, root : String, workers : Map[String, Forward]) -> Result[Unit, String] {
+  let streams = Mutex::new(0)
   let mut next = 0L
+  let mut forward_after = 0L
   while os::terminated_signal(w) == 0 {
     if next >= 0L && proc::monotonic_ms(w) >= next {
       let retry = match reconcile_after_restart(w, host, endpoint) {
@@ -124,8 +148,39 @@ fn run_service(w : World, host : Host, listener : dial::LocalListener, endpoint 
       }
       next = if retry { proc::monotonic_ms(w) + 5000L } else { -1L }
     }
+    if proc::monotonic_ms(w) >= forward_after {
+      let _ = sync_forwards(w, host, endpoint, workers)
+      forward_after = proc::monotonic_ms(w) + 1000L
+    }
     match dial::local_accept(w, listener, 250) {
-      Ok(conn) => if handle_control(w, host, conn) { next = 0L }
+      Ok(conn) => {
+        let connection = Mutex::new(move conn)
+        let request = connection.with_lock(fn(c) { decode_request(w, c) })
+        match request {
+          Ok(args) if args.length() == 2 && args[0] == "logs" && (args[1] == "read" || args[1] == "follow") =>
+          start_stream(w, connection, streams, StreamWork::Serial(root + "/serial.log", args[1] == "follow"))
+          Ok(args) if args.length() == 2 && args[0] == "watch" =>
+          start_stream(w, connection, streams, StreamWork::Watch(root, args[1]))
+          Ok(args) if args.length() >= 1 && args[0] == "guest-stream" => {
+            match prepare_guest_stream(w, host, endpoint, args) {
+              Ok(plan) => start_stream(w, connection, streams, StreamWork::Guest(plan))
+              Err(error) => connection.with_lock(fn(c) {
+                send_result(w, c, Err(error))
+                dial::local_close(w, c)
+              })
+            }
+          }
+          _ => {
+            let (schedule, result) = handle_control(w, host, endpoint, request)
+            connection.with_lock(fn(c) {
+              send_result(w, c, result)
+              dial::local_close(w, c)
+            })
+            if schedule { next = 0L }
+            forward_after = 0L
+          }
+        }
+      }
       Err(e) => {
         if !ioerr::is_kind(e, ioerr::ErrorKind::TimedOut) && os::terminated_signal(w) == 0 {
           return Err(e.to_string())

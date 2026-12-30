@@ -1,0 +1,270 @@
+import "fs"
+import "json"
+import "os"
+import "vmm_host"
+
+struct Tool {
+  name : String
+  description : String
+  parameters : Array[(String, String)]
+  reading : Bool
+  destructive : Bool
+}
+
+fn tools() -> Array[Tool] {
+  [
+    Tool::{ name: "sandbox_status", description: "Read one sandbox state.", parameters: [("id","string")], reading: true, destructive: false },
+    Tool::{ name: "sandbox_run", description: "Run an installed image with the app or machine preset.", parameters: [("id","string"),("manifest","string"),("preset","string")], reading: false, destructive: false },
+    Tool::{ name: "sandbox_stop", description: "Stop a sandbox and retain its root disk.", parameters: [("id","string")], reading: false, destructive: false },
+    Tool::{ name: "sandbox_delete", description: "Remove a sandbox and its root disk.", parameters: [("id","string")], reading: false, destructive: true },
+    Tool::{ name: "sandbox_exec", description: "Run an argument vector inside one sandbox.", parameters: [("id","string"),("argv","array")], reading: false, destructive: true },
+    Tool::{ name: "proc_list", description: "List sandbox processes.", parameters: [("id","string")], reading: true, destructive: false },
+    Tool::{ name: "proc_kill", description: "Terminate one sandbox process.", parameters: [("id","string"),("process","string")], reading: false, destructive: true },
+    Tool::{ name: "logs_read", description: "Read recent workload log records.", parameters: [("id","string")], reading: true, destructive: false },
+    Tool::{ name: "file_read", description: "Read up to 64 KiB of text from a guest workspace file.", parameters: [("id","string"),("path","string")], reading: true, destructive: false },
+    Tool::{ name: "file_write", description: "Write text to one guest workspace file.", parameters: [("id","string"),("path","string"),("text","string")], reading: false, destructive: true },
+    Tool::{ name: "file_copy", description: "Copy one file from an existing ShareGrant to the guest workspace.", parameters: [("id","string"),("share","string"),("source","string"),("target","string")], reading: false, destructive: true },
+    Tool::{ name: "network_tighten", description: "Disable outbound traffic for one sandbox.", parameters: [("id","string")], reading: false, destructive: false },
+    Tool::{ name: "port_list", description: "List configured ports of one sandbox.", parameters: [("id","string")], reading: true, destructive: false },
+    Tool::{ name: "volume_list", description: "List volumes of one sandbox.", parameters: [("id","string")], reading: true, destructive: false },
+    Tool::{ name: "image_list", description: "List installed images recorded by the developer host.", parameters: [], reading: true, destructive: false },
+    Tool::{ name: "env_status", description: "List developer sandboxes and their current states.", parameters: [], reading: true, destructive: false },
+  ]
+}
+
+fn describe(tool : Tool) -> json::JsonValue {
+  let properties : Array[json::JsonField] = []
+  let required_fields : Array[json::JsonValue] = []
+  for param in tool.parameters {
+    let (key, typ) = param
+    let constraints = [string_field("type", typ)]
+    if typ == "array" { constraints.push(json::field("items", json::JsonValue::JObj([string_field("type", "string")]))) }
+    properties.push(json::field(key, json::JsonValue::JObj(constraints)))
+    required_fields.push(json::JsonValue::JStr(key))
+  }
+  json::JsonValue::JObj([
+    string_field("name", tool.name),
+    string_field("description", tool.description),
+    json::field("inputSchema", json::JsonValue::JObj([
+      string_field("type", "object"),
+      json::field("properties", json::JsonValue::JObj(properties)),
+      json::field("required", json::JsonValue::JArr(required_fields)),
+      json::field("additionalProperties", json::JsonValue::JBool(false)),
+    ])),
+    json::field("annotations", json::JsonValue::JObj([
+      json::field("readOnlyHint", json::JsonValue::JBool(tool.reading)),
+      json::field("destructiveHint", json::JsonValue::JBool(tool.destructive)),
+    ])),
+  ])
+}
+
+fn jget(value : json::JsonValue, key : String) -> json::JsonValue {
+  json::obj_get(value, key).unwrap_or(json::JsonValue::JNull)
+}
+
+fn str_arg(value : json::JsonValue, key : String) -> String {
+  json::as_str(jget(value, key)).unwrap_or("")
+}
+
+fn check_arguments(tool : Tool, args : json::JsonValue) -> Result[Unit, String] {
+  let fields = match args {
+    json::JsonValue::JObj(fields) => fields
+    _ => return Err("Expected arguments object")
+  }
+  if fields.length() != tool.parameters.length() { return Err("Unexpected or missing tool arguments") }
+  for spec in tool.parameters {
+    let (name, kind) = spec
+    let value = jget(args, name)
+    if kind == "string" && json::as_str(value).is_none() { return Err("Expected string argument " + name) }
+    if kind == "array" {
+      match json::as_arr(value) {
+        None => return Err("Expected array argument " + name)
+        Some(values) => {
+          if values.length() == 0 { return Err("Expected nonempty array " + name) }
+          for item in values {
+            if json::as_str(item).is_none() { return Err("Expected string entries in " + name) }
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+fn capture_guest(w : World, root : String, plan : String, source : vmm_host::StreamSource) -> Result[String, String] {
+  let text = StringBuilder::new()
+  let mut count = 0
+  let metadata = vmm_host::call_guest(w, root, plan, source, fn(_, bytes) {
+    if bytes.length() > 65536 - count { return Err("Tool output exceeds 64 KiB") }
+    count = count + bytes.length()
+    text.write_string(bytes.to_string())
+    Ok(())
+  })?
+  let data = json::stringify(metadata)
+  Ok(if count == 0 { data } else { text.to_string() + "\n" + data })
+}
+
+fn valid_components(path : String) -> Result[Array[String], String] {
+  let pieces = path.split("/")
+  for part in pieces {
+    if part == "" || part == "." || part == ".." || part.contains("\\") || part.contains("\u{0}") {
+      return Err("Expected a path beneath the ShareGrant root")
+    }
+  }
+  Ok(pieces)
+}
+
+fn share_source(w : World, root : String, id : String, grant : String, relative : String) -> Result[fs::File, String] {
+  let parts = valid_components(relative)?
+  let binding = json::parse(vmm_host::call_service(w, root, ["share-resolve", id, grant])?)?
+  let fields = json::as_arr(binding).unwrap_or([])
+  if fields.length() != 3 { return Err("Invalid ShareGrant") }
+  let path = json::as_str(fields[0]).unwrap_or("")
+  if !path.starts_with("/") { return Err("Invalid ShareGrant root") }
+  let parents = if path == "/" { [] } else { valid_components(path.to_bytes().slice(1, path.to_bytes().length()).to_string())? }
+  let dir = open_parents(w, call_io(fs::open_dir(w, "/"))?, parents, parents.length())?
+  let metadata = fs::dir_metadata(w, dir)
+  match metadata {
+    Ok(info) if info.dev.to_string() == json::as_str(fields[1]).unwrap_or("") && info.ino.to_string() == json::as_str(fields[2]).unwrap_or("") => ()
+    _ => {
+      let _ = fs::dir_close(w, dir)
+      return Err("ShareGrant root changed")
+    }
+  }
+  let parent = open_parents(w, dir, parts, parts.length() - 1)?
+  let file = fs::dir_open_file(w, parent, parts[parts.length() - 1], fs::OpenOptions::{ ..fs::open_options(), nofollow: true, nonblock: true })
+  let _ = fs::dir_close(w, parent)
+  let handle = call_io(file)?
+  match fs::file_metadata(w, handle) {
+    Ok(info) if (info.raw_mode & 0xf000) == 0x8000 => Ok(handle)
+    _ => { let _ = fs::close(w, handle); Err("ShareGrant source must be a regular file") }
+  }
+}
+
+fn open_parents(w : World, root : fs::Dir, names : Array[String], limit : Int) -> Result[fs::Dir, String] {
+  let mut dir = root
+  for i in 0..<limit {
+    let next = fs::open_subdir(w, dir, names[i])
+    let _ = fs::dir_close(w, dir)
+    dir = call_io(next)?
+  }
+  Ok(dir)
+}
+
+fn call_tool(w : World, root : String, tool : Tool, args : json::JsonValue) -> Result[String, String] {
+  check_arguments(tool, args)?
+  let id = str_arg(args, "id")
+  match tool.name {
+    "sandbox_status" => vmm_host::call_service(w, root, ["sandbox-status", id])
+    "env_status" => vmm_host::call_service(w, root, ["ps"])
+    "sandbox_run" => run_developer(w, root, [id, str_arg(args, "manifest"), "--preset", str_arg(args, "preset")])
+    "sandbox_stop" => vmm_host::call_service(w, root, ["stop", id])
+    "sandbox_delete" => vmm_host::call_service(w, root, ["rm", id])
+    "network_tighten" => vmm_host::call_service(w, root, ["network-tighten", id])
+    "port_list" => vmm_host::call_service(w, root, ["port-list", id])
+    "volume_list" => vmm_host::call_service(w, root, ["volume-list", id])
+    "image_list" => vmm_host::call_service(w, root, ["image-list"])
+    "sandbox_exec" => capture_guest(w, root, action("exec", [
+      string_field("sandbox", id), json::field("argv", jget(args, "argv")),
+      json::field("tty", json::JsonValue::JNull), json::field("interactive", json::JsonValue::JBool(false)),
+    ]), vmm_host::StreamSource::NoInput)
+    "proc_list" | "proc_kill" | "logs_read" | "file_read" => {
+      let fields = [string_field("sandbox", id)]
+      let method = match tool.name {
+        "proc_list" => "process_list"
+        "proc_kill" => { fields.push(string_field("process", str_arg(args, "process"))); "process_kill" }
+        "file_read" => {
+          fields.push(string_field("path", str_arg(args, "path")))
+          fields.push(json::field("max_bytes", json::JsonValue::JInt(65536L)))
+          "file_read"
+        }
+        _ => "logs_read"
+      }
+      capture_guest(w, root, action(method, fields), vmm_host::StreamSource::NoInput)
+    }
+    "file_write" => capture_guest(w, root, action("file_write", [
+      string_field("sandbox", id), string_field("path", str_arg(args, "path")), string_field("request", request_key(w)?),
+    ]), vmm_host::StreamSource::Text(str_arg(args, "text")))
+    "file_copy" => {
+      let plan = action("file_write", [
+        string_field("sandbox", id), string_field("path", str_arg(args, "target")), string_field("request", request_key(w)?),
+      ])
+      let file = share_source(w, root, id, str_arg(args, "share"), str_arg(args, "source"))?
+      let result = capture_guest(w, root, plan, vmm_host::StreamSource::File(file))
+      let _ = fs::close(w, file)
+      result
+    }
+    _ => Err("Unknown tool")
+  }
+}
+
+fn rpc(id : json::JsonValue, key : String, value : json::JsonValue) -> json::JsonValue {
+  json::JsonValue::JObj([string_field("jsonrpc", "2.0"), json::field("id", id), json::field(key, value)])
+}
+
+fn rpc_error(id : json::JsonValue, code : Int64, message : String) -> json::JsonValue {
+  rpc(id, "error", json::JsonValue::JObj([
+    json::field("code", json::JsonValue::JInt(code)), string_field("message", message),
+  ]))
+}
+
+fn dispatch_mcp(w : World, root : String, message : json::JsonValue) -> Option[json::JsonValue] {
+  let id_option = json::obj_get(message, "id")
+  let id = id_option.unwrap_or(json::JsonValue::JNull)
+  let method = str_arg(message, "method")
+  if str_arg(message, "jsonrpc") != "2.0" || method == "" {
+    return Some(rpc_error(id, -32600L, "Invalid Request"))
+  }
+  if id_option.is_none() { return None }
+  let params = jget(message, "params")
+  let result = match method {
+    "initialize" => json::JsonValue::JObj([
+      string_field("protocolVersion", "2025-06-18"),
+      json::field("capabilities", json::JsonValue::JObj([json::field("tools", json::JsonValue::JObj([]))])),
+      json::field("serverInfo", json::JsonValue::JObj([string_field("name", "vmm"), string_field("version", "0.1.0")])),
+    ])
+    "ping" => json::JsonValue::JObj([])
+    "tools/list" => {
+      let items : Array[json::JsonValue] = []
+      for tool in tools() { items.push(describe(tool)) }
+      json::JsonValue::JObj([json::field("tools", json::JsonValue::JArr(items))])
+    }
+    "tools/call" => {
+      let name = str_arg(params, "name")
+      let mut chosen : Option[Tool] = None
+      for tool in tools() { if tool.name == name { chosen = Some(tool) } }
+      let (error, text) = match chosen {
+        None => return Some(rpc_error(id, -32602L, "Unknown tool"))
+        Some(tool) => match call_tool(w, root, tool, json::obj_get(params, "arguments").unwrap_or(json::JsonValue::JObj([]))) {
+          Ok(text) => (false, text)
+          Err(text) => (true, text)
+        }
+      }
+      json::JsonValue::JObj([
+        json::field("content", json::JsonValue::JArr([json::JsonValue::JObj([string_field("type", "text"), string_field("text", text)])])),
+        json::field("isError", json::JsonValue::JBool(error)),
+      ])
+    }
+    _ => return Some(rpc_error(id, -32601L, "Method not found"))
+  }
+  Some(rpc(id, "result", result))
+}
+
+fn serve_mcp(w : World, root : String) -> Int {
+  while true {
+    match io_read_line(w) {
+      None => return 0
+      Some(line) => {
+        let result = match json::parse(line) {
+          Ok(message) => dispatch_mcp(w, root, message)
+          Err(_) => Some(rpc_error(json::JsonValue::JNull, -32700L, "Parse error"))
+        }
+        match result {
+          Some(response) => if os::stdout_write_str(w, json::stringify(response) + "\n").is_err() { return 1 }
+          None => ()
+        }
+      }
+    }
+  }
+  0
+}

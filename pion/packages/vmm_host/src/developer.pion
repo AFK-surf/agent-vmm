@@ -1,0 +1,158 @@
+import "json"
+import "fs"
+
+fn install_developer_schema(db : Database) -> Result[Unit, String] {
+  let _ = query(db, "CREATE TABLE developer_configs (id TEXT PRIMARY KEY NOT NULL, preset TEXT NOT NULL CHECK(preset IN ('app','machine')), image TEXT NOT NULL, vcpus INTEGER NOT NULL CHECK(vcpus BETWEEN 1 AND 4294967295), memory_mib INTEGER NOT NULL CHECK(memory_mib > 0), command TEXT NOT NULL, egress TEXT NOT NULL DEFAULT 'DenyAll' CHECK(egress IN ('DenyAll','PublicInternet')))")?
+  let _ = query(db, "CREATE TABLE developer_ports (config TEXT NOT NULL REFERENCES developer_configs(id) ON DELETE CASCADE, address TEXT NOT NULL CHECK(address IN ('127.0.0.1','0.0.0.0')), host_port INTEGER NOT NULL CHECK(host_port BETWEEN 1 AND 65535), guest_port INTEGER NOT NULL CHECK(guest_port BETWEEN 1 AND 65535), PRIMARY KEY(config,host_port))")?
+  let _ = query(db, "CREATE TABLE developer_shares (config TEXT NOT NULL REFERENCES developer_configs(id) ON DELETE CASCADE, name TEXT NOT NULL, path TEXT NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL, PRIMARY KEY(config,name))")?
+  let _ = query(db, "CREATE TABLE developer_images (manifest TEXT PRIMARY KEY NOT NULL)")?
+  let _ = query(db, "CREATE TABLE developer_volumes (config TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(config,name))")?
+  let _ = query(db, "CREATE TABLE developer_events (revision INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, sandbox TEXT NOT NULL)")?
+  let _ = query(db, "CREATE TRIGGER event_config_add AFTER INSERT ON developer_configs BEGIN INSERT INTO developer_events(kind,sandbox) VALUES ('config_added',NEW.id); END")?
+  let _ = query(db, "CREATE TRIGGER event_config_change AFTER UPDATE ON developer_configs BEGIN INSERT INTO developer_events(kind,sandbox) VALUES ('config_changed',NEW.id); END")?
+  let _ = query(db, "CREATE TRIGGER event_config_remove AFTER DELETE ON developer_configs BEGIN INSERT INTO developer_events(kind,sandbox) VALUES ('config_removed',OLD.id); END")?
+  let _ = query(db, "CREATE TRIGGER event_port_add AFTER INSERT ON developer_ports BEGIN INSERT INTO developer_events(kind,sandbox) VALUES ('port_added',NEW.config); END")?
+  let _ = query(db, "CREATE TRIGGER event_port_remove AFTER DELETE ON developer_ports BEGIN INSERT INTO developer_events(kind,sandbox) VALUES ('port_removed',OLD.config); END")?
+  let _ = query(db, "CREATE TRIGGER event_status_add AFTER INSERT ON observations WHEN EXISTS(SELECT 1 FROM developer_configs WHERE id=NEW.sandbox AND NEW.scope='developer:' || id) BEGIN INSERT INTO developer_events(kind,sandbox) VALUES (NEW.phase,NEW.sandbox); END")?
+  let _ = query(db, "CREATE TRIGGER event_status_change AFTER UPDATE ON observations WHEN NEW.phase<>OLD.phase AND EXISTS(SELECT 1 FROM developer_configs WHERE id=NEW.sandbox AND NEW.scope='developer:' || id) BEGIN INSERT INTO developer_events(kind,sandbox) VALUES (NEW.phase,NEW.sandbox); END")?
+  Ok(())
+}
+
+fn identifier(value : String) -> Result[String, String] {
+  if value.length() == 0 || value.contains("\u{0}") { Err("Identifier is required") } else { Ok(value) }
+}
+
+fn positive_number(value : String, limit : Int64) -> Result[Int64, String] {
+  let number = json::as_int(json::parse(value)?).unwrap_or(0L)
+  if number <= 0L || number > limit || number.to_string() != value {
+    return Err("Expected a positive decimal integer")
+  }
+  Ok(number)
+}
+
+fn configure(host : Host, request : String, id : String, preset : String, image : String, cpu : String, ram : String, command : String) -> Result[String, String] {
+  let _ = identifier(id)?
+  let _ = identifier(image)?
+  let _ = positive_number(cpu, 4294967295L)?
+  let _ = positive_number(ram, 8796093022207L)?
+  let argv = required(json::as_arr(json::parse(command)?), "Expected an argument array")?
+  for arg in argv {
+    let value = required(json::as_str(arg), "Expected a string argument")?
+    if value.contains("\u{0}") { return Err("Argument contains NUL") }
+  }
+  if preset != "app" && preset != "machine" { return Err("Expected app or machine preset") }
+  if preset == "machine" && argv.length() != 0 { return Err("machine starts without a workload command") }
+  change(host, request, payload("config-define", [id, preset, image, cpu, ram, command]), fn() {
+    let saved = query(host.db, "SELECT preset,image,vcpus,memory_mib,command FROM developer_configs WHERE id=?", [id])?
+    if saved.length() != 0 {
+      let prior = saved[0]
+      if prior[0] == preset && prior[1] == image && prior[2] == cpu && prior[3] == ram && prior[4] == command { return Ok(id) }
+      return Err("Sandbox already has another configuration")
+    }
+    let _ = query(host.db, "INSERT INTO developer_configs(id,preset,image,vcpus,memory_mib,command) VALUES (?,?,?,?,?,?)", [id, preset, image, cpu, ram, command])?
+    Ok(id)
+  })
+}
+
+fn clone_config(host : Host, request : String, source : String, target : String) -> Result[String, String] {
+  let _ = identifier(target)?
+  change(host, request, payload("config-clone", [source, target]), fn() {
+    if query(host.db, "SELECT id FROM developer_configs WHERE id=?", [source])?.length() == 0 {
+      return Err("Unknown config")
+    }
+    let _ = query(host.db, "INSERT INTO developer_configs (id,preset,image,vcpus,memory_mib,command,egress) SELECT ?,preset,image,vcpus,memory_mib,command,egress FROM developer_configs WHERE id=?", [target, source])?
+    let _ = query(host.db, "INSERT INTO developer_ports SELECT ?,address,host_port,guest_port FROM developer_ports WHERE config=? AND address='127.0.0.1'", [target, source])?
+    Ok(target)
+  })
+}
+
+fn add_port(host : Host, request : String, id : String, host_port : String, guest_port : String, public_bind : Bool) -> Result[String, String] {
+  let _ = positive_number(host_port, 65535L)?
+  let _ = positive_number(guest_port, 65535L)?
+  let address = if public_bind { "0.0.0.0" } else { "127.0.0.1" }
+  change(host, request, payload("port-add", [id, address, host_port, guest_port]), fn() {
+    let _ = query(host.db, "INSERT INTO developer_ports VALUES (?,?,?,?)", [id, address, host_port, guest_port])?
+    Ok(address + ":" + host_port)
+  })
+}
+
+fn remove_port(host : Host, request : String, id : String, port : String) -> Result[String, String] {
+  let _ = positive_number(port, 65535L)?
+  change(host, request, payload("port-rm", [id, port]), fn() {
+    let _ = query(host.db, "DELETE FROM developer_ports WHERE config=? AND host_port=?", [id, port])?
+    Ok(port)
+  })
+}
+
+fn port_list(host : Host, id : String) -> Result[String, String] {
+  let values : Array[json::JsonValue] = []
+  for row in query(host.db, "SELECT address,host_port,guest_port FROM developer_ports WHERE config=? ORDER BY host_port", [id])? {
+    values.push(json::JsonValue::JObj([
+      json::field("address", json::JsonValue::JStr(row[0])),
+      json::field("host_port", json::parse(row[1])?),
+      json::field("guest_port", json::parse(row[2])?),
+    ]))
+  }
+  Ok(json::stringify(json::JsonValue::JArr(values)))
+}
+
+fn grant_share(w : World, host : Host, request : String, id : String, name : String, path : String) -> Result[String, String] {
+  if !path.starts_with("/") { return Err("Share root must be absolute") }
+  let _ = identifier(name)?
+  let canonical = io(fs::canonicalize_existing(w, path))?
+  let opened = io(fs::open_dir(w, canonical))?
+  let info = fs::dir_metadata(w, opened)
+  let _ = fs::dir_close(w, opened)
+  let meta = io(info)?
+  change(host, request, payload("share-grant", [id, name, path]), fn() {
+    let _ = query(host.db, "INSERT INTO developer_shares VALUES (?,?,?,?,?)", [id, name, canonical, meta.dev.to_string(), meta.ino.to_string()])?
+    Ok(name)
+  })
+}
+
+fn revoke_share(host : Host, request : String, id : String, name : String) -> Result[String, String] {
+  change(host, request, payload("share-revoke", [id, name]), fn() {
+    let _ = query(host.db, "DELETE FROM developer_shares WHERE config=? AND name=?", [id, name])?
+    Ok(name)
+  })
+}
+
+fn resolve_share(host : Host, id : String, name : String) -> Result[String, String] {
+  let rows = query(host.db, "SELECT path,dev,ino FROM developer_shares WHERE config=? AND name=?", [id, name])?
+  if rows.length() != 1 { return Err("Unknown ShareGrant for sandbox") }
+  Ok(payload(rows[0][0], [rows[0][1], rows[0][2]]))
+}
+
+fn developer_names(host : Host, id : String, images : Bool) -> Result[String, String] {
+  let rows = if images { query(host.db, "SELECT manifest FROM developer_images ORDER BY manifest")? }
+  else { query(host.db, "SELECT name FROM developer_volumes WHERE config=? ORDER BY name", [id])? }
+  let values : Array[json::JsonValue] = []
+  for row in rows { values.push(json::JsonValue::JStr(row[0])) }
+  Ok(json::stringify(json::JsonValue::JArr(values)))
+}
+
+fn record_image(w : World, host : Host, endpoint : Endpoint, manifest : String) -> Result[String, String] {
+  let digest = hex_digest(manifest)?
+  if !json::as_bool(typed_dom0(w, endpoint, "ImageInstalled", digest)?).unwrap_or(false) {
+    return Err("Image has not been installed")
+  }
+  let _ = query(host.db, "INSERT INTO developer_images VALUES (?) ON CONFLICT DO NOTHING", [manifest])?
+  Ok(manifest)
+}
+
+fn ensure_volume(w : World, host : Host, endpoint : Endpoint, id : String, name : String) -> Result[Unit, String] {
+  let _ = developer_config(host, id)?
+  let _ = identifier(name)?
+  let volume = json::JsonValue::JObj([
+    json::field("scope_id", json::JsonValue::JStr(developer_scope(id))),
+    json::field("volume_id", json::JsonValue::JStr(name)),
+    json::field("quota_bytes", json::JsonValue::JInt(1073741824L)),
+    json::field("owner_uid", json::JsonValue::JInt(1000L)),
+    json::field("owner_gid", json::JsonValue::JInt(1000L)),
+    json::field("mode", json::JsonValue::JInt(448L)),
+    json::field("key_id", json::JsonValue::JNull),
+  ])
+  let _ = typed_dom0(w, endpoint, "Volume", volume)?
+  let _ = query(host.db, "INSERT INTO developer_volumes VALUES (?,?) ON CONFLICT DO NOTHING", [id, name])?
+  Ok(())
+}

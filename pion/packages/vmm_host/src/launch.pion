@@ -1,0 +1,217 @@
+import "json"
+import "proc"
+import "rand"
+
+let ROOT_QUOTA : Int64 = 10737418240L
+
+fn hex_digest(value : String) -> Result[json::JsonValue, String] {
+  let hex = "0123456789abcdef".to_bytes()
+  let bytes = value.to_bytes()
+  if bytes.length() != 64 { return Err("Expected a lowercase SHA-256 manifest digest") }
+  let out : Array[json::JsonValue] = []
+  for i in 0..<32 {
+    let mut high = -1
+    let mut low = -1
+    for j in 0..<16 {
+      if bytes[i * 2] == hex[j] { high = j }
+      if bytes[i * 2 + 1] == hex[j] { low = j }
+    }
+    if high < 0 || low < 0 { return Err("Expected lower-case hexadecimal") }
+    out.push(json::JsonValue::JInt((high * 16 + low).to_int64()))
+  }
+  Ok(json::JsonValue::JArr(out))
+}
+
+fn token_digest(w : World, token : String) -> Result[json::JsonValue, String] {
+  let child = io(proc::child_spawn(w, ["/usr/bin/openssl", "dgst", "-sha256", "-binary"], proc::spawn_options()))?
+  let result = proc::child_communicate(w, child, token.to_bytes(), 2500)
+  let output = match result {
+    Ok(out) if !out.timed_out => {
+      match proc::child_wait_timeout(w, child, 1000) {
+        Ok(Some(status)) if status.success() && out.stdout.length() == 32 => Ok(out.stdout)
+        _ => Err("Boot token digest failed")
+      }
+    }
+    _ => {
+      let _ = proc::child_terminate_tree(w, child)
+      Err("Boot token digest failed")
+    }
+  }
+  proc::child_close(w, child)
+  let values : Array[json::JsonValue] = []
+  let bytes = output?
+  for i in 0..<bytes.length() { values.push(json::JsonValue::JInt(bytes[i].to_int().to_int64())) }
+  Ok(json::JsonValue::JArr(values))
+}
+
+fn developer_scope(id : String) -> String { "developer:" + id }
+
+fn sandbox_key(id : String) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("scope_id", json::JsonValue::JStr(developer_scope(id))),
+    json::field("sandbox_id", json::JsonValue::JStr(id)),
+    json::field("generation_id", json::JsonValue::JStr("1")),
+  ])
+}
+
+fn overlay() -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("extent_id", json::JsonValue::JStr("root")),
+    json::field("quota_bytes", json::JsonValue::JInt(ROOT_QUOTA)),
+  ])
+}
+
+fn launch_scope(row : Array[String], id : String) -> Result[json::JsonValue, String] {
+  let limits = json::JsonValue::JObj([
+    json::field("pids_max", json::JsonValue::JInt(1024L)),
+    json::field("disk_quota_bytes", json::JsonValue::JInt(ROOT_QUOTA)),
+    json::field("vcpus", json::parse(row[2])?),
+    json::field("boot_ram_mb", json::parse(row[3])?),
+    json::field("max_ram_mb", json::parse(row[3])?),
+  ])
+  Ok(json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(developer_scope(id))),
+    json::field("origin", json::JsonValue::JStr("Local")),
+    json::field("generation", json::JsonValue::JInt(1L)),
+    json::field("revision", json::JsonValue::JInt(1L)),
+    json::field("limits", limits),
+    json::field("egress_mode", json::JsonValue::JStr(row[5])),
+    json::field("host_socket_rules", json::JsonValue::JArr([])),
+    json::field("state", json::JsonValue::JStr("Active")),
+  ]))
+}
+
+fn launch_definition(row : Array[String], key : json::JsonValue, image : json::JsonValue) -> Result[json::JsonValue, String] {
+  let idle = row[0] == "machine"
+  let cmd = required(json::as_arr(json::parse(row[4])?), "Invalid saved command")?
+  Ok(json::JsonValue::JObj([
+    json::field("key", key),
+    json::field("image_reference", json::JsonValue::JStr(row[1])),
+    json::field("manifest_digest", image),
+    json::field("read_only_root", json::JsonValue::JBool(false)),
+    json::field("root_overlay", overlay()),
+    json::field("mounts", json::JsonValue::JArr([])),
+    json::field("host_shares", json::JsonValue::JArr([])),
+    json::field("entrypoint", if idle { json::JsonValue::JArr([]) } else { json::JsonValue::JNull }),
+    json::field("command", if idle || cmd.length() > 0 { json::JsonValue::JArr(cmd) } else { json::JsonValue::JNull }),
+    json::field("workdir", json::JsonValue::JNull),
+    json::field("user", json::JsonValue::JNull),
+    json::field("log_limit_bytes", json::JsonValue::JInt(4194304L)),
+    json::field("env", json::JsonValue::JObj([])),
+  ]))
+}
+
+fn developer_config(host : Host, id : String) -> Result[Array[String], String] {
+  let rows = query(host.db, "SELECT preset,image,vcpus,memory_mib,command,egress FROM developer_configs WHERE id=?", [id])?
+  if rows.length() == 0 { Err("Unknown config") } else { Ok(rows[0]) }
+}
+
+fn typed_dom0(w : World, endpoint : Endpoint, method : String, args : json::JsonValue) -> Result[json::JsonValue, String] {
+  dom0_exchange(w, endpoint, json::stringify(json::JsonValue::JObj([json::field(method, args)])))
+}
+
+fn launch_developer(w : World, host : Host, endpoint : Endpoint, id : String) -> Result[String, String] {
+  let row = developer_config(host, id)?
+  let digest = hex_digest(row[1])?
+  let _ = reconcile_after_restart(w, host, endpoint)?
+  let prior = query(host.db, "SELECT phase FROM observations WHERE scope=? AND sandbox=?", [developer_scope(id), id])?
+  if prior.length() > 0 && prior[0][0] == "running" { return Ok(id) }
+  if prior.length() > 0 && prior[0][0] != "absent" { return Err("Previous instance is not absent") }
+  if !json::as_bool(typed_dom0(w, endpoint, "ImageInstalled", digest)?).unwrap_or(false) {
+    return Err("Image has not been installed")
+  }
+  let key = sandbox_key(id)
+  let instance = io(rand::random_hex(w, 16))?
+  let token = io(rand::random_hex(w, 32))?
+  let boot = json::JsonValue::JObj([
+    json::field("sandbox", key),
+    json::field("instance_id", json::JsonValue::JStr(instance)),
+    json::field("boot_token_hash", token_digest(w, token)?),
+  ])
+  let raw_token : Array[json::JsonValue] = []
+  let token_bytes = token.to_bytes()
+  for i in 0..<token_bytes.length() { raw_token.push(json::JsonValue::JInt(token_bytes[i].to_int().to_int64())) }
+  let start = json::JsonValue::JObj([
+    json::field("definition", launch_definition(row, key, digest)?),
+    json::field("scope", launch_scope(row, id)?),
+    json::field("image", json::JsonValue::JObj([
+      json::field("manifest_digest", digest),
+      json::field("extent_id", json::JsonValue::JStr("image/" + row[1])),
+      json::field("physical_bytes", json::JsonValue::JInt(0L)),
+    ])),
+    json::field("volumes", json::JsonValue::JArr([])),
+    json::field("boot", boot),
+    json::field("token", json::JsonValue::JArr(raw_token)),
+  ])
+  let scope_id = developer_scope(id)
+  let _ = register_developer(host, scope_id)?
+  let _ = record_boot(host, instance + ":boot", scope_id, json::stringify(boot))?
+  let _ = typed_dom0(w, endpoint, "Overlay", json::JsonValue::JArr([key, overlay()]))?
+  let _ = typed_dom0(w, endpoint, "Start", start)?
+  let _ = reconcile_after_restart(w, host, endpoint)?
+  Ok(id)
+}
+
+fn stop_developer(w : World, host : Host, endpoint : Endpoint, id : String) -> Result[String, String] {
+  let _ = developer_config(host, id)?
+  let rows = query(host.db, "SELECT identity FROM boots WHERE scope=? AND sandbox=?", [developer_scope(id), id])?
+  if rows.length() > 0 {
+    let _ = typed_dom0(w, endpoint, "Shutdown", json::parse(rows[0][0])?)?
+    let _ = reconcile_after_restart(w, host, endpoint)?
+    let observed = query(host.db, "SELECT phase FROM observations WHERE scope=? AND sandbox=?", [developer_scope(id), id])?
+    if observed.length() != 1 || observed[0][0] != "absent" {
+      return Err("Dom0 has not confirmed the sandbox stopped")
+    }
+  }
+  Ok(id)
+}
+
+fn list_developer(host : Host) -> Result[String, String] {
+  let configs : Array[json::JsonValue] = []
+  for row in query(host.db, "SELECT d.id,d.preset,d.image,d.vcpus,d.memory_mib,COALESCE(o.phase,'defined') FROM developer_configs d LEFT JOIN observations o ON o.scope='developer:' || d.id AND o.sandbox=d.id ORDER BY d.id")? {
+    configs.push(json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(row[0])),
+      json::field("preset", json::JsonValue::JStr(row[1])),
+      json::field("image", json::JsonValue::JStr(row[2])),
+      json::field("vcpus", json::parse(row[3])?),
+      json::field("memory_mib", json::parse(row[4])?),
+      json::field("phase", json::JsonValue::JStr(row[5])),
+    ]))
+  }
+  Ok(json::stringify(json::JsonValue::JArr(configs)))
+}
+
+fn remove_developer(w : World, host : Host, endpoint : Endpoint, id : String) -> Result[String, String] {
+  let _ = stop_developer(w, host, endpoint, id)?
+  let scope_id = developer_scope(id)
+  let _ = typed_dom0(w, endpoint, "DiscardOverlay", json::JsonValue::JArr([sandbox_key(id), overlay()]))?
+  transaction(host.db, fn() {
+    let _ = query(host.db, "DELETE FROM boots WHERE scope=? AND sandbox=?", [scope_id, id])?
+    let _ = query(host.db, "DELETE FROM scopes WHERE id=? AND registration=?", [scope_id, scope_id])?
+    let _ = query(host.db, "DELETE FROM registrations WHERE id=?", [scope_id])?
+    let _ = query(host.db, "DELETE FROM developer_configs WHERE id=?", [id])?
+    Ok(id)
+  })
+}
+
+fn tighten_network(w : World, host : Host, endpoint : Endpoint, id : String) -> Result[String, String] {
+  let _ = developer_config(host, id)?
+  let _ = query(host.db, "UPDATE developer_configs SET egress='DenyAll' WHERE id=? AND egress<>'DenyAll'", [id])?
+  let scope_id = developer_scope(id)
+  let rows = query(host.db, "SELECT o.phase,b.identity FROM boots b LEFT JOIN observations o USING(scope,sandbox) WHERE b.scope=? AND b.sandbox=?", [scope_id, id])?
+  if rows.length() > 0 && rows[0][0] != "absent" {
+    let _ = typed_dom0(w, endpoint, "Policy", json::JsonValue::JArr([
+      json::parse(rows[0][1])?, launch_scope(developer_config(host, id)?, id)?,
+    ]))?
+  }
+  Ok("DenyAll")
+}
+
+fn developer_status(host : Host, id : String) -> Result[String, String] {
+  let _ = developer_config(host, id)?
+  let values = required(json::as_arr(json::parse(list_developer(host)?)?), "Invalid sandbox status")?
+  for item in values {
+    if json::as_str(field(item, "id")?).unwrap_or("") == id { return Ok(json::stringify(item)) }
+  }
+  Err("Unknown sandbox")
+}

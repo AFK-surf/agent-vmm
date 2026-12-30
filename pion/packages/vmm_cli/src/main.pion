@@ -37,6 +37,12 @@ fn command(w : World, args : Array[String]) -> Result[String, String] {
   let root = args[1]
   match args[2] {
     "serve" => { vmm_host::serve(w, root, endpoint(args)?)?; Ok("stopped") }
+    "run" => run_developer(w, root, trailing(args, 3))
+    "cp" => cli_copy(w, root, trailing(args, 3))
+    "volume" => cli_volume(w, root, trailing(args, 3))
+    "build" => cli_build(w, root, trailing(args, 3))
+    "ps" | "stop" | "rm" => vmm_host::call_service(w, root, trailing(args, 2))
+    "config" | "port" | "share" => developer_control(w, root, trailing(args, 2))
     "call" => vmm_host::call_service(w, root, trailing(args, 3))
     "convert-oci" if args.length() == 7 => vmm_host::convert_oci(w, args[3], args[4], args[5], args[6])
     _ => {
@@ -54,8 +60,52 @@ fn command(w : World, args : Array[String]) -> Result[String, String] {
   }
 }
 
+fn cli_args(w : World, original : Array[String]) -> Array[String] {
+  if original.length() < 2 { return original }
+  match original[1] {
+    "run" | "exec" | "logs" | "ps" | "stop" | "rm" | "cp" | "build" | "config" | "volume" | "share" | "port" | "watch" | "mcp" => {
+      let state = env_get(w, "XDG_STATE_HOME").unwrap_or(env_get(w, "HOME").unwrap_or(".") + "/.local/state")
+      let pool = env_get(w, "VMM_POOL").unwrap_or(state + "/agent-vmm")
+      let args = [original[0], pool]
+      for i in 1..<original.length() { args.push(original[i]) }
+      args
+    }
+    _ => original
+  }
+}
+
 pub fn main(w : World) -> Int {
-  match command(w, world_args(w)) {
+  let args = cli_args(w, world_args(w))
+  if args.length() == 3 && args[2] == "mcp" { return serve_mcp(w, args[1]) }
+  if args.length() >= 3 && args[2] == "exec" {
+    return match cli_exec(w, args[1], trailing(args, 3)) {
+      Ok(code) => code
+      Err(error) => { io_println(w, error); 1 }
+    }
+  }
+  if args.length() >= 3 && args[2] == "watch" {
+    let result = match args.length() {
+      3 => vmm_host::stream_watch(w, args[1], "0")
+      4 => vmm_host::stream_watch(w, args[1], args[3])
+      _ => Err("Expected watch [AFTER_REVISION]")
+    }
+    return match result {
+      Ok(_) => 0
+      Err(error) => { io_println(w, error); 1 }
+    }
+  }
+  if args.length() >= 3 && args[2] == "logs" {
+    let result = match args.length() {
+      3 => vmm_host::stream_logs(w, args[1], false)
+      4 if args[3] == "-f" => vmm_host::stream_logs(w, args[1], true)
+      _ => Err("Expected logs [-f]")
+    }
+    return match result {
+      Ok(_) => 0
+      Err(error) => { io_println(w, error); 1 }
+    }
+  }
+  match command(w, args) {
     Ok(value) => { io_println(w, value); 0 }
     Err(error) => { io_println(w, error); 1 }
   }

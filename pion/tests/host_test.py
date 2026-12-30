@@ -1,7 +1,10 @@
 """Exercise the compiled Host over private Unix sockets and real SQLite."""
 
 import fcntl
+import hashlib
 import json
+import os
+import socket
 import socketserver
 import sqlite3
 import struct
@@ -15,7 +18,7 @@ from contextlib import closing
 from pathlib import Path
 
 
-def read_frame(conn):
+def read_payload(conn):
     def take(size):
         data = bytearray()
         while len(data) < size:
@@ -25,12 +28,20 @@ def read_frame(conn):
             data.extend(more)
         return data
 
-    return json.loads(take(struct.unpack(">I", take(4))[0]))
+    return take(struct.unpack(">I", take(4))[0])
+
+
+def send_payload(conn, payload):
+    conn.sendall(struct.pack(">I", len(payload)) + payload)
+
+
+def read_frame(conn):
+    return json.loads(read_payload(conn))
 
 
 def send_frame(conn, message):
     data = json.dumps(message).encode()
-    conn.sendall(struct.pack(">I", len(data)) + data)
+    send_payload(conn, data)
 
 
 class Dom0(socketserver.ThreadingUnixStreamServer):
@@ -41,6 +52,10 @@ class Dom0(socketserver.ThreadingUnixStreamServer):
         self.carrier = carrier
         self.live = []
         self.destroyed = []
+        self.launches = []
+        self.overlays = []
+        self.guest_address = None
+        self.guest_rpc = None
         self.drop_reply = False
         self.keep_after_destroy = False
         self.inspections = 0
@@ -73,6 +88,33 @@ class Dom0Handler(socketserver.BaseRequestHandler):
             if request == "Inspect":
                 self.server.inspections += 1
                 send_frame(conn, {"Ok": self.server.live})
+                return
+            if "ImageInstalled" in request:
+                send_frame(conn, {"Ok": True})
+                return
+            if "GuestAddress" in request and self.server.guest_address:
+                send_frame(conn, {"Ok": self.server.guest_address})
+                return
+            if "OpenGuestRuntime" in request and self.server.guest_rpc:
+                send_frame(conn, {"Ok": {"address": self.server.guest_rpc, "token": "fixture"}})
+                return
+            if "Overlay" in request:
+                self.server.overlays.append(request["Overlay"])
+                send_frame(conn, {"Ok": None})
+                return
+            if "Start" in request:
+                launch = request["Start"]
+                self.server.launches.append(launch)
+                assert launch["boot"]["boot_token_hash"] == list(hashlib.sha256(bytes(launch["token"])).digest())
+                entry = live(launch["boot"])
+                self.server.live.append(entry)
+                send_frame(conn, {"Ok": entry})
+                return
+            if "Shutdown" in request:
+                self.server.live = [
+                    entry for entry in self.server.live if entry["boot"] != request["Shutdown"]
+                ]
+                send_frame(conn, {"Ok": None})
                 return
             boot = request["Destroy"]
             self.server.destroyed.append(boot)
@@ -162,9 +204,9 @@ class HostTest(unittest.TestCase):
 
     def test_reject_future_schema_without_mutating_it(self):
         self.cli("register", "request", "reg")
-        self.sql("PRAGMA user_version=3")
+        self.sql("PRAGMA user_version=4")
         self.assertIn("Unsupported VMM database", self.cli("phase", "reg", succeeds=False))
-        self.assertEqual(self.sql("PRAGMA user_version"), [(3,)])
+        self.assertEqual(self.sql("PRAGMA user_version"), [(4,)])
 
     def test_retirement_resumes_after_dom0_applied_destroy_and_lost_reply(self):
         dom0 = self.dom0()
@@ -290,10 +332,14 @@ class HostTest(unittest.TestCase):
         self.cli("register", "r", "reg")
         self.cli("retire", "t", "reg")
         self.sql("ALTER TABLE pool ADD COLUMN reconcile_epoch INTEGER NOT NULL DEFAULT 0")
+        self.sql("DROP TRIGGER event_status_add")
+        self.sql("DROP TRIGGER event_status_change")
+        for table in ("developer_events", "developer_shares", "developer_ports", "developer_volumes", "developer_images", "developer_configs"):
+            self.sql(f"DROP TABLE {table}")
         self.sql("PRAGMA user_version=1")
         self.assertEqual(self.cli("phase", "reg"), "retiring")
         self.assertEqual(self.cli("retire", "t", "reg"), "retiring")
-        self.assertEqual(self.sql("PRAGMA user_version"), [(2,)])
+        self.assertEqual(self.sql("PRAGMA user_version"), [(3,)])
         columns = self.sql("PRAGMA table_info(pool)")
         self.assertNotIn("reconcile_epoch", [col[1] for col in columns])
 
@@ -328,6 +374,225 @@ class HostTest(unittest.TestCase):
             self.assertEqual(service.returncode, 0, output)
         self.assertEqual(self.cli("phase", "reg"), "retired")
         self.assertEqual(dom0.destroyed, [])
+
+    def test_machine_configuration_clone_and_persistent_ports(self):
+        self.assertEqual(
+            self.cli("config-define", "define", "original", "machine", "image", "3", "6144", "[]"),
+            "original",
+        )
+        self.cli("config-define", "invalid", "bad", "machine", "image", "3", "6144", '["sh"]', succeeds=False)
+        self.assertEqual(self.cli("port-add", "loopback", "original", "18080", "80"), "127.0.0.1:18080")
+        self.assertEqual(self.cli("port-add", "public", "original", "18081", "81", "--public"), "0.0.0.0:18081")
+        self.sql("INSERT INTO developer_shares VALUES ('original','workspace','/fixture',1,1)")
+        self.assertEqual(self.cli("config-clone", "clone", "original", "clone"), "clone")
+        self.assertEqual(self.sql("SELECT preset,vcpus,memory_mib,command FROM developer_configs WHERE id='clone'"),
+                         [("machine", 3, 6144, "[]")])
+        self.assertEqual(json.loads(self.cli("port-list", "clone")),
+                         [{"address": "127.0.0.1", "host_port": 18080, "guest_port": 80}])
+        self.assertEqual(self.sql("SELECT config FROM developer_shares"), [("original",)])
+        self.assertEqual(len(json.loads(self.cli("port-list", "original"))), 2)
+        self.cli("port-rm", "remove", "clone", "18080")
+        self.assertEqual(self.cli("port-list", "clone"), "[]")
+
+    def test_machine_launch_uses_existing_workload_and_persists_overlay(self):
+        dom0 = self.dom0()
+        with subprocess.Popen([CLI, str(self.root), "serve", *self.endpoint()]) as service:
+            try:
+                self.wait_for_socket(service)
+                self.assertEqual(self.cli("run", "dev", "0" * 64, "--preset", "machine", "--cpus", "3", "--memory", "6144"), "dev")
+                self.assertEqual(self.cli("stop", "dev"), "dev")
+                self.assertEqual(self.cli("call", "start", "dev"), "dev")
+                first, second = dom0.launches
+                self.assertEqual(first["definition"]["entrypoint"], [])
+                self.assertEqual(first["definition"]["command"], [])
+                self.assertEqual(first["scope"]["limits"]["vcpus"], 3)
+                self.assertEqual(first["scope"]["limits"]["max_ram_mb"], 6144)
+                self.assertEqual(dom0.overlays[0], dom0.overlays[1])
+                self.assertNotEqual(first["boot"]["instance_id"], second["boot"]["instance_id"])
+            finally:
+                if service.poll() is None:
+                    service.terminate()
+                service.wait(timeout=5)
+
+    def test_stdio_mcp_tools_and_share_fences(self):
+        self.dom0()
+        self.cli("config-define", "def", "box", "machine", "0" * 64, "1", "512", "[]")
+        shared = self.root / "approved"
+        shared.mkdir()
+        path = self.root / "outside"
+        path.write_text("outside ShareGrant")
+        (shared / "link").symlink_to(path)
+        with subprocess.Popen([CLI, str(self.root), "serve", *self.endpoint()]) as service:
+            try:
+                self.wait_for_socket(service)
+                self.cli("share", "grant", "box", "files", str(shared))
+                requests = [
+                    {"method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                    {"method": "tools/list"},
+                    {"method": "resources/list"},
+                    {"method": "prompts/list"},
+                    {"method": "tools/call", "params": {"name": "share_grant", "arguments": {}}},
+                    {"method": "tools/call", "params": {"name": "port_list", "arguments": {"id": "box", "bind": "0.0.0.0"}}},
+                    {"method": "tools/call", "params": {"name": "network_tighten", "arguments": {"id": "box", "egress": "PublicInternet"}}},
+                ]
+                for source in ("../outside", str(path), "link"):
+                    requests.append({"method": "tools/call", "params": {
+                        "name": "file_copy", "arguments": {"id": "box", "share": "files", "source": source, "target": "x"},
+                    }})
+                requests.append({"method": "tools/call", "params": {"name": "sandbox_status", "arguments": {"id": "box"}}})
+                lines = "".join(json.dumps({"jsonrpc": "2.0", "id": i, **request}) + "\n"
+                                for i, request in enumerate(requests))
+                mcp = subprocess.run([CLI, "mcp"], input=lines, text=True,
+                                     env={**os.environ, "VMM_POOL": str(self.root)},
+                                     capture_output=True, timeout=10, check=True)
+                response = [json.loads(line) for line in mcp.stdout.splitlines()]
+                self.assertEqual([reply["id"] for reply in response], list(range(len(requests))))
+                self.assertEqual(response[0]["result"]["capabilities"], {"tools": {}})
+                tools = {tool["name"]: tool for tool in response[1]["result"]["tools"]}
+                self.assertEqual(len(tools), 16)
+                self.assertTrue(tools["file_read"]["annotations"]["readOnlyHint"])
+                self.assertTrue(tools["file_write"]["annotations"]["destructiveHint"])
+                self.assertTrue({"sandbox_run", "sandbox_stop", "sandbox_delete", "proc_list", "proc_kill"} <= tools.keys())
+                self.assertFalse({"share_grant", "share_revoke", "port_add", "pool_clear", "network_relax"} & tools.keys())
+                self.assertEqual([reply["error"]["code"] for reply in response[2:5]], [-32601, -32601, -32602])
+                self.assertTrue(all(reply["result"]["isError"] for reply in response[5:-1]))
+                self.assertIn("ShareGrant", response[7]["result"]["content"][0]["text"])
+                self.assertIn("ShareGrant", response[8]["result"]["content"][0]["text"])
+                self.assertFalse(response[-1]["result"]["isError"])
+            finally:
+                if service.poll() is None:
+                    service.terminate()
+                    service.wait(timeout=5)
+
+    def test_binary_log_reader_does_not_delay_retire_or_reconcile(self):
+        dom0 = self.dom0()
+        self.seed()
+        dom0.live = [live(BOOT)]
+        serial = self.root / "serial.log"
+        sample = b"serial\x00\xff\n"
+        serial.write_bytes(sample)
+        with subprocess.Popen([CLI, str(self.root), "serve", *self.endpoint()]) as service:
+            try:
+                self.wait_for_socket(service)
+                result = subprocess.check_output([CLI, str(self.root), "logs"], timeout=5)
+                self.assertEqual(result, sample)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+                    stream.settimeout(5)
+                    stream.connect(str(self.root / "vmm.sock"))
+                    send_frame(stream, ["logs", "follow"])
+                    self.assertEqual(read_payload(stream), b"\x00" + sample)
+                    with serial.open("ab") as log:
+                        log.write(sample * 200_000)
+                    self.assertEqual(self.cli("call", "reconcile"), "scheduled")
+                    self.assertEqual(self.cli("call", "retire", "retire", "reg"), "retiring")
+                    self.assertEqual(self.cli("call", "phase", "reg"), "retired")
+                    self.assertEqual(dom0.destroyed, [BOOT])
+            finally:
+                if service.poll() is None:
+                    service.terminate()
+                service.wait(timeout=5)
+
+    def test_watch_replays_after_revision(self):
+        self.dom0()
+        self.cli("config-define", "define-watch", "box", "machine", "0" * 64, "1", "512", "[]")
+        self.cli("port-add", "bind-watch", "box", "15555", "5555")
+        with subprocess.Popen([CLI, str(self.root), "serve", *self.endpoint()]) as service:
+            try:
+                self.wait_for_socket(service)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as watch:
+                    watch.settimeout(5)
+                    watch.connect(str(self.root / "vmm.sock"))
+                    send_frame(watch, ["watch", "1"])
+                    frame = read_payload(watch)
+                    self.assertEqual(frame[0], 0)
+                    self.assertEqual(json.loads(frame[1:]), {"revision": 2, "kind": "port_added", "sandbox": "box"})
+                    self.assertEqual(self.cli("port", "rm", "box", "15555"), "15555")
+                    self.assertEqual(json.loads(read_payload(watch)[1:]), {"revision": 3, "kind": "port_removed", "sandbox": "box"})
+            finally:
+                if service.poll() is None:
+                    service.terminate()
+                service.wait(timeout=5)
+
+    @unittest.skipUnless(os.environ.get("VMM_HOST_IO"), "set VMM_HOST_IO to the built Rust worker")
+    def test_real_worker_transfers_guest_pty_data_outside_control_loop(self):
+        dom0 = self.dom0()
+        with socket.socket() as guest:
+            guest.bind(("127.0.0.1", 0))
+            guest.listen()
+            guest.settimeout(5)
+            dom0.guest_rpc = f"127.0.0.1:{guest.getsockname()[1]}"
+            with subprocess.Popen([CLI, str(self.root), "serve", *self.endpoint()]) as service:
+                try:
+                    self.wait_for_socket(service)
+                    self.cli("run", "box", "0" * 64, "--preset", "machine")
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+                        stream.settimeout(5)
+                        stream.connect(str(self.root / "vmm.sock"))
+                        send_frame(stream, ["guest-stream", json.dumps({
+                            "method": "exec", "sandbox": "box", "argv": ["cat"],
+                            "tty": {"rows": 24, "columns": 80}, "interactive": True,
+                        })])
+                        with closing(guest.accept()[0]) as peer:
+                            peer.settimeout(5)
+                            self.assertEqual(read_payload(peer)[0], 0)  # ClientFrame::Hello
+                            sample = b"pty\x00\xff"
+                            send_payload(peer, bytes((0, len(sample))) + sample)  # ServerFrame::Stdout
+                            self.assertEqual(read_payload(stream), b"\x00" + sample)
+                            send_payload(stream, b"\x00" + sample)
+                            self.assertEqual(read_payload(peer), bytes((1, len(sample))) + sample)
+                            self.assertEqual(self.cli("call", "reconcile"), "scheduled")
+                            self.assertEqual(self.cli("call", "retire", "t", "developer:box"), "retiring")
+                            self.assertEqual(self.cli("call", "phase", "developer:box"), "retired")
+                finally:
+                    if service.poll() is None:
+                        service.terminate()
+                    service.wait(timeout=5)
+
+    @unittest.skipUnless(os.environ.get("VMM_HOST_IO"), "set VMM_HOST_IO to the built Rust worker")
+    def test_loopback_port_restores_after_host_restart(self):
+        dom0 = self.dom0()
+        with socket.socket() as guest:
+            guest.bind(("127.0.0.1", 0))
+            guest.listen()
+            guest.settimeout(5)
+            guest_port = guest.getsockname()[1]
+            rpc_port = 2 if guest_port == 1 else 1
+            dom0.guest_address = f"127.0.0.1:{rpc_port}"
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                host_port = reservation.getsockname()[1]
+
+            def check_forwarding():
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        client = socket.create_connection(("127.0.0.1", host_port), timeout=2)
+                        break
+                    except ConnectionRefusedError:
+                        if time.monotonic() > deadline:
+                            self.fail("The loopback port did not bind")
+                        time.sleep(0.02)
+                with closing(client), closing(guest.accept()[0]) as remote:
+                    client.settimeout(5)
+                    remote.settimeout(5)
+                    send_payload(client, b"request\x00")
+                    self.assertEqual(read_payload(remote), b"request\x00")
+                    send_payload(remote, b"reply\xff")
+                    self.assertEqual(read_payload(client), b"reply\xff")
+
+            for restarting in (False, True):
+                with subprocess.Popen([CLI, str(self.root), "serve", *self.endpoint()]) as service:
+                    try:
+                        self.wait_for_socket(service)
+                        if not restarting:
+                            self.cli("run", "box", "0" * 64, "--preset", "machine")
+                            self.assertEqual(self.cli("port", "add", "box", str(host_port), str(guest_port)),
+                                             f"127.0.0.1:{host_port}")
+                        check_forwarding()
+                    finally:
+                        if service.poll() is None:
+                            service.terminate()
+                        service.wait(timeout=5)
 
 
 if __name__ == "__main__":

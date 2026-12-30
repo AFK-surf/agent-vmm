@@ -8,7 +8,7 @@ Add `pion/packages/vmm_host` as a Pion dependency. Link against one SQLite imple
 
 Create a pool directory with mode `0700`. Call `open(world, pool_dir)` and then `reconcile_after_restart` before recording new boots. Serialize calls on the returned `Host` on one thread. Call `close(world, host)` at shutdown. The Host resolves parent directory aliases. It refuses a symbolic link at the database path. Keep the directory and its lock file under the pool owner's control.
 
-The Host holds `vmm.lock` until close or process exit. The six SQLite tables store pool state, registrations, scopes, boot identities, observations, and request receipts. The database uses WAL, full synchronization, and foreign keys. An unknown schema version or application ID fails at open. The connection waits up to five seconds for a SQLite lock. Create a new pool for the prototype. Migration from Rust Host databases requires a separate cutover.
+The Host holds `vmm.lock` until close or process exit. SQLite stores pool state, registrations, scopes, boot identities, observations, and request receipts. The database also stores developer configuration and event revisions. The database uses WAL, full synchronization, and foreign keys. An unknown schema version or application ID fails at open. Migration from Rust Host databases requires a separate cutover.
 
 | Call | Result |
 | --- | --- |
@@ -32,6 +32,8 @@ Use the dom0 build from this revision. The version 1 `Inspect` response reports 
 
 The Host records the canonical endpoint path after its first successful inventory. Keep that endpoint wired to the same dom0 pool across restarts. The path binds configuration, so operators must preserve the endpoint's backing pool.
 
+For developer commands on Linux, start `l4h-dom0d` with `--trusted-unix SOCKET`. Put the socket in a private directory. Run the Host with the effective UID of `l4h-dom0d` and give `serve` this socket path. The separate listener uses mode `0600` and checks the peer UID before it opens a trusted dom0 call. The default Linux control listener retains its existing admission rules. On macOS, use the Carrier endpoint.
+
 ## Run the CLI and managed service
 
 Use the Pion compiler, QBE, and runtime from one toolchain.
@@ -47,6 +49,34 @@ Use the Pion compiler, QBE, and runtime from one toolchain.
 ```
 
 On macOS pass `carrier CARRIER_LOCK CARRIER_SOCKET` after `serve` or `reconcile`. A process supervisor can run `serve` in the foreground under the pool owner. The service holds the writer lock and accepts commands over the private `vmm.sock` socket. The service reconciles at startup, after retirement requests, and on explicit requests. It retries failed reconciliation and unfinished retirements. It fences new boot records until it obtains a valid inventory. Use `call` while the service owns the pool. For a one-shot boot record, append `linux DOM0_SOCKET` or `carrier CARRIER_LOCK CARRIER_SOCKET` to the command. Send SIGTERM to close the service.
+
+## Developer CLI
+
+Build the host worker with `cargo build --locked -p vmm-host-io`. Set `VMM_HOST_IO` to its absolute path in the `serve` environment. The Host uses `/usr/bin/openssl` to hash each new boot token. Configure the Carrier or host supervisor to write the serial log to `POOL/serial.log`.
+
+| Command after `vmm POOL` | Operation |
+| --- | --- |
+| `build ABS_CONTEXT_TAR DOCKERFILE [--internet]` | Run BuildKit in a disposable build VM and install its OCI output. |
+| `build --oci ABS_ARCHIVE MANIFEST` | Install a local OCI archive by its manifest digest. |
+| `run ID MANIFEST [--preset app\|machine] [--cpus N] [--memory MIB] [-- ARG ...]` | Start an installed image. Use a lowercase SHA-256 manifest digest. |
+| `exec [-it] ID COMMAND [ARG ...]` | Run a guest command, with an optional terminal and stdin. |
+| `logs [-f]` | Read the Host serial log. Follow appends with `-f`. |
+| `ps`, `stop ID`, `rm ID` | List sandboxes, stop a sandbox, or delete its configuration and root disk. |
+| `cp SOURCE DESTINATION` | Transfer one file. Use `ID:PATH` for the guest endpoint. |
+| `config clone SOURCE TARGET` | Copy settings and loopback mappings. The copy starts with zero ShareGrants and zero public mappings. |
+| `port add ID HOST_PORT GUEST_PORT [--public]` | Save a mapping. Use `--public` to bind every IPv4 interface. The default address is `127.0.0.1`. |
+| `port rm ID HOST_PORT`, `port list ID` | Remove or list saved mappings. |
+| `share grant ID NAME ABS_DIR`, `share revoke ID NAME` | Authorize or revoke use of a host directory for file copy. |
+| `volume export ID VOLUME ARCHIVE`, `volume import ID VOLUME GUEST_PATH ARCHIVE` | Transfer a tar archive through a volume lease. The import path must be new. |
+| `watch [AFTER_REVISION]` | Stream configuration, sandbox state, and port events in revision order. |
+
+The `machine` preset clears the image entrypoint and command. Its VM stays idle until it receives a guest command. `stop` keeps the encrypted root disk. `run` with the same ID and configuration starts it again.
+
+Set `VMM_POOL` to run developer commands without an explicit pool argument. The default is `agent-vmm` under `XDG_STATE_HOME` or `~/.local/state`.
+
+`vmm mcp` starts a JSON-RPC server on stdin and stdout. The server advertises sixteen tools. To copy a host file, supply an existing ShareGrant name and a path relative to its root. The server verifies the root identity and opens each path component without following links.
+
+The socket starts each operation with a JSON frame. Every frame uses a four-byte big-endian body length. Binary output starts with byte `0` for data or byte `1` for stderr. A client sends byte `0` followed by input data, then byte `2` alone to end input. The operation ends with a JSON status frame. The service gives long streams their own workers and keeps SQLite writes in the control loop.
 
 Build the OCI adapter on the Host system.
 

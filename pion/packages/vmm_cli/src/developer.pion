@@ -1,0 +1,48 @@
+import "json"
+import "rand"
+import "vmm_host"
+
+fn request_key(w : World) -> Result[String, String] {
+  match rand::random_hex(w, 16) {
+    Ok(value) => Ok("cli:" + value)
+    Err(error) => Err(error.to_string())
+  }
+}
+
+fn run_developer(w : World, root : String, args : Array[String]) -> Result[String, String] {
+  if args.length() < 2 { return Err("Usage: run ID MANIFEST [--preset app|machine] [--cpus N] [--memory MIB] [-- ARG ...]") }
+  let mut preset = "app"
+  let mut cpu = "1"
+  let mut ram = "512"
+  let mut index = 2
+  while index < args.length() && args[index] != "--" {
+    if index + 1 >= args.length() { return Err("Missing run option value") }
+    match args[index] {
+      "--preset" => preset = args[index + 1]
+      "--cpus" => cpu = args[index + 1]
+      "--memory" => ram = args[index + 1]
+      _ => return Err("Unknown run option " + args[index])
+    }
+    index = index + 2
+  }
+  let command : Array[json::JsonValue] = []
+  for i in (index + 1)..<args.length() { command.push(json::JsonValue::JStr(args[i])) }
+  let _ = vmm_host::call_service(w, root, [
+    "config-define", request_key(w)?, args[0], preset, args[1], cpu, ram, json::stringify(json::JsonValue::JArr(command)),
+  ])?
+  vmm_host::call_service(w, root, ["start", args[0]])
+}
+
+fn developer_control(w : World, root : String, args : Array[String]) -> Result[String, String] {
+  if args.length() < 2 { return Err("Expected a subcommand") }
+  let method = args[0] + "-" + args[1]
+  match method {
+    "config-clone" | "port-add" | "port-rm" | "share-grant" | "share-revoke" => {
+      let request = [method, request_key(w)?]
+      for i in 2..<args.length() { request.push(args[i]) }
+      vmm_host::call_service(w, root, request)
+    }
+    "port-list" if args.length() == 3 => vmm_host::call_service(w, root, [method, args[2]])
+    _ => Err("Unknown developer command " + method)
+  }
+}

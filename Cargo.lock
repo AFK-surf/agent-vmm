@@ -5289,6 +5289,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vmm-host-io"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hex",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+ "vmm-carrier-macos",
+ "vmm-core",
+ "vmm-dom0",
+ "vmm-guest-proto",
+]
+
+[[package]]
 name = "vmm-l4hctl"
 version = "0.1.0"
 dependencies = [

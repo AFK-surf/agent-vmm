@@ -4,6 +4,12 @@ version = "0.1.0"
 
 [dependencies]
 vmm_host = { path = "../vmm_host" }
+json = { std = true }
+rand = { std = true }
+fs = { std = true }
+ioerr = { std = true }
+os = { std = true }
+term = { std = true }
 
 [link]
 libs = ["sqlite3"]

@@ -1,0 +1,107 @@
+import "dial"
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "thread"
+
+let STREAM_CHUNK : Int = 32768
+let MAX_STREAMS : Int = 32
+
+// Keep the four-byte length prefix. A zero byte tags opaque stream data.
+// JSON control and terminal status frames keep their existing encoding.
+fn write_stream_data(w : World, conn : dial::LocalConn, bytes : Bytes) -> Result[Unit, String] {
+  let tagged = Bytes::new(bytes.length() + 1)
+  for i in 0..<bytes.length() { tagged[i + 1] = bytes[i] }
+  write_payload(w, conn, tagged, STREAM_CHUNK + 1)
+}
+
+enum StreamWork {
+  Serial(String, Bool)
+  Guest(WorkerPlan)
+  Watch(String, String)
+}
+
+fn start_stream(w : World, connection : Mutex[dial::LocalConn], streams : Mutex[Int], work : StreamWork) -> Unit {
+  let admitted = streams.replace_with(fn(active) {
+    if active < MAX_STREAMS { (active + 1, true) } else { (active, false) }
+  })
+  if admitted {
+    match thread::start(fn() {
+      connection.with_lock(fn(conn) {
+        match work {
+          StreamWork::Serial(path, follow) => send_result(w, conn, stream_serial(w, conn, path, follow))
+          StreamWork::Watch(root, revision) => send_result(w, conn, watch_events(w, conn, root, revision))
+          StreamWork::Guest(plan) => {
+            match relay_guest(w, conn, plan) {
+              Ok(_) => ()
+              Err(error) => send_result(w, conn, Err(error))
+            }
+          }
+        }
+        dial::local_close(w, conn)
+      })
+      streams.replace_with(fn(active) { (active - 1, ()) })
+    }) {
+      Ok(worker) => { worker.detach(); return }
+      Err(_) => streams.replace_with(fn(active) { (active - 1, ()) })
+    }
+  }
+  connection.with_lock(fn(conn) {
+    send_result(w, conn, Err("Stream capacity exhausted"))
+    dial::local_close(w, conn)
+  })
+}
+
+fn stream_serial(w : World, conn : dial::LocalConn, path : String, follow : Bool) -> Result[String, String] {
+  let opts = fs::OpenOptions::{ ..fs::open_options(), nofollow: true, nonblock: true }
+  let file = io(fs::open(w, path, opts))?
+  let result = read_serial(w, conn, file, follow)
+  let _ = fs::close(w, file)
+  result
+}
+
+fn read_serial(w : World, conn : dial::LocalConn, file : fs::File, follow : Bool) -> Result[String, String] {
+  if (io(fs::file_metadata(w, file))?.raw_mode & 0xf000) != 0x8000 {
+    return Err("Serial log must be a regular file")
+  }
+  while os::terminated_signal(w) == 0 {
+    match io(fs::read(w, file, STREAM_CHUNK))? {
+      fs::ReadChunk::Data(chunk) => write_stream_data(w, conn, chunk)?
+      fs::ReadChunk::Eof => {
+        if !follow { return Ok("") }
+        match dial::local_read(w, conn, 1, 250) {
+          Ok(data) if data.length() == 0 => return Ok("")
+          Ok(_) => return Err("Unexpected serial log stream input")
+          Err(e) if ioerr::is_kind(e, ioerr::ErrorKind::TimedOut) => ()
+          Err(e) => return Err(e.to_string())
+        }
+      }
+    }
+  }
+  Ok("")
+}
+
+pub fn stream_logs(w : World, root : String, follow : Bool) -> Result[Unit, String] {
+  let conn = io(dial::local_connect_timeout(w, root + "/vmm.sock", 5000))?
+  let result = receive_output(w, conn, payload("logs", [if follow { "follow" } else { "read" }]))
+  dial::local_close(w, conn)
+  result
+}
+
+fn receive_output(w : World, conn : dial::LocalConn, request : String) -> Result[Unit, String] {
+  write_frame(w, conn, request, CONTROL_LIMIT)?
+  while true {
+    let data = read_payload(w, conn, CONTROL_LIMIT, 2147483647L)?
+    if data[0].to_int() == 0 {
+      io(os::stdout_write(w, data.slice(1, data.length())))?
+    } else {
+      let response = json::parse(data.to_string())?
+      return match json::obj_get(response, "ok") {
+        Some(_) => Ok(())
+        None => Err(text_field(response, "error")?)
+      }
+    }
+  }
+  Ok(())
+}
