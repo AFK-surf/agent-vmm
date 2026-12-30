@@ -65,11 +65,11 @@ class CacheKeys:
     def reg_key(self, platform: str) -> str:
         return f"cargo-reg-{platform}-{self.rust_version}-{self.cargo_reg_hash}"
 
-    def target_prefix(self, platform: str) -> str:
-        return f"cargo-target-{platform}-{self.rust_version}-{self.cargo_target_hash}-"
+    def target_key(self, platform: str) -> str:
+        return f"cargo-target-{platform}-{self.rust_version}-{self.cargo_target_hash}"
 
-    def guest_stamp_prefix(self) -> str:
-        return f"guest-buildkit-arm64-{self.guest_hash}-"
+    def guest_key(self) -> str:
+        return f"guest-buildkit-arm64-{self.guest_hash}"
 
     def required_for_scope(self, scope: str) -> list[CacheSpec]:
         if scope == "protocol":
@@ -81,22 +81,22 @@ class CacheKeys:
                 return []
             return [
                 CacheSpec(key=self.reg_key("linux-x64"), exact=True),
-                CacheSpec(key=self.target_prefix("linux-x64"), exact=False),
+                CacheSpec(key=self.target_key("linux-x64"), exact=True),
             ]
         if scope == "macos":
             if not self.cargo_reg_hash or not self.cargo_target_hash:
                 return []
             return [
                 CacheSpec(key=self.reg_key("macos-arm64"), exact=True),
-                CacheSpec(key=self.target_prefix("macos-arm64"), exact=False),
+                CacheSpec(key=self.target_key("macos-arm64"), exact=True),
             ]
         if scope == "guest":
             if not self.guest_hash or not self.cargo_reg_hash or not self.cargo_target_hash:
                 return []
             return [
-                CacheSpec(key=self.guest_stamp_prefix(), exact=False),
+                CacheSpec(key=self.guest_key(), exact=True),
                 CacheSpec(key=self.reg_key("linux-arm64"), exact=True),
-                CacheSpec(key=self.target_prefix("linux-arm64"), exact=False),
+                CacheSpec(key=self.target_key("linux-arm64"), exact=True),
             ]
         return []
 

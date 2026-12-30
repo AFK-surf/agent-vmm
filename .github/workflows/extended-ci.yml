@@ -50,6 +50,9 @@ jobs:
     if: needs.plan.outputs.run_guest == 'true'
     runs-on: ${{ vars.AGENT_VMM_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Protobuf compiler and Rust toolchain
@@ -73,7 +76,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/buildx-cache
-          key: guest-buildkit-arm64-${{ needs.plan.outputs.guest_hash }}-${{ github.sha }}
+          key: guest-buildkit-arm64-${{ needs.plan.outputs.guest_hash }}
           restore-keys: |
             guest-buildkit-arm64-${{ needs.plan.outputs.guest_hash }}-
             guest-buildkit-arm64-
@@ -81,7 +84,7 @@ jobs:
         env:
           AGENT_VMM_REFRESH_DEPENDENCIES: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
           USE_LOCAL_BUILDX_CACHE: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && '1' || '0' }}
-          SAVE_LOCAL_BUILDX_CACHE: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && github.ref == 'refs/heads/main' && '1' || '0' }}
+          SAVE_LOCAL_BUILDX_CACHE: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && github.ref == 'refs/heads/main' && needs.plan.outputs.guest_hash != '' && steps.guest-buildkit-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           if [ "$USE_LOCAL_BUILDX_CACHE" = 1 ] && [ -f "$RUNNER_TEMP/buildx-cache/index.json" ]; then
             export AGENT_VMM_BUILDX_CACHE_FROM="type=local,src=$RUNNER_TEMP/buildx-cache"
@@ -99,7 +102,18 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/buildx-cache
-          key: guest-buildkit-arm64-${{ needs.plan.outputs.guest_hash }}-${{ github.sha }}
+          key: guest-buildkit-arm64-${{ needs.plan.outputs.guest_hash }}
+      - name: Prune superseded Guest BuildKit caches
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && needs.plan.outputs.guest_hash != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GUEST_HASH: ${{ needs.plan.outputs.guest_hash }}
+        run: |
+          python3 .github/scripts/prune_caches.py \
+            --prefix guest-buildkit-arm64- \
+            --keep 1 \
+            --keep-key "guest-buildkit-arm64-$GUEST_HASH"
       - name: Unpack Guest root filesystem and check its executables
         run: |
           unsquashfs -d "$RUNNER_TEMP/guest-rootfs" "$RUNNER_TEMP/guest-bundle/rootfs.squashfs"
@@ -125,7 +139,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: cargo-target-linux-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
+          key: cargo-target-linux-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}
           restore-keys: |
             cargo-target-linux-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-
             cargo-target-linux-arm64-1.96.0-
@@ -161,7 +175,29 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: cargo-target-linux-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
+          key: cargo-target-linux-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}
+      - name: Prune superseded Cargo caches
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (needs.plan.outputs.cargo_reg_hash != '' || needs.plan.outputs.cargo_target_hash != '')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_REG_HASH: ${{ needs.plan.outputs.cargo_reg_hash }}
+          CARGO_TARGET_HASH: ${{ needs.plan.outputs.cargo_target_hash }}
+        run: |
+          rc=0
+          if [ -n "$CARGO_TARGET_HASH" ]; then
+            python3 .github/scripts/prune_caches.py \
+              --prefix cargo-target-linux-arm64- \
+              --keep 1 \
+              --keep-key "cargo-target-linux-arm64-1.96.0-$CARGO_TARGET_HASH" || rc=1
+          fi
+          if [ -n "$CARGO_REG_HASH" ]; then
+            python3 .github/scripts/prune_caches.py \
+              --prefix cargo-reg-linux-arm64- \
+              --keep 2 \
+              --keep-key "cargo-reg-linux-arm64-1.96.0-$CARGO_REG_HASH" || rc=1
+          fi
+          exit "$rc"
 
   dependency-advisories:
     name: Rust dependency advisories
