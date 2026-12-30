@@ -1,0 +1,260 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (for example, v0.1.0)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Publish as a GitHub prerelease'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  guest-bundle:
+    name: Guest bundle / Linux arm64
+    runs-on: ${{ vars.AGENT_VMM_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install Protobuf compiler and Rust toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes protobuf-compiler squashfs-tools
+          rustup toolchain install 1.96.0 --profile minimal --target aarch64-unknown-linux-gnu
+          rustup default 1.96.0
+      - name: Set up persistent Guest builder
+        if: startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-')
+        uses: useblacksmith/setup-docker-builder@19215110ab936351210feebdfa5b440b4493e184 # v2
+        with:
+          cache-key: build/guest/Dockerfile@trusted
+          platforms: linux/arm64
+      - name: Set up local Guest builder
+        if: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build Guest bundle
+        env:
+          AGENT_VMM_REFRESH_DEPENDENCIES: '0'
+        run: build/guest/build.sh "$RUNNER_TEMP/guest-bundle" release runtime
+      - name: Unpack Guest root filesystem and check its executables
+        run: |
+          unsquashfs -d "$RUNNER_TEMP/guest-rootfs" "$RUNNER_TEMP/guest-bundle/rootfs.squashfs"
+          build/guest/smoke.sh "$RUNNER_TEMP/guest-rootfs"
+      - name: Upload Guest bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: guest-bundle
+          path: ${{ runner.temp }}/guest-bundle
+          retention-days: 1
+          if-no-files-found: error
+
+  macos-release:
+    name: macOS arm64 release
+    needs: guest-bundle
+    runs-on: ${{ vars.AGENT_VMM_RUNNER_MACOS || 'macos-15' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+            prerelease="$INPUT_PRERELEASE"
+          else
+            version="$REF_NAME"
+            case "$version" in
+              *-*) prerelease=true ;;
+              *) prerelease=false ;;
+            esac
+          fi
+          case "$version" in
+            ''|latest|*[!A-Za-z0-9._+-]*)
+              echo "Invalid release version: $version" >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+      - name: Download Guest bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: guest-bundle
+          path: ${{ runner.temp }}/guest-bundle
+      - name: Install Protobuf compiler and Rust toolchain
+        run: |
+          brew install protobuf
+          rustup toolchain install 1.96.0 --profile minimal --target aarch64-apple-darwin
+          rustup default 1.96.0
+      - name: Install pinned macOS arm64 Pion toolchain
+        run: |
+          asset=pion-278fa512027bc86f2c00671e14c244ad882c13db-darwin-arm64.tar.gz
+          archive="$RUNNER_TEMP/$asset"
+          curl --fail --location --retry 3 -o "$archive" "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-2/$asset"
+          printf '%s  %s\n' '372393e912e53f15cef879c6e7df948096e3a282ed33ea5ad53791a120468a26' "$archive" | shasum -a 256 -c -
+          toolchain="$RUNNER_TEMP/pion-toolchain"
+          rm -rf "$toolchain"
+          mkdir -p "$toolchain"
+          tar -xzf "$archive" -C "$toolchain" --strip-components=1
+          echo "PION_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      - name: Configure macOS code signing and notarization
+        id: signing
+        env:
+          MAC_DEVELOPER_P12_B64: ${{ secrets.MAC_DEVELOPER_P12_B64 }}
+          MAC_DEVELOPER_P12_PASSWORD: ${{ secrets.MAC_DEVELOPER_P12_PASSWORD }}
+          MAC_SIGNING_SHA1: ${{ vars.MAC_SIGNING_SHA1 || secrets.MAC_SIGNING_SHA1 }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID || secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID || secrets.ASC_ISSUER_ID }}
+        run: |
+          if [ -n "$MAC_DEVELOPER_P12_B64" ] && [ -n "$MAC_DEVELOPER_P12_PASSWORD" ] && [ -n "$MAC_SIGNING_SHA1" ]; then
+            keychain="$RUNNER_TEMP/release-signing.keychain-db"
+            p12_file="$RUNNER_TEMP/developer-id.p12"
+            keychain_password=$(openssl rand -base64 24)
+            printf '%s' "$MAC_DEVELOPER_P12_B64" | base64 --decode > "$p12_file"
+            chmod 600 "$p12_file"
+
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            security import "$p12_file" -k "$keychain" -P "$MAC_DEVELOPER_P12_PASSWORD" \
+              -T /usr/bin/codesign -T /usr/bin/security
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+
+            existing_keychains=()
+            while IFS= read -r kc; do
+              kc="${kc#\"}"
+              kc="${kc%\"}"
+              if [ -n "$kc" ]; then
+                existing_keychains+=("$kc")
+              fi
+            done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+            security list-keychains -d user -s "$keychain" "${existing_keychains[@]}"
+            security find-identity -v -p codesigning "$keychain" | grep -qi "$MAC_SIGNING_SHA1"
+            rm -f "$p12_file"
+
+            {
+              echo "CODE_SIGN_IDENTITY=$MAC_SIGNING_SHA1"
+              echo "RELEASE_KEYCHAIN=$keychain"
+            } >> "$GITHUB_ENV"
+
+            if [ -n "$ASC_PRIVATE_KEY_B64" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ]; then
+              asc_key_path="$RUNNER_TEMP/asc-key.p8"
+              printf '%s' "$ASC_PRIVATE_KEY_B64" | base64 --decode > "$asc_key_path"
+              chmod 600 "$asc_key_path"
+              {
+                echo "ASC_KEY_PATH=$asc_key_path"
+                echo "ASC_KEY_ID=$ASC_KEY_ID"
+                echo "ASC_ISSUER_ID=$ASC_ISSUER_ID"
+              } >> "$GITHUB_ENV"
+            else
+              echo "::notice::ASC notarization credentials are incomplete; Developer ID signing will proceed without notarization."
+            fi
+          else
+            echo "::notice::MAC_DEVELOPER_P12_B64 is not configured; falling back to ad-hoc (-) signing."
+            echo "CODE_SIGN_IDENTITY=-" >> "$GITHUB_ENV"
+          fi
+      - name: Package macOS arm64 release
+        env:
+          AGENT_VMM_VERSION: ${{ steps.meta.outputs.version }}
+          AGENT_VMM_RELEASE_ID: agent-vmm-${{ steps.meta.outputs.version }}
+          AGENT_VMM_GUEST_BUNDLE: ${{ runner.temp }}/guest-bundle
+          OUTPUT_DIRECTORY: ${{ runner.temp }}/dist
+          CARGO_INCREMENTAL: '0'
+        run: sh build/host/package-release.sh
+      - name: Clean up signing materials
+        if: always()
+        run: |
+          if [ -n "${RELEASE_KEYCHAIN:-}" ] && [ -f "$RELEASE_KEYCHAIN" ]; then
+            security delete-keychain "$RELEASE_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/asc-key.p8"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          DIST_DIR: ${{ runner.temp }}/dist
+        run: |
+          archive="$DIST_DIR/agent-vmm-${VERSION}-darwin-arm64.tar.gz"
+          checksums="$DIST_DIR/SHA256SUMS.txt"
+          metadata="$DIST_DIR/release-metadata.json"
+          notes="$RUNNER_TEMP/release-notes.md"
+
+          sign_mode=$(jq -r '.sign_mode' "$metadata")
+          notarized=$(jq -r '.notarized' "$metadata")
+
+          if [ "$sign_mode" = "developer-id" ] && [ "$notarized" = "true" ]; then
+            signing_note="Signed with Developer ID Application (Team \`D9AAN3VJK8\`) and notarized by Apple."
+            quarantine_note=""
+          elif [ "$sign_mode" = "developer-id" ]; then
+            signing_note="Signed with Developer ID Application (Team \`D9AAN3VJK8\`). Notarization was skipped because ASC credentials were not configured."
+            quarantine_note="If Gatekeeper blocks first launch, run: \`xattr -dr com.apple.quarantine ./agent-vmm-${VERSION}-darwin-arm64\`"
+          else
+            signing_note="Ad-hoc signed (\`-\`) with Virtualization.framework entitlement on \`agent-vmm-carrier\` (Developer ID signing secrets were not configured for this repository)."
+            quarantine_note="First run on macOS requires removing the download quarantine attribute before installing: \`xattr -dr com.apple.quarantine ./agent-vmm-${VERSION}-darwin-arm64\`"
+          fi
+
+          {
+            echo "## Agent VMM ${VERSION} (macOS Apple Silicon)"
+            echo ""
+            echo "### Included artifacts"
+            echo "- \`Agent VMM Host.app\` (Host runtime, helpers, and Linux arm64 Guest bundle)"
+            echo "- \`Agent VMM.app\` (Pion + Invar desktop app)"
+            echo "- \`bin/vmm\` (Pion developer CLI, Compose, and 6-tool MCP server)"
+            echo "- \`install-local.sh\` and \`uninstall-local.sh\`"
+            echo "- \`SHA256SUMS.txt\`"
+            echo ""
+            echo "### Signing status"
+            echo "$signing_note"
+            if [ -n "$quarantine_note" ]; then
+              echo ""
+              echo "> **Note:** $quarantine_note"
+            fi
+            echo ""
+            echo "### Quick install"
+            echo '```sh'
+            echo "tar -xzf agent-vmm-${VERSION}-darwin-arm64.tar.gz"
+            if [ -n "$quarantine_note" ]; then
+              echo "xattr -dr com.apple.quarantine ./agent-vmm-${VERSION}-darwin-arm64"
+            fi
+            echo "cd agent-vmm-${VERSION}-darwin-arm64"
+            echo "./install-local.sh"
+            echo '```'
+          } > "$notes"
+
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" "$archive" "$checksums" --clobber
+            gh release edit "$VERSION" --notes-file "$notes"
+          else
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release create "$VERSION" "$archive" "$checksums" \
+                --title "Agent VMM ${VERSION}" \
+                --notes-file "$notes" \
+                --prerelease
+            else
+              gh release create "$VERSION" "$archive" "$checksums" \
+                --title "Agent VMM ${VERSION}" \
+                --notes-file "$notes"
+            fi
+          fi
