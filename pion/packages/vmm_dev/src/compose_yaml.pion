@@ -1,0 +1,200 @@
+import "yaml"
+
+struct ComposeSource {
+  file : String
+  directory : String
+  lines : Array[String]
+}
+
+fn yaml_fields(value : yaml::YamlValue) -> Result[Array[(String, yaml::YamlValue)], String] {
+  match value {
+    yaml::YamlValue::Map(items) => {
+      let fields : Array[(String, yaml::YamlValue)] = []
+      for pair in items { let (key, value) = pair;
+        match key {
+          yaml::YamlValue::Str(key) => fields.push((key, value))
+          _ => return Err("expected a string mapping key")
+        }
+      }
+      Ok(fields)
+    }
+    _ => Err("expected a mapping")
+  }
+}
+
+fn yaml_get(value : yaml::YamlValue, key : String) -> yaml::YamlValue {
+  match yaml_fields(value) {
+    Ok(fields) => {
+      for pair in fields { let (name, value) = pair;
+        if name == key { return value }
+      }
+      yaml::YamlValue::Null
+    }
+    Err(_) => yaml::YamlValue::Null
+  }
+}
+
+fn yaml_scalar(value : yaml::YamlValue) -> Result[String, String] {
+  match value {
+    yaml::YamlValue::Str(s) => Ok(s)
+    yaml::YamlValue::Int(n) => Ok(n.to_string())
+    yaml::YamlValue::Bool(b) => Ok(if b { "true" } else { "false" })
+    yaml::YamlValue::Float(n) => Ok(n.to_string())
+    _ => Err("expected a scalar value")
+  }
+}
+
+fn yaml_items(value : yaml::YamlValue) -> Result[Array[yaml::YamlValue], String] {
+  match value {
+    yaml::YamlValue::Seq(items) => Ok(items)
+    yaml::YamlValue::Null => Ok([])
+    _ => Err("expected a sequence")
+  }
+}
+
+fn yaml_optional_string(value : yaml::YamlValue) -> Result[Option[String], String] {
+  match value {
+    yaml::YamlValue::Null => Ok(None)
+    yaml::YamlValue::Str(s) => Ok(Some(s))
+    _ => Err("expected a string")
+  }
+}
+
+fn argv_words(command : String) -> Result[Array[String], String] {
+  let words : Array[String] = []
+  let mut word = ""
+  let mut quote = ""
+  let mut escaped = false
+  let mut active = false
+  let bytes = command.to_bytes()
+  let mut start = 0
+  for i in 0..<bytes.length() {
+    let c = bytes[i].to_int()
+    if escaped {
+      escaped = false
+    } else if c == 92 && quote != "'" {
+      word = word + str_slice(command, start, i)
+      start = i + 1
+      active = true
+      escaped = true
+    } else if quote != "" {
+      if (c == 34 && quote == "\"") || (c == 39 && quote == "'") {
+        word = word + str_slice(command, start, i)
+        start = i + 1
+        quote = ""
+      }
+    } else if c == 34 || c == 39 {
+      word = word + str_slice(command, start, i)
+      start = i + 1
+      quote = str_slice(command, i, i + 1)
+      active = true
+    } else if c == 32 || c == 9 || c == 10 {
+      if active { words.push(word + str_slice(command, start, i)) }
+      start = i + 1
+      word = ""
+      active = false
+    } else {
+      active = true
+    }
+  }
+  if escaped || quote != "" { return Err("unterminated command quote or escape") }
+  if active { words.push(word + str_slice(command, start, bytes.length())) }
+  Ok(words)
+}
+
+fn yaml_command(value : yaml::YamlValue) -> Result[Option[Array[String]], String] {
+  match value {
+    yaml::YamlValue::Null => Ok(None)
+    yaml::YamlValue::Str(s) => Ok(Some(argv_words(s)?))
+    yaml::YamlValue::Seq(items) => {
+      let args : Array[String] = []
+      for item in items { args.push(yaml_scalar(item)?) }
+      Ok(Some(args))
+    }
+    _ => Err("expected a command string or array")
+  }
+}
+
+fn source_has_key(text : String, key : String) -> Bool {
+  text.starts_with(key + ":") || text.starts_with("\"" + key + "\":") ||
+  text.starts_with("'" + key + "':")
+}
+
+fn source_line(source : ComposeSource, key : String, start : Int, end : Int) -> Int {
+  let mut shallowest = 2147483647
+  let mut line = start
+  for i in (start - 1)..<end {
+    let entry = source.lines[i]
+    let indent = leading_indent(entry)
+    if indent < shallowest && source_has_key(entry.trim(), key) {
+      shallowest = indent
+      line = i + 1
+    }
+  }
+  line
+}
+
+fn service_declaration_line(source : ComposeSource, key : String, services_line : Int, services_end : Int) -> Int {
+  let mut direct_indent = 2147483647
+  for i in services_line..<services_end {
+    let text = source.lines[i].trim()
+    let indent = leading_indent(source.lines[i])
+    if text != "" && !text.starts_with("#") && indent < direct_indent {
+      direct_indent = indent
+    }
+  }
+  for i in services_line..<services_end {
+    if leading_indent(source.lines[i]) == direct_indent && source_has_key(source.lines[i].trim(), key) {
+      return i + 1
+    }
+  }
+  services_line
+}
+
+fn matching_mount_line(source : ComposeSource, value : String, previous : Int, end : Int) -> Int {
+  for i in previous..<end {
+    let text = source.lines[i].trim()
+    if text.starts_with("- ") && text.contains(value) { return i + 1 }
+  }
+  previous
+}
+
+fn leading_indent(line : String) -> Int {
+  let bytes = line.to_bytes()
+  let mut count = 0
+  while count < bytes.length() && bytes[count].to_int() == 32 { count = count + 1 }
+  count
+}
+
+fn service_source_end(source : ComposeSource, start : Int) -> Int {
+  let line = source.lines[start - 1]
+  let indent = leading_indent(line)
+  for i in start..<source.lines.length() {
+    let candidate = source.lines[i]
+    let text = candidate.trim()
+    if text != "" && !text.starts_with("#") && leading_indent(candidate) <= indent {
+      return i
+    }
+  }
+  source.lines.length()
+}
+
+fn compose_error(source : ComposeSource, line : Int, reason : String) -> ComposeIssue {
+  ComposeIssue::{ file: source.file, line, reason }
+}
+
+fn within_project(directory : String, path : String) -> Bool {
+  path == directory || path.starts_with(if directory == "/" { "/" } else { directory + "/" })
+}
+
+fn normalized_path(path : String) -> String {
+  let stack : Array[String] = []
+  for part in path.split("/") {
+    if part == ".." {
+      let _ = stack.pop()
+    } else if part != "." && part != "" {
+      stack.push(part)
+    }
+  }
+  "/" + stack.join("/")
+}

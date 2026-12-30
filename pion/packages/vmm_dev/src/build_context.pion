@@ -1,0 +1,170 @@
+import "fs"
+import "ioerr"
+import "proc"
+
+pub struct ComposeBuild {
+  pub path : String
+  pub dockerfile : String
+}
+
+struct IgnoreRule {
+  include : Bool
+  segments : Array[String]
+}
+
+extern "C" fn ignore_fnmatch(pattern : Ptr, name : Ptr, flags : Int) -> Int = "fnmatch"
+
+fn glob_segment(pattern : String, name : String) -> Bool {
+  unsafe { ignore_fnmatch(pattern.as_cstr(), name.as_cstr(), 0) == 0 }
+}
+
+// A matching ancestor also matches its children. A later negation may include a child.
+fn ignore_matches(pattern : Array[String], path : Array[String]) -> Bool {
+  let mut reachable = Array::make(path.length() + 1, false)
+  reachable[0] = true
+  for segment in pattern {
+    let next = Array::make(path.length() + 1, false)
+    if segment == "**" {
+      let mut seen = false
+      for i in 0..<(path.length() + 1) {
+        seen = seen || reachable[i]
+        next[i] = seen
+      }
+    } else {
+      for i in 0..<path.length() {
+        next[i + 1] = reachable[i] && glob_segment(segment, path[i])
+      }
+    }
+    reachable = next
+  }
+  reachable.contains(true)
+}
+
+fn read_ignore(w : World, root : String, dockerfile : String) -> Result[(Array[IgnoreRule], String), String] {
+  let specific = dockerfile + ".dockerignore"
+  let name = match fs::lstat(w, root + "/" + specific) {
+    Ok(_) => specific
+    Err(e) if ioerr::is_not_found(e) => ".dockerignore"
+    Err(e) => return Err(e.to_string())
+  }
+  let rules : Array[IgnoreRule] = []
+  let file = root + "/" + name
+  match fs::lstat(w, file) {
+    Ok(m) if m.kind == fs::FileKind::File => ()
+    Ok(_) => return Err(name + " must be a regular file")
+    Err(e) if ioerr::is_not_found(e) => return Ok((rules, ""))
+    Err(e) => return Err(e.to_string())
+  }
+  let source = io(fs::read_to_string(w, file))?
+  for raw in source.split("\n") {
+    if raw.starts_with("#") { continue }
+    let text = raw.trim()
+    if text == "" { continue }
+    let include = text.starts_with("!")
+    let pattern = if include { str_slice(text, 1, text.length()).trim() } else { text }
+    if pattern == "" { return Err("empty pattern in " + name) }
+    let normalized = normalized_path(pattern)
+    if normalized == "/" { continue }
+    rules.push(IgnoreRule::{ include, segments: str_slice(normalized, 1, normalized.length()).split("/") })
+  }
+  Ok((rules, name))
+}
+
+fn check_context_symlink(w : World, root : String, dir : String, relative : String) -> Result[Unit, String] {
+  let path = root + "/" + relative
+  let target = io(fs::read_link(w, path))?
+  let absolute = if target.starts_with("/") { target } else { dir + "/" + target }
+  if !within_project(root, normalized_path(absolute)) {
+    return Err("build context symlink '" + relative + "' points outside the context")
+  }
+  let resolved = match fs::canonicalize_existing(w, path) {
+    Ok(value) => value
+    Err(_) => return Err("cannot resolve build context symlink '" + relative + "'")
+  }
+  if !within_project(root, resolved) {
+    return Err("build context symlink '" + relative + "' points outside the context")
+  }
+  Ok(())
+}
+
+fn collect_context(
+  w : World, root : String, parent : String, rules : Array[IgnoreRule], dockerfile : String,
+  ignore_file : String, entries : Array[String],
+) -> Result[Unit, String] {
+  let dir = if parent == "" { root } else { root + "/" + parent }
+  for entry in io(fs::read_dir(w, dir))? {
+    let relative = if parent == "" { entry.name } else { parent + "/" + entry.name }
+    let components = relative.split("/")
+    let mut included = true
+    for rule in rules {
+      if ignore_matches(rule.segments, components) { included = rule.include }
+    }
+    if relative == dockerfile || relative == ignore_file { included = true }
+    if entry.kind == fs::FileKind::Dir || entry.kind == fs::FileKind::File || entry.kind == fs::FileKind::Symlink {
+      if included {
+        if entry.kind == fs::FileKind::Symlink { check_context_symlink(w, root, dir, relative)? }
+        entries.push("./" + relative)
+      }
+      if entry.kind == fs::FileKind::Dir {
+        collect_context(w, root, relative, rules, dockerfile, ignore_file, entries)?
+      }
+    } else if included {
+      return Err("unsupported build context entry '" + relative + "'")
+    }
+  }
+  Ok(())
+}
+
+fn resolve_build_context(w : World, parent : String, path : String) -> Result[String, String] {
+  if path == "" { return Err("build context must specify a directory") }
+  let requested = if path.starts_with("/") || path.starts_with("~/") { path } else { parent + "/" + path }
+  let root = resolve_host_source(w, requested)?
+  if io(fs::stat(w, root))?.kind != fs::FileKind::Dir { return Err("build context must be a directory") }
+  Ok(root)
+}
+
+fn resolve_build_dockerfile(w : World, context : String, name : String) -> Result[String, String] {
+  if name == "" { return Err("Dockerfile path is empty") }
+  let requested = if name.starts_with("/") || name.starts_with("~/") { name } else { context + "/" + name }
+  let dockerfile = resolve_host_source(w, requested)?
+  if !within_project(context, dockerfile) { return Err("Dockerfile must be inside the build context") }
+  if io(fs::stat(w, dockerfile))?.kind != fs::FileKind::File { return Err("Dockerfile must be a regular file") }
+  Ok(dockerfile)
+}
+
+fn archive_context(w : World, build : ComposeBuild, temp : String) -> Result[String, String] {
+  let root = resolve_build_context(w, "/", build.path)?
+  let dockerfile = resolve_build_dockerfile(w, root, build.dockerfile)?
+  if root != build.path || dockerfile != build.dockerfile { return Err("build context or Dockerfile changed after validation") }
+  let relative = str_slice(dockerfile, if root == "/" { 1 } else { root.length() + 1 }, dockerfile.length())
+  let (rules, ignore_file) = read_ignore(w, root, relative)?
+  let entries : Array[String] = []
+  collect_context(w, root, "", rules, relative, ignore_file, entries)?
+  let listing = temp + "/entries"
+  io(fs::write_file(w, listing, (entries.join("\u{0}") + "\u{0}").to_bytes()))?
+  let options = proc::spawn_options()
+  options.env_set.set("COPYFILE_DISABLE", "1")
+  let result = io(proc::output(
+    w, ["tar", "-cf", temp + "/context.tar", "-C", root, "--no-recursion", "--null", "-T", listing],
+    options, proc::output_options(),
+  ))?
+  if !result.status.success() { return Err("could not archive build context: " + result.stderr.to_string().trim()) }
+  Ok(relative)
+}
+
+fn build_context_digest(w : World, path : String) -> Result[String, String] {
+  let file = io(fs::open_read_nofollow(w, path))?
+  let hash = sha256_new()
+  while true {
+    match fs::read(w, file, 65536) {
+      Ok(fs::ReadChunk::Data(chunk)) => sha256_update(hash, chunk)
+      Ok(fs::ReadChunk::Eof) => break
+      Err(e) => {
+        let _ = fs::close(w, file)
+        return Err(e.to_string())
+      }
+    }
+  }
+  let _ = fs::close(w, file)
+  Ok(sha256_finalize_hex(hash))
+}

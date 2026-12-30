@@ -36,32 +36,34 @@ fn split_by_colon(s : String) -> Array[String] {
 }
 
 pub fn parse_port_spec(w : World, spec : String) -> Result[PortForward, String] {
-  let parts = split_by_colon(spec)
-  if parts.length() == 2 {
-    let host_port = parse_int_strict(parts[0])?
-    let guest_port = parse_int_strict(parts[1])?
-    if host_port < 0 || host_port > 65535 || guest_port <= 0 || guest_port > 65535 {
-      return Err("Port out of range in -p " + spec)
-    }
+  let port = parse_port_mapping(spec)?
+  if split_by_colon(spec).length() == 2 {
+    let host_port = str_slice(port.listen, "127.0.0.1:".length(), port.listen.length())
     let _ = os::stderr_write_str(
       w,
-      "note: binding port " + host_port.to_string() + " on 127.0.0.1 (loopback-only)\n",
+      "note: binding port " + host_port + " on 127.0.0.1 (loopback-only)\n",
     )
-    Ok(PortForward::{ listen: "127.0.0.1:" + host_port.to_string(), guest_port })
-  } else if parts.length() == 3 {
-    let bind = parts[0]
-    if bind != "127.0.0.1" {
-      return Err("Non-loopback bind host '" + bind + "' is not supported yet; bind to 127.0.0.1 (or omit host to default to 127.0.0.1)")
-    }
-    let host_port = parse_int_strict(parts[1])?
-    let guest_port = parse_int_strict(parts[2])?
-    if host_port < 0 || host_port > 65535 || guest_port <= 0 || guest_port > 65535 {
-      return Err("Port out of range in -p " + spec)
-    }
-    Ok(PortForward::{ listen: "127.0.0.1:" + host_port.to_string(), guest_port })
-  } else {
-    Err("Invalid port mapping '" + spec + "': expected [127.0.0.1:]host_port:guest_port")
   }
+  Ok(port)
+}
+
+fn parse_port_mapping(spec : String) -> Result[PortForward, String] {
+  let parts = split_by_colon(spec)
+  let (bind, host, guest) = match parts.length() {
+    2 => ("127.0.0.1", parts[0], parts[1])
+    3 => (parts[0], parts[1], parts[2])
+    _ => return Err("Invalid port mapping '" + spec + "': expected [127.0.0.1:]host_port:guest_port")
+  }
+  if bind != "127.0.0.1" {
+    return Err("Non-loopback bind host '" + bind + "' is not supported yet; bind to 127.0.0.1 (or omit host to default to 127.0.0.1)")
+  }
+  if host.length() > 5 || guest.length() > 5 { return Err("Port out of range in " + spec) }
+  let host_port = parse_int_strict(host)?
+  let guest_port = parse_int_strict(guest)?
+  if host_port < 0 || host_port > 65535 || guest_port < 1 || guest_port > 65535 {
+    return Err("Port out of range in " + spec)
+  }
+  Ok(PortForward::{ listen: "127.0.0.1:" + host_port.to_string(), guest_port })
 }
 
 fn parse_env_flag(w : World, spec : String) -> Result[Option[(String, String)], String] {
@@ -488,6 +490,9 @@ fn usage_text() -> String {
   "Usage: vmm [--state-dir DIR] [--dom0-sock SOCK | --carrier-sock SOCK --carrier-lock LOCK] [--registry URL] <command>\n" +
   "Commands:\n" +
   "  run [options] <image> [-- <cmd...>]   Run container or machine (default: PublicInternet; --offline disables egress & pull; -p binds 127.0.0.1 only)\n" +
+  "  up [-f compose.yaml] [-p project] [--allow-external-paths] [--offline] [-d]\n" +
+  "  down [-f compose.yaml] [-p project] [--volumes]\n" +
+  "  build [PATH] [-f Dockerfile] [-t tag] [--no-cache] [--offline]\n" +
   "  ps                                    List instances reconciled with dom0 Inspect/InspectExit\n" +
   "  logs [-f] [--tail N] <id>             Stream logs via Guest StreamLogs\n" +
   "  exec [-it] <id> -- <cmd...>           Execute command via Guest StreamExec\n" +
@@ -539,6 +544,11 @@ pub fn cli_main(w : World) -> Int {
   let rest = slice_args(args, i + 1)
   let result : Result[Int, String] = match cmd {
     "run" => cmd_run(w, endpoint, state_dir, registry, rest)
+    "up" => cmd_compose(w, endpoint, state_dir, registry, rest, false)
+    "down" => cmd_compose(w, endpoint, state_dir, registry, rest, true)
+    "build" => cmd_build(w, endpoint, state_dir, rest)
+    "_compose-supervisor" if rest.length() == 2 && rest[0].starts_with("compose-") && !rest[0].contains("/") =>
+    compose_supervise(w, endpoint, state_dir, rest[0], rest[1], false)
     "ps" => cmd_ps(w, endpoint, state_dir)
     "logs" => cmd_logs(w, endpoint, state_dir, rest)
     "exec" => cmd_exec(w, endpoint, state_dir, rest)
