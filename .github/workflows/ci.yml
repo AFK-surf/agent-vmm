@@ -12,15 +12,51 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  plan:
+    name: Plan CI jobs
+    runs-on: ${{ vars.AGENT_VMM_RUNNER_LINUX || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      actions: read
+    outputs:
+      run_protocol: ${{ steps.plan.outputs.run_protocol }}
+      run_rust: ${{ steps.plan.outputs.run_rust }}
+      run_pion: ${{ steps.plan.outputs.run_pion }}
+      run_macos: ${{ steps.plan.outputs.run_macos }}
+      cargo_reg_hash: ${{ steps.plan.outputs.cargo_reg_hash }}
+      cargo_target_hash: ${{ steps.plan.outputs.cargo_target_hash }}
+      pion_key: ${{ steps.plan.outputs.pion_key }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - name: Compute affected jobs and reuse eligibility
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          PLAN_HEAD_SHA: ${{ github.sha }}
+          PLAN_PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: python3 .github/scripts/ci_plan.py --workflow ci
+
   rust-linux:
     name: Rust workspace / Linux
+    needs: [plan]
+    if: needs.plan.outputs.run_rust == 'true'
     runs-on: ${{ vars.AGENT_VMM_RUNNER_LINUX || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: bufbuild/buf-action@8c6a16e16f12ba20b6470afa9c2ba9b5ba8c97c3 # v1
+        with:
+          version: 1.69.0
+          setup_only: true
       - name: Install build packages
         run: |
           sudo apt-get update
@@ -29,22 +65,83 @@ jobs:
         run: |
           rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
           rustup default 1.96.0
+      - name: Restore Cargo registry cache
+        id: cargo-reg-cache
+        if: needs.plan.outputs.cargo_reg_hash != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-reg-linux-x64-1.96.0-${{ needs.plan.outputs.cargo_reg_hash }}
+          restore-keys: |
+            cargo-reg-linux-x64-1.96.0-
+      - name: Restore Cargo target cache
+        id: cargo-target-cache
+        if: needs.plan.outputs.cargo_target_hash != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: cargo-target-linux-x64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
+          restore-keys: |
+            cargo-target-linux-x64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-
+            cargo-target-linux-x64-1.96.0-
       - name: Test and lint the Rust workspace
         env:
           CARGO_INCREMENTAL: "0"
         run: make fmt-check test-rust lint-rust
+      - name: Check generated API reference
+        run: make check-api-docs
+      - name: Save Cargo registry cache
+        if: github.ref == 'refs/heads/main' && needs.plan.outputs.cargo_reg_hash != '' && steps.cargo-reg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-reg-linux-x64-1.96.0-${{ needs.plan.outputs.cargo_reg_hash }}
+      - name: Save Cargo target cache
+        if: github.ref == 'refs/heads/main' && needs.plan.outputs.cargo_target_hash != '' && steps.cargo-target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: cargo-target-linux-x64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
+
+  pion:
+    name: Pion VMM Host / Linux
+    needs: [plan]
+    if: needs.plan.outputs.run_pion == 'true'
+    runs-on: ${{ vars.AGENT_VMM_RUNNER_LINUX || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install SQLite development package
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libsqlite3-dev
+      - name: Restore Pion toolchain cache
+        id: pion-cache
+        if: vars.AGENT_VMM_PION_TOOLCHAIN == '' && needs.plan.outputs.pion_key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pion-toolchain
+          key: ${{ needs.plan.outputs.pion_key }}
       - name: Test the Pion VMM Host
         env:
           PION_TOOLCHAIN: ${{ vars.AGENT_VMM_PION_TOOLCHAIN }}
         run: |
           if [ -z "$PION_TOOLCHAIN" ]; then
-            asset=pion-278fa512027bc86f2c00671e14c244ad882c13db-linux-x86_64.tar.gz
-            archive="$RUNNER_TEMP/$asset"
-            curl --fail --location --retry 3 -o "$archive" "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-2/$asset"
-            printf '%s  %s\n' '66c0b2a65a081787af36f99b11ed7b2fbaf79ec2a88edfed2b9f4aaf200902b2' "$archive" | sha256sum -c -
             PION_TOOLCHAIN="$RUNNER_TEMP/pion-toolchain"
-            mkdir -p "$PION_TOOLCHAIN"
-            tar -xzf "$archive" -C "$PION_TOOLCHAIN" --strip-components=1
+            if [ ! -x "$PION_TOOLCHAIN/bin/pionc" ]; then
+              asset=pion-278fa512027bc86f2c00671e14c244ad882c13db-linux-x86_64.tar.gz
+              archive="$RUNNER_TEMP/$asset"
+              curl --fail --location --retry 3 -o "$archive" "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-2/$asset"
+              printf '%s  %s\n' '66c0b2a65a081787af36f99b11ed7b2fbaf79ec2a88edfed2b9f4aaf200902b2' "$archive" | sha256sum -c -
+              mkdir -p "$PION_TOOLCHAIN"
+              tar -xzf "$archive" -C "$PION_TOOLCHAIN" --strip-components=1
+            fi
           fi
           export PIONC="$PION_TOOLCHAIN/bin/pionc"
           export PION_QBE="$PION_TOOLCHAIN/bin/qbe"
@@ -59,9 +156,17 @@ jobs:
           python3 pion/tests/host_test.py "$RUNNER_TEMP/vmm-cli" -v
           "$PIONC" build --package vmm -o "$RUNNER_TEMP/vmm" pion
           python3 pion/tests/dev_cli_mcp_test.py "$RUNNER_TEMP/vmm" -v
+      - name: Save Pion toolchain cache
+        if: github.ref == 'refs/heads/main' && vars.AGENT_VMM_PION_TOOLCHAIN == '' && needs.plan.outputs.pion_key != '' && steps.pion-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pion-toolchain
+          key: ${{ needs.plan.outputs.pion_key }}
 
   linux-arm64:
     name: Protocol and workflows / Linux arm64
+    needs: [plan]
+    if: needs.plan.outputs.run_protocol == 'true'
     runs-on: ${{ vars.AGENT_VMM_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 15
     steps:
@@ -72,6 +177,8 @@ jobs:
         with:
           version: 1.69.0
           setup_only: true
+      - name: Test CI planner
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
       - name: Lint workflows
         run: |
           case "$(uname -m)" in
@@ -94,26 +201,62 @@ jobs:
 
   macos:
     name: macOS app and packaging
+    needs: [plan]
+    if: needs.plan.outputs.run_macos == 'true'
     runs-on: ${{ vars.AGENT_VMM_RUNNER_MACOS || 'macos-15' }}
     timeout-minutes: 25
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/macos-ci
+      HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: bufbuild/buf-action@8c6a16e16f12ba20b6470afa9c2ba9b5ba8c97c3 # v1
-        with:
-          version: 1.69.0
-          setup_only: true
       - name: Install Protobuf compiler and Rust toolchain
         run: |
           brew install protobuf
           rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt --target aarch64-apple-darwin
           rustup default 1.96.0
+      - name: Restore Cargo registry cache
+        id: cargo-reg-cache
+        if: needs.plan.outputs.cargo_reg_hash != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-reg-macos-arm64-1.96.0-${{ needs.plan.outputs.cargo_reg_hash }}
+          restore-keys: |
+            cargo-reg-macos-arm64-1.96.0-
+      - name: Restore Cargo target cache
+        id: cargo-target-cache
+        if: needs.plan.outputs.cargo_target_hash != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/macos-ci
+          key: cargo-target-macos-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
+          restore-keys: |
+            cargo-target-macos-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-
+            cargo-target-macos-arm64-1.96.0-
       - name: Test build tools on macOS
         run: make test
-      - name: Check generated API reference
-        run: make check-api-docs
       - name: Test Host installer resume contract
         run: build/host/install.test.sh
       - name: Package the ad-hoc Host and check the Comma contracts
         env:
           CARGO_INCREMENTAL: "0"
         run: sh build/host/package.test.sh
+      - name: Save Cargo registry cache
+        if: github.ref == 'refs/heads/main' && needs.plan.outputs.cargo_reg_hash != '' && steps.cargo-reg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-reg-macos-arm64-1.96.0-${{ needs.plan.outputs.cargo_reg_hash }}
+      - name: Save Cargo target cache
+        if: github.ref == 'refs/heads/main' && needs.plan.outputs.cargo_target_hash != '' && steps.cargo-target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/macos-ci
+          key: cargo-target-macos-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}

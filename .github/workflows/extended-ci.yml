@@ -14,11 +14,40 @@ permissions:
 
 concurrency:
   group: extended-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  plan:
+    name: Plan Extended CI jobs
+    runs-on: ${{ vars.AGENT_VMM_RUNNER_LINUX || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      actions: read
+    outputs:
+      run_guest: ${{ steps.plan.outputs.run_guest }}
+      cargo_reg_hash: ${{ steps.plan.outputs.cargo_reg_hash }}
+      cargo_target_hash: ${{ steps.plan.outputs.cargo_target_hash }}
+      guest_hash: ${{ steps.plan.outputs.guest_hash }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - name: Compute affected jobs and reuse eligibility
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          PLAN_HEAD_SHA: ${{ github.sha }}
+          PLAN_PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: python3 .github/scripts/ci_plan.py --workflow extended-ci
+
   guest-bundle:
     name: Guest and Linux Host / Linux arm64
+    needs: [plan]
+    if: needs.plan.outputs.run_guest == 'true'
     runs-on: ${{ vars.AGENT_VMM_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     steps:
@@ -41,7 +70,22 @@ jobs:
       - name: Build Guest bundle
         env:
           AGENT_VMM_REFRESH_DEPENDENCIES: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+          AGENT_VMM_BUILDX_CACHE_FROM: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && 'type=gha,scope=guest-arm64' || '' }}
+          AGENT_VMM_BUILDX_CACHE_TO: ${{ !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=guest-arm64' || '' }}
         run: build/guest/build.sh "$RUNNER_TEMP/guest-bundle" release runtime
+      - name: Prepare Guest BuildKit cache stamp
+        if: github.ref == 'refs/heads/main' && !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && needs.plan.outputs.guest_hash != ''
+        env:
+          GUEST_HASH: ${{ needs.plan.outputs.guest_hash }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/guest-cache-stamp"
+          printf '%s\n' "$GUEST_HASH" > "$RUNNER_TEMP/guest-cache-stamp/hash"
+      - name: Save Guest BuildKit cache stamp
+        if: github.ref == 'refs/heads/main' && !startsWith(vars.AGENT_VMM_RUNNER_LINUX_ARM, 'blacksmith-') && needs.plan.outputs.guest_hash != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/guest-cache-stamp
+          key: guest-buildkit-stamp-arm64-${{ needs.plan.outputs.guest_hash }}-${{ github.sha }}
       - name: Unpack Guest root filesystem and check its executables
         run: |
           unsquashfs -d "$RUNNER_TEMP/guest-rootfs" "$RUNNER_TEMP/guest-bundle/rootfs.squashfs"
@@ -49,6 +93,28 @@ jobs:
       - uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
       - name: Generate Guest inventories
         run: build/guest/sbom.sh "$RUNNER_TEMP/guest-rootfs" "$RUNNER_TEMP/inventory/guest"
+      - name: Restore Cargo registry cache
+        id: cargo-reg-cache
+        if: needs.plan.outputs.cargo_reg_hash != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-reg-linux-arm64-1.96.0-${{ needs.plan.outputs.cargo_reg_hash }}
+          restore-keys: |
+            cargo-reg-linux-arm64-1.96.0-
+      - name: Restore Cargo target cache
+        id: cargo-target-cache
+        if: needs.plan.outputs.cargo_target_hash != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: cargo-target-linux-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
+          restore-keys: |
+            cargo-target-linux-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-
+            cargo-target-linux-arm64-1.96.0-
       - name: Build Linux Host package and inventories
         env:
           AGENT_VMM_GUEST_BUNDLE: ${{ runner.temp }}/guest-bundle
@@ -67,6 +133,21 @@ jobs:
             -C "$AGENT_VMM_LINUX_RELEASE_DIR" --strip-components=1
           VMM_CONTRACT_REQUIRE_LIVE=1 cargo test --locked -p vmm-comma-contract-tests --test live linux_release_has_the_installer_at_its_root -- --exact
           build/host/sbom.sh "$AGENT_VMM_LINUX_RELEASE_DIR" "$RUNNER_TEMP/inventory/host"
+      - name: Save Cargo registry cache
+        if: github.ref == 'refs/heads/main' && needs.plan.outputs.cargo_reg_hash != '' && steps.cargo-reg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-reg-linux-arm64-1.96.0-${{ needs.plan.outputs.cargo_reg_hash }}
+      - name: Save Cargo target cache
+        if: github.ref == 'refs/heads/main' && needs.plan.outputs.cargo_target_hash != '' && steps.cargo-target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: cargo-target-linux-arm64-1.96.0-${{ needs.plan.outputs.cargo_target_hash }}-${{ github.sha }}
 
   dependency-advisories:
     name: Rust dependency advisories
