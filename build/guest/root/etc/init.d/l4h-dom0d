@@ -76,7 +76,7 @@ write_runtime_config() {
   "switch": 2,
   "helper_root": "/usr/lib/agent-vmm/helper-root",
   "helper_digest": "0000000000000000000000000000000000000000000000000000000000000000",
-  "carrier_quic_listen": "169.254.77.2:8180"
+  "carrier_listen": "169.254.77.2:8180"
 }
 EOF
 }

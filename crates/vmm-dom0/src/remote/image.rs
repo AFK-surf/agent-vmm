@@ -464,14 +464,14 @@ pub(super) async fn serve_erofs<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
         }
     };
-    let lease = Published {
+    let lease = Arc::new(Published {
         backend: local.clone(),
         source: ImageSource {
             manifest_digest: manifest,
             staged_extent: token.clone(),
             physical_bytes,
         },
-    };
+    });
     write(
         &mut stream,
         &StdResult::<StageErofsAdmission, Fault>::Ok(StageErofsAdmission::Upload),
@@ -510,7 +510,9 @@ pub(super) async fn serve_erofs<S: AsyncRead + AsyncWrite + Unpin>(
                 sha.update(&buf);
                 let ctl = local.ctl.clone();
                 let write_pos = pos;
+                let write_lease = lease.clone();
                 tokio::task::spawn_blocking(move || {
+                    let _lease = write_lease;
                     ctl.lock()
                         .map_err(|_| Error::Interrupted)?
                         .blk_write(disk, write_pos, &buf)
@@ -526,7 +528,9 @@ pub(super) async fn serve_erofs<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(Error::Invalid("staged EROFS sha256 mismatch"));
         }
         let ctl = local.ctl.clone();
+        let flush_lease = lease.clone();
         tokio::task::spawn_blocking(move || {
+            let _lease = flush_lease;
             ctl.lock()
                 .map_err(|_| Error::Interrupted)?
                 .blk_flush(disk)

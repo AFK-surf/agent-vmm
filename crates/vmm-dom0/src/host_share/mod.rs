@@ -17,7 +17,7 @@ use tokio::{
 use vmm_core::{Error, Result};
 
 /// Bridges an accepted sandbox 9p2000.L TCP stream to a remote host-share
-/// provider (such as the macOS carrier over a reverse QUIC stream).
+/// provider (such as the macOS carrier over a reverse multiplexed stream).
 #[async_trait::async_trait]
 pub trait RemoteShareDialer: Send + Sync {
     async fn bridge(
